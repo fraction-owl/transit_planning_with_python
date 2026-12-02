@@ -13,6 +13,10 @@ Inputs:
 Outputs:
     - CSV listing potential stop name typos and similarity scores. The CSV is
       rewritten on every run; a run with no findings writes a header-only CSV.
+    - Separate street_type_mismatches.csv when CHECK_STREET_TYPES is enabled.
+      A correction needs a same-base road within the candidate radius and
+      exactly one recognized type within the larger ambiguity radius. These
+      are review suggestions, not proof that the stop name is wrong.
 
 Typical usage:
     Update the paths in the CONFIGURATION section and run from a shell or a
@@ -22,6 +26,7 @@ Typical usage:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import zipfile
@@ -59,6 +64,66 @@ SIMILARITY_THRESHOLD = 80  # 0-100, higher number yields fewer results
 # Buffer distance configuration
 BUFFER_DISTANCE_VALUE = 50
 BUFFER_DISTANCE_UNIT = "feet"  # 'feet', 'meters', or 'us survey foot'
+
+# Suffix candidates must be within the candidate radius. Competing variants
+# are checked within the larger ambiguity radius. Both use BUFFER_DISTANCE_UNIT
+# and are independent of the fuzzy check's BUFFER_DISTANCE_VALUE.
+CHECK_STREET_TYPES = True
+STREET_TYPE_CANDIDATE_DISTANCE_VALUE = 200
+STREET_TYPE_AMBIGUITY_DISTANCE_VALUE = 500
+STREET_TYPE_OUTPUT_CSV_NAME = "street_type_mismatches.csv"
+
+# Explicit aliases for this additional check; extend for local naming practices.
+# Unknown/missing types are not proposed as corrections. These aliases do not
+# change the existing fuzzy typo check's normalization.
+STREET_TYPE_ALIASES = {
+    "aly": "ALY",
+    "alley": "ALY",
+    "ave": "AVE",
+    "av": "AVE",
+    "avenue": "AVE",
+    "blvd": "BLVD",
+    "boulevard": "BLVD",
+    "cir": "CIR",
+    "circle": "CIR",
+    "ct": "CT",
+    "court": "CT",
+    "cts": "CTS",
+    "courts": "CTS",
+    "cres": "CRES",
+    "crescent": "CRES",
+    "dr": "DR",
+    "drive": "DR",
+    "expy": "EXPY",
+    "expressway": "EXPY",
+    "fwy": "FWY",
+    "freeway": "FWY",
+    "hwy": "HWY",
+    "highway": "HWY",
+    "ln": "LN",
+    "la": "LN",  # Local stop-name abbreviation, e.g. WILTSHIRE LA.
+    "lane": "LN",
+    "loop": "LOOP",
+    "pkwy": "PKWY",
+    "parkway": "PKWY",
+    "pl": "PL",
+    "place": "PL",
+    "plz": "PLZ",
+    "plaza": "PLZ",
+    "rd": "RD",
+    "road": "RD",
+    "sq": "SQ",
+    "square": "SQ",
+    "st": "ST",
+    "street": "ST",
+    "ter": "TER",
+    "terrace": "TER",
+    "trl": "TRL",
+    "trail": "TRL",
+    "tpke": "TPKE",
+    "turnpike": "TPKE",
+    "way": "WAY",
+}
 
 # Roadway Shapefile Column Configuration
 REQUIRED_COLUMNS_ROADWAY = [
@@ -472,6 +537,154 @@ def extract_street_names(stop_name: str, modifiers: Set[str]) -> List[str]:
     return [normalize_street_name(street, modifiers) for street in streets if street]
 
 
+def parse_street_type(name: str) -> tuple[str, str]:
+    """Return a normalized base (including direction) and canonical street type.
+
+    Recognize a type only at the end, optionally before a trailing direction.
+    This preserves 'St Johns' and 'Old Court Rd'. A one-word name such as
+    'Broadway' or 'Court' has no inferred type. Unknown types remain in the
+    base and return an empty type; extend STREET_TYPE_ALIASES to recognize them.
+    """
+    words = normalize_street_name(name, set()).split()
+    if not words:
+        return "", ""
+    directions = {"n", "s", "e", "w", "ne", "nw", "se", "sw", "nb", "sb", "eb", "wb"}
+    directions.update(
+        {
+            "north",
+            "south",
+            "east",
+            "west",
+            "northeast",
+            "northwest",
+            "southeast",
+            "southwest",
+            "northbound",
+            "southbound",
+            "eastbound",
+            "westbound",
+        }
+    )
+    position = len(words) - 1
+    if words[position] in directions:
+        position -= 1
+    if position < 1:
+        return " ".join(words), ""
+    street_type = STREET_TYPE_ALIASES.get(words[position], "")
+    if street_type:
+        del words[position]
+    return " ".join(words), street_type
+
+
+def process_street_type_mismatches(
+    stops_gdf: gpd.GeoDataFrame,
+    roadways_gdf: gpd.GeoDataFrame,
+    candidate_distance: float,
+    ambiguity_distance: float,
+) -> pd.DataFrame:
+    """Flag unique nearby type conflicts using two inclusive distance limits.
+
+    Distances use the layers' common projected CRS units. Both layers must
+    have their original point/line geometry active. A candidate must lie
+    within candidate_distance. All same-base road features within the larger
+    ambiguity_distance must have one recognized type, different from the
+    stop's type. A missing type on a same-base road also suppresses a finding.
+
+    Names come from FULLNAME. Base matching is exact after punctuation/case
+    normalization, with directional words preserved. Multiple segments or
+    equivalent type spellings count as one variant. Unknown types and missing
+    stop types are skipped. This check is independent of fuzzy similarity.
+    """
+    columns = [
+        "stop_id",
+        "stop_name",
+        "street_in_stop_name",
+        "issue_type",
+        "street_base",
+        "stop_street_type",
+        "road_street_type",
+        "candidate_road_name",
+        "candidate_distance",
+        "distance_unit",
+        "candidate_radius",
+        "ambiguity_radius",
+    ]
+    if (
+        not math.isfinite(candidate_distance)
+        or not math.isfinite(ambiguity_distance)
+        or candidate_distance <= 0
+        or ambiguity_distance < candidate_distance
+    ):
+        raise ValueError("Require finite radii with 0 < candidate_distance <= ambiguity_distance.")
+    if (
+        stops_gdf.crs is None
+        or roadways_gdf.crs is None
+        or stops_gdf.crs != roadways_gdf.crs
+        or not stops_gdf.crs.is_projected
+    ):
+        raise ValueError("Street-type checks require matching projected CRSs.")
+    if not stops_gdf.geometry.geom_type.eq("Point").all():
+        raise ValueError("Street-type checks require original stop point geometries.")
+
+    parsed_roads = [parse_street_type(name) for name in roadways_gdf["FULLNAME"]]
+    road_index = roadways_gdf.sindex
+    unit = stops_gdf.crs.axis_info[0].unit_name
+    findings = []
+    for _, stop in stops_gdf.iterrows():
+        point = stop.geometry
+        if point is None or point.is_empty:
+            continue
+        radius = ambiguity_distance
+        positions = list(
+            road_index.intersection(
+                (point.x - radius, point.y - radius, point.x + radius, point.y + radius)
+            )
+        )
+        nearby = []
+        for position in positions:
+            road = roadways_gdf.iloc[position]
+            distance = point.distance(road.geometry)
+            if distance <= ambiguity_distance:
+                base, street_type = parsed_roads[position]
+                nearby.append((base, street_type, str(road["FULLNAME"]), distance))
+
+        # An empty modifier set preserves types while reusing the existing
+        # intersection-name splitting rules. Compare each named street alone.
+        for street in extract_street_names(stop["stop_name"], set()):
+            base, stop_type = parse_street_type(street)
+            if not base or not stop_type:
+                continue
+            same_base = [road for road in nearby if road[0] == base]
+            types = {road[1] for road in same_base}
+            if len(types) != 1 or "" in types or stop_type in types:
+                continue
+            candidates = [road for road in same_base if road[3] <= candidate_distance]
+            if not candidates:
+                continue
+            # One finding per named street; report the closest supporting
+            # segment, with a deterministic name tie-breaker.
+            candidate = min(candidates, key=lambda road: (road[3], road[2]))
+            findings.append(
+                {
+                    "stop_id": stop["stop_id"],
+                    "stop_name": stop["stop_name"],
+                    "street_in_stop_name": street,
+                    "issue_type": "street_type_mismatch",
+                    "street_base": base,
+                    "stop_street_type": stop_type,
+                    "road_street_type": candidate[1],
+                    "candidate_road_name": candidate[2],
+                    "candidate_distance": candidate[3],
+                    "distance_unit": unit,
+                    "candidate_radius": candidate_distance,
+                    "ambiguity_radius": ambiguity_distance,
+                }
+            )
+    return (
+        pd.DataFrame(findings, columns=pd.Index(columns)).drop_duplicates().reset_index(drop=True)
+    )
+
+
 def compare_stop_to_roads(
     stop_id: str,
     stop_name: str,
@@ -814,6 +1027,22 @@ def main() -> int:
         buffer_distance,
         get_crs_unit(TARGET_CRS),
     )
+
+    # Run on original points before creating buffers for the fuzzy check.
+    # A disabled check leaves any earlier suffix report untouched.
+    if CHECK_STREET_TYPES:
+        candidate_distance = convert_buffer_distance(
+            STREET_TYPE_CANDIDATE_DISTANCE_VALUE, BUFFER_DISTANCE_UNIT, TARGET_CRS
+        )
+        ambiguity_distance = convert_buffer_distance(
+            STREET_TYPE_AMBIGUITY_DISTANCE_VALUE, BUFFER_DISTANCE_UNIT, TARGET_CRS
+        )
+        suffix_df = process_street_type_mismatches(
+            stops_gdf, roadways_gdf, candidate_distance, ambiguity_distance
+        )
+        suffix_path = os.path.join(OUTPUT_DIR, STREET_TYPE_OUTPUT_CSV_NAME)
+        suffix_df.to_csv(suffix_path, index=False)
+        logging.info("%d street-type mismatches saved to %s", len(suffix_df), suffix_path)
 
     # 9. Buffer stops, spatial-join with roadways
     stops_buffered = create_buffered_stops(stops_gdf, buffer_distance)
