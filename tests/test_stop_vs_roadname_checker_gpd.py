@@ -640,7 +640,11 @@ def test_integration_dc_load_and_process(tmp_path: Path) -> None:
 
 
 def _run_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_name: str, stop_y: float = 4_300_000
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_name: str,
+    stop_y: float = 4_300_000,
+    expected_code: int = 0,
 ) -> pd.DataFrame:
     gtfs = tmp_path / "gtfs"
     gtfs.mkdir(exist_ok=True)
@@ -681,7 +685,7 @@ def _run_main(
     monkeypatch.setattr(target, "TARGET_CRS", TARGET_CRS)
     monkeypatch.setattr(target, "BUFFER_DISTANCE_VALUE", 50)
     monkeypatch.setattr(target, "BUFFER_DISTANCE_UNIT", "feet")
-    assert target.main() == 0
+    assert target.main() == expected_code
     return pd.read_csv(out_dir / target.OUTPUT_CSV_NAME, dtype=str, keep_default_na=False)
 
 
@@ -918,3 +922,66 @@ def test_main_skips_street_type_check_when_disabled(
     monkeypatch.setattr(target, "CHECK_STREET_TYPES", False)
     _run_main(tmp_path, monkeypatch, "Main St")
     assert not (tmp_path / "out" / target.STREET_TYPE_OUTPUT_CSV_NAME).exists()
+
+
+# ---------------------------------------------------------------------------
+# run log
+# ---------------------------------------------------------------------------
+
+
+def test_main_writes_run_log_next_to_each_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run_main(tmp_path, monkeypatch, "Main St")
+    out_dir = tmp_path / "out"
+    for name, log_name in [
+        (target.OUTPUT_CSV_NAME, "potential_typos_runlog.txt"),
+        (target.STREET_TYPE_OUTPUT_CSV_NAME, "street_type_mismatches_runlog.txt"),
+    ]:
+        log = (out_dir / log_name).read_text(encoding="utf-8")
+        assert f"Output file:   {out_dir / name}" in log
+        assert "FULLNAME -> STREET_NAME" in log  # answered at the prompt
+        assert "Street-type mismatches: 1" in log
+        assert "STREET_TYPE_CANDIDATE_DISTANCE_VALUE" in log  # verbatim CONFIGURATION
+        assert "=== BEGIN CONFIG ===" not in log
+
+
+def test_main_run_log_when_street_type_check_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(target, "CHECK_STREET_TYPES", False)
+    _run_main(tmp_path, monkeypatch, "Main St")
+    out_dir = tmp_path / "out"
+    log = (out_dir / "potential_typos_runlog.txt").read_text(encoding="utf-8")
+    assert "Street-type check: disabled" in log
+    assert not (out_dir / "street_type_mismatches_runlog.txt").exists()
+
+
+@pytest.mark.parametrize(("require", "expected_code"), [(True, 1), (False, 0)])
+def test_main_run_log_failure_respects_require_run_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require: bool, expected_code: int
+) -> None:
+    def _no_markers(_source_file: object) -> str:
+        raise ValueError("Config markers not found")
+
+    monkeypatch.setattr(target, "extract_config_block", _no_markers)
+    monkeypatch.setattr(target, "REQUIRE_RUN_LOG", require)
+    out = _run_main(tmp_path, monkeypatch, "Mainn Rd", expected_code=expected_code)
+    assert out["similar_road_name_original"].tolist() == ["Main Rd"]  # CSV comes first
+    assert not list((tmp_path / "out").glob("*_runlog.txt"))
+
+
+def test_write_run_log_without_source_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A notebook has no __file__; the log is still written, without the block.
+    monkeypatch.delattr(target, "__file__")
+    assert target.resolve_source_file() is None
+    assert target.write_run_log(tmp_path / "potential_typos.csv", ["Stops loaded: 1"])
+    log = (tmp_path / "potential_typos_runlog.txt").read_text(encoding="utf-8")
+    assert "Source script: <interactive>" in log
+    assert "Stops loaded: 1" in log
+
+
+def test_extract_config_block_reads_this_scripts_configuration() -> None:
+    block = target.extract_config_block(target.resolve_source_file())
+    assert "GTFS_FOLDER" in block
+    assert "REQUIRE_RUN_LOG" in block

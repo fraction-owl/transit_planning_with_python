@@ -11,6 +11,9 @@ Outputs:
       A correction needs a same-base road within the candidate radius and
       exactly one recognized type within the larger ambiguity radius. These
       are review suggestions, not proof that the stop name is wrong.
+    - A <output stem>_runlog.txt sidecar next to each CSV written, with the
+      run timestamp, a run summary (including the roadway field mapping
+      chosen at the prompts), and the CONFIGURATION block verbatim.
     - File geodatabase with intermediate feature classes for inspection.
 
 Typical usage:
@@ -135,6 +138,12 @@ DESCRIPTIONS_ROADWAY = {
 }
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
+
+# When True, a failed run-log write makes the script exit with code 1 so the
+# analyst is never left with an output that lacks a matching configuration
+# record. Set to False only when writing to a location where a sidecar file
+# cannot be created (e.g. a read-only share).
+REQUIRE_RUN_LOG: bool = True
 
 arcpy.env.overwriteOutput = True
 
@@ -853,6 +862,126 @@ def detect_street_type_mismatches(
     )
 
 
+# -----------------------------------------------------------------------------
+# RUN LOG
+# -----------------------------------------------------------------------------
+
+
+def resolve_source_file() -> Path | None:
+    """Best-effort path to this script's source (``None`` in notebooks)."""
+    try:
+        return Path(__file__).resolve()
+    except NameError:
+        return None
+
+
+# Canonical version lives in utils/run_log.py — keep this copy in sync.
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def run_log_path(output_file: Path) -> Path:
+    """Return the run-log sidecar path for *output_file* (same folder and stem)."""
+    return output_file.with_name(f"{output_file.stem}_runlog.txt")
+
+
+def write_run_log(output_file: Path, summary_lines: list[str]) -> bool:
+    """Write the run-log sidecar for *output_file*.
+
+    The log records the run timestamp, the source script, *summary_lines*, and
+    the CONFIGURATION block verbatim, so it cannot drift from the settings that
+    produced the output.
+
+    Args:
+        output_file: A CSV this run wrote.
+        summary_lines: What the run read and wrote. Includes the roadway
+            field mapping, which can come from prompts rather than the
+            CONFIGURATION block.
+
+    Returns:
+        ``True`` if the log was written, ``False`` otherwise.
+    """
+    log_path = run_log_path(output_file)
+
+    source_file = resolve_source_file()
+    if source_file is None:
+        config_text = "(config block unavailable: interactive session, no __file__ on disk)"
+        source_display = "<interactive>"
+    else:
+        try:
+            config_text = extract_config_block(source_file)
+        except (OSError, ValueError) as exc:
+            logging.error("Could not extract config block for run log: %s", exc)
+            return False
+        source_display = str(source_file)
+
+    lines: list[str] = [
+        "=" * 72,
+        "STOP VS ROADNAME CHECKER (ARCPY) RUN LOG",
+        "=" * 72,
+        f"Run timestamp: {_dt.datetime.now().isoformat(timespec='seconds')}",
+        f"Output file:   {output_file}",
+        f"Source script: {source_display}",
+        "",
+        "-" * 72,
+        "RUN SUMMARY",
+        "-" * 72,
+        *summary_lines,
+        "",
+        "-" * 72,
+        "CONFIGURATION (verbatim from source)",
+        "-" * 72,
+        config_text,
+        "=" * 72,
+    ]
+    try:
+        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        logging.error("Error writing run log: %s", exc)
+        return False
+    logging.info("Run log saved to '%s'.", log_path)
+    return True
+
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -904,9 +1033,21 @@ def main() -> int:
     mods = modifiers_from_roads(roads_proj, type_field) if type_field else set()
     logging.info("Found %d modifiers.", len(mods))
 
+    # For the run logs: the field mapping can come from prompts, which the
+    # CONFIGURATION block does not record.
+    outputs: list[str] = []
+    summary = [
+        f"Stops loaded: {len(stops_df)}",
+        "Roadway field mapping: "
+        + ", ".join(f"{expected} -> {actual}" for expected, actual in col_map.items()),
+        f"Work geodatabase: {WORK_GDB}",
+    ]
+
     # Street-type check, on the projected stop points. A disabled check
     # leaves any earlier street-type report untouched.
-    if CHECK_STREET_TYPES:
+    if not CHECK_STREET_TYPES:
+        summary.append("Street-type check: disabled")
+    else:
         sr = arcpy.SpatialReference(TARGET_CRS)
         candidate_distance = distance_in_sr_units(
             STREET_TYPE_CANDIDATE_DISTANCE, BUFFER_DISTANCE_UNIT, sr.metersPerUnit
@@ -931,6 +1072,8 @@ def main() -> int:
         type_csv = os.path.join(OUTPUT_DIR, STREET_TYPE_OUTPUT_CSV)
         type_df.to_csv(type_csv, index=False)
         logging.info("Wrote %d street-type mismatches → %s", len(type_df), type_csv)
+        outputs.append(type_csv)
+        summary.append(f"Street-type mismatches: {len(type_df)}")
 
     # Buffer stops
     stops_buf = fgdb_path(WORK_GDB, "stops_buf")
@@ -957,6 +1100,19 @@ def main() -> int:
         logging.info("No potential typos found; wrote header-only CSV → %s", out_csv)
     else:
         logging.info("Wrote %d rows → %s", len(typos), out_csv)
+    outputs.append(out_csv)
+    summary.append(f"Potential typos: {len(typos)}")
+
+    # Sidecar run log next to each CSV written — required by default so
+    # outputs are always traceable.
+    summary += ["Outputs written:", *(f"  {path}" for path in outputs)]
+    for path in outputs:
+        if not write_run_log(Path(path), summary) and REQUIRE_RUN_LOG:
+            logging.error(
+                "Run log could not be written. Set REQUIRE_RUN_LOG = False to "
+                "suppress this error when a sidecar file is genuinely impossible."
+            )
+            return 1
 
     logging.info("All done. Workspace retained at %s for inspection.", WORK_GDB)
     logging.info("Script completed successfully.")
