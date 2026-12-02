@@ -11,6 +11,9 @@ Outputs:
       A correction needs a same-base road within the candidate radius and
       exactly one recognized type within the larger ambiguity radius. These
       are review suggestions, not proof that the stop name is wrong.
+      Street types are those in USPS Publication 28, Appendix C1
+      (https://pe.usps.com/text/pub28/28apc_002.htm),
+      plus STREET_TYPE_ALIASES.
     - A <output stem>_runlog.txt sidecar next to each CSV written, with the
       run timestamp, a run summary (including the roadway field mapping
       chosen at the prompts), and the CONFIGURATION block verbatim.
@@ -32,7 +35,7 @@ import re
 import sys
 import zipfile
 from collections import defaultdict
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
@@ -68,56 +71,15 @@ STREET_TYPE_CANDIDATE_DISTANCE = 100
 STREET_TYPE_AMBIGUITY_DISTANCE = 200
 STREET_TYPE_OUTPUT_CSV = "street_type_mismatches.csv"
 
-# Explicit aliases for this additional check; extend for local naming practices.
-# Unknown/missing types are not proposed as corrections. These aliases do not
-# change the existing fuzzy typo check's normalization.
+# Street types come from the USPS list below the CONFIGURATION section
+# (Publication 28, Appendix C1, Street Suffix Abbreviations:
+# https://pe.usps.com/text/pub28/28apc_002.htm).
+# Add local spellings here as lower-case spelling -> USPS standard
+# abbreviation; they take precedence over the USPS list. Map a spelling to ""
+# to stop recognizing it. Unrecognized types are not proposed as corrections.
+# These aliases do not change the existing fuzzy typo check's normalization.
 STREET_TYPE_ALIASES = {
-    "aly": "ALY",
-    "alley": "ALY",
-    "ave": "AVE",
-    "av": "AVE",
-    "avenue": "AVE",
-    "blvd": "BLVD",
-    "boulevard": "BLVD",
-    "cir": "CIR",
-    "circle": "CIR",
-    "ct": "CT",
-    "court": "CT",
-    "cts": "CTS",
-    "courts": "CTS",
-    "cres": "CRES",
-    "crescent": "CRES",
-    "dr": "DR",
-    "drive": "DR",
-    "expy": "EXPY",
-    "expressway": "EXPY",
-    "fwy": "FWY",
-    "freeway": "FWY",
-    "hwy": "HWY",
-    "highway": "HWY",
-    "ln": "LN",
     "la": "LN",  # Local stop-name abbreviation, e.g. WILTSHIRE LA.
-    "lane": "LN",
-    "loop": "LOOP",
-    "pkwy": "PKWY",
-    "parkway": "PKWY",
-    "pl": "PL",
-    "place": "PL",
-    "plz": "PLZ",
-    "plaza": "PLZ",
-    "rd": "RD",
-    "road": "RD",
-    "sq": "SQ",
-    "square": "SQ",
-    "st": "ST",
-    "street": "ST",
-    "ter": "TER",
-    "terrace": "TER",
-    "trl": "TRL",
-    "trail": "TRL",
-    "tpke": "TPKE",
-    "turnpike": "TPKE",
-    "way": "WAY",
 }
 
 # Roadway field requirements
@@ -148,6 +110,221 @@ REQUIRE_RUN_LOG: bool = True
 arcpy.env.overwriteOutput = True
 
 # === END CONFIG ===
+
+# =============================================================================
+# REFERENCE DATA
+# =============================================================================
+
+# Street suffixes from USPS Publication 28, Appendix C1, Street Suffix
+# Abbreviations: https://pe.usps.com/text/pub28/28apc_002.htm
+# Postal Service standard abbreviation -> the primary suffix name(s) and the
+# commonly used spellings the table lists. Where two primary names share a
+# standard (PARK and PARKS), their spellings are merged.
+USPS_STREET_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "ALY": ("ALLEY", "ALLEE", "ALLY", "ALY"),
+    "ANX": ("ANEX", "ANNEX", "ANNX", "ANX"),
+    "ARC": ("ARCADE", "ARC"),
+    "AVE": ("AVENUE", "AV", "AVE", "AVEN", "AVENU", "AVN", "AVNUE"),
+    "BYU": ("BAYOU", "BAYOO"),
+    "BCH": ("BEACH", "BCH"),
+    "BND": ("BEND", "BND"),
+    "BLF": ("BLUFF", "BLF", "BLUF"),
+    "BLFS": ("BLUFFS",),
+    "BTM": ("BOTTOM", "BOT", "BTM", "BOTTM"),
+    "BLVD": ("BOULEVARD", "BLVD", "BOUL", "BOULV"),
+    "BR": ("BRANCH", "BR", "BRNCH"),
+    "BRG": ("BRIDGE", "BRDGE", "BRG"),
+    "BRK": ("BROOK", "BRK"),
+    "BRKS": ("BROOKS",),
+    "BG": ("BURG",),
+    "BGS": ("BURGS",),
+    "BYP": ("BYPASS", "BYP", "BYPA", "BYPAS", "BYPS"),
+    "CP": ("CAMP", "CP", "CMP"),
+    "CYN": ("CANYON", "CANYN", "CNYN"),
+    "CPE": ("CAPE", "CPE"),
+    "CSWY": ("CAUSEWAY", "CAUSWA", "CSWY"),
+    "CTR": ("CENTER", "CEN", "CENT", "CENTR", "CENTRE", "CNTER", "CNTR", "CTR"),
+    "CTRS": ("CENTERS",),
+    "CIR": ("CIRCLE", "CIR", "CIRC", "CIRCL", "CRCL", "CRCLE"),
+    "CIRS": ("CIRCLES",),
+    "CLF": ("CLIFF", "CLF"),
+    "CLFS": ("CLIFFS", "CLFS"),
+    "CLB": ("CLUB", "CLB"),
+    "CMN": ("COMMON",),
+    "CMNS": ("COMMONS",),
+    "COR": ("CORNER", "COR"),
+    "CORS": ("CORNERS", "CORS"),
+    "CRSE": ("COURSE", "CRSE"),
+    "CT": ("COURT", "CT"),
+    "CTS": ("COURTS", "CTS"),
+    "CV": ("COVE", "CV"),
+    "CVS": ("COVES",),
+    "CRK": ("CREEK", "CRK"),
+    "CRES": ("CRESCENT", "CRES", "CRSENT", "CRSNT"),
+    "CRST": ("CREST",),
+    "XING": ("CROSSING", "CRSSNG", "XING"),
+    "XRD": ("CROSSROAD",),
+    "XRDS": ("CROSSROADS",),
+    "CURV": ("CURVE",),
+    "DL": ("DALE", "DL"),
+    "DM": ("DAM", "DM"),
+    "DV": ("DIVIDE", "DIV", "DV", "DVD"),
+    "DR": ("DRIVE", "DR", "DRIV", "DRV"),
+    "DRS": ("DRIVES",),
+    "EST": ("ESTATE", "EST"),
+    "ESTS": ("ESTATES", "ESTS"),
+    "EXPY": ("EXPRESSWAY", "EXP", "EXPR", "EXPRESS", "EXPW", "EXPY"),
+    "EXT": ("EXTENSION", "EXT", "EXTN", "EXTNSN"),
+    "EXTS": ("EXTENSIONS", "EXTS"),
+    "FALL": ("FALL",),
+    "FLS": ("FALLS", "FLS"),
+    "FRY": ("FERRY", "FRRY", "FRY"),
+    "FLD": ("FIELD", "FLD"),
+    "FLDS": ("FIELDS", "FLDS"),
+    "FLT": ("FLAT", "FLT"),
+    "FLTS": ("FLATS", "FLTS"),
+    "FRD": ("FORD", "FRD"),
+    "FRDS": ("FORDS",),
+    "FRST": ("FOREST", "FORESTS", "FRST"),
+    "FRG": ("FORGE", "FORG", "FRG"),
+    "FRGS": ("FORGES",),
+    "FRK": ("FORK", "FRK"),
+    "FRKS": ("FORKS", "FRKS"),
+    "FT": ("FORT", "FRT", "FT"),
+    "FWY": ("FREEWAY", "FREEWY", "FRWAY", "FRWY", "FWY"),
+    "GDN": ("GARDEN", "GARDN", "GRDEN", "GRDN"),
+    "GDNS": ("GARDENS", "GDNS", "GRDNS"),
+    "GTWY": ("GATEWAY", "GATEWY", "GATWAY", "GTWAY", "GTWY"),
+    "GLN": ("GLEN", "GLN"),
+    "GLNS": ("GLENS",),
+    "GRN": ("GREEN", "GRN"),
+    "GRNS": ("GREENS",),
+    "GRV": ("GROVE", "GROV", "GRV"),
+    "GRVS": ("GROVES",),
+    "HBR": ("HARBOR", "HARB", "HARBR", "HBR", "HRBOR"),
+    "HBRS": ("HARBORS",),
+    "HVN": ("HAVEN", "HVN"),
+    "HTS": ("HEIGHTS", "HT", "HTS"),
+    "HWY": ("HIGHWAY", "HIGHWY", "HIWAY", "HIWY", "HWAY", "HWY"),
+    "HL": ("HILL", "HL"),
+    "HLS": ("HILLS", "HLS"),
+    "HOLW": ("HOLLOW", "HLLW", "HOLLOWS", "HOLW", "HOLWS"),
+    "INLT": ("INLET", "INLT"),
+    "IS": ("ISLAND", "IS", "ISLND"),
+    "ISS": ("ISLANDS", "ISLNDS", "ISS"),
+    "ISLE": ("ISLE", "ISLES"),
+    "JCT": ("JUNCTION", "JCT", "JCTION", "JCTN", "JUNCTN", "JUNCTON"),
+    "JCTS": ("JUNCTIONS", "JCTNS", "JCTS"),
+    "KY": ("KEY", "KY"),
+    "KYS": ("KEYS", "KYS"),
+    "KNL": ("KNOLL", "KNL", "KNOL"),
+    "KNLS": ("KNOLLS", "KNLS"),
+    "LK": ("LAKE", "LK"),
+    "LKS": ("LAKES", "LKS"),
+    "LAND": ("LAND",),
+    "LNDG": ("LANDING", "LNDG", "LNDNG"),
+    "LN": ("LANE", "LN"),
+    "LGT": ("LIGHT", "LGT"),
+    "LGTS": ("LIGHTS",),
+    "LF": ("LOAF", "LF"),
+    "LCK": ("LOCK", "LCK"),
+    "LCKS": ("LOCKS", "LCKS"),
+    "LDG": ("LODGE", "LDG", "LDGE", "LODG"),
+    "LOOP": ("LOOP", "LOOPS"),
+    "MALL": ("MALL",),
+    "MNR": ("MANOR", "MNR"),
+    "MNRS": ("MANORS", "MNRS"),
+    "MDW": ("MEADOW",),
+    "MDWS": ("MEADOWS", "MDW", "MDWS", "MEDOWS"),
+    "MEWS": ("MEWS",),
+    "ML": ("MILL",),
+    "MLS": ("MILLS",),
+    "MSN": ("MISSION", "MISSN", "MSSN"),
+    "MTWY": ("MOTORWAY",),
+    "MT": ("MOUNT", "MNT", "MT"),
+    "MTN": ("MOUNTAIN", "MNTAIN", "MNTN", "MOUNTIN", "MTIN", "MTN"),
+    "MTNS": ("MOUNTAINS", "MNTNS"),
+    "NCK": ("NECK", "NCK"),
+    "ORCH": ("ORCHARD", "ORCH", "ORCHRD"),
+    "OVAL": ("OVAL", "OVL"),
+    "OPAS": ("OVERPASS",),
+    "PARK": ("PARK", "PRK", "PARKS"),
+    "PKWY": ("PARKWAY", "PARKWY", "PKWAY", "PKWY", "PKY", "PARKWAYS", "PKWYS"),
+    "PASS": ("PASS",),
+    "PSGE": ("PASSAGE",),
+    "PATH": ("PATH", "PATHS"),
+    "PIKE": ("PIKE", "PIKES"),
+    "PNE": ("PINE",),
+    "PNES": ("PINES", "PNES"),
+    "PL": ("PLACE", "PL"),
+    "PLN": ("PLAIN", "PLN"),
+    "PLNS": ("PLAINS", "PLNS"),
+    "PLZ": ("PLAZA", "PLZ", "PLZA"),
+    "PT": ("POINT", "PT"),
+    "PTS": ("POINTS", "PTS"),
+    "PRT": ("PORT", "PRT"),
+    "PRTS": ("PORTS", "PRTS"),
+    "PR": ("PRAIRIE", "PR", "PRR"),
+    "RADL": ("RADIAL", "RAD", "RADIEL", "RADL"),
+    "RAMP": ("RAMP",),
+    "RNCH": ("RANCH", "RANCHES", "RNCH", "RNCHS"),
+    "RPD": ("RAPID", "RPD"),
+    "RPDS": ("RAPIDS", "RPDS"),
+    "RST": ("REST", "RST"),
+    "RDG": ("RIDGE", "RDG", "RDGE"),
+    "RDGS": ("RIDGES", "RDGS"),
+    "RIV": ("RIVER", "RIV", "RVR", "RIVR"),
+    "RD": ("ROAD", "RD"),
+    "RDS": ("ROADS", "RDS"),
+    "RTE": ("ROUTE",),
+    "ROW": ("ROW",),
+    "RUE": ("RUE",),
+    "RUN": ("RUN",),
+    "SHL": ("SHOAL", "SHL"),
+    "SHLS": ("SHOALS", "SHLS"),
+    "SHR": ("SHORE", "SHOAR", "SHR"),
+    "SHRS": ("SHORES", "SHOARS", "SHRS"),
+    "SKWY": ("SKYWAY",),
+    "SPG": ("SPRING", "SPG", "SPNG", "SPRNG"),
+    "SPGS": ("SPRINGS", "SPGS", "SPNGS", "SPRNGS"),
+    "SPUR": ("SPUR", "SPURS"),
+    "SQ": ("SQUARE", "SQ", "SQR", "SQRE", "SQU"),
+    "SQS": ("SQUARES", "SQRS"),
+    "STA": ("STATION", "STA", "STATN", "STN"),
+    "STRA": ("STRAVENUE", "STRA", "STRAV", "STRAVEN", "STRAVN", "STRVN", "STRVNUE"),
+    "STRM": ("STREAM", "STREME", "STRM"),
+    "ST": ("STREET", "STRT", "ST", "STR"),
+    "STS": ("STREETS",),
+    "SMT": ("SUMMIT", "SMT", "SUMIT", "SUMITT"),
+    "TER": ("TERRACE", "TER", "TERR"),
+    "TRWY": ("THROUGHWAY",),
+    "TRCE": ("TRACE", "TRACES", "TRCE"),
+    "TRAK": ("TRACK", "TRACKS", "TRAK", "TRK", "TRKS"),
+    "TRFY": ("TRAFFICWAY",),
+    "TRL": ("TRAIL", "TRAILS", "TRL", "TRLS"),
+    "TRLR": ("TRAILER", "TRLR", "TRLRS"),
+    "TUNL": ("TUNNEL", "TUNEL", "TUNL", "TUNLS", "TUNNELS", "TUNNL"),
+    "TPKE": ("TURNPIKE", "TRNPK", "TURNPK"),
+    "UPAS": ("UNDERPASS",),
+    "UN": ("UNION", "UN"),
+    "UNS": ("UNIONS",),
+    "VLY": ("VALLEY", "VALLY", "VLLY", "VLY"),
+    "VLYS": ("VALLEYS", "VLYS"),
+    "VIA": ("VIADUCT", "VDCT", "VIA", "VIADCT"),
+    "VW": ("VIEW", "VW"),
+    "VWS": ("VIEWS", "VWS"),
+    "VLG": ("VILLAGE", "VILL", "VILLAG", "VILLG", "VILLIAGE", "VLG"),
+    "VLGS": ("VILLAGES", "VLGS"),
+    "VL": ("VILLE", "VL"),
+    "VIS": ("VISTA", "VIS", "VIST", "VST", "VSTA"),
+    "WALK": ("WALK", "WALKS"),
+    "WALL": ("WALL",),
+    "WAY": ("WAY", "WY"),
+    "WAYS": ("WAYS",),
+    "WL": ("WELL",),
+    "WLS": ("WELLS", "WLS"),
+}
+
 
 # =============================================================================
 # FUNCTIONS
@@ -651,14 +828,50 @@ def distance_in_sr_units(value: float, unit: str, meters_per_unit: float) -> flo
     return value * factor / meters_per_unit
 
 
-def parse_street_type(name: str) -> tuple[str, str]:
+def build_street_type_lookup(local_aliases: Mapping[str, str]) -> dict[str, str]:
+    """Map each recognized street-type spelling to its USPS standard abbreviation.
+
+    Combines :data:`USPS_STREET_SUFFIXES` with *local_aliases*. Each standard
+    abbreviation maps to itself ahead of any other listing: Publication 28
+    lists MDW, the standard for MEADOW, as a common spelling of MEADOWS.
+    Local aliases take precedence over both; one mapped to ``""`` stops that
+    spelling from being recognized.
+
+    Args:
+        local_aliases: Lower-case spelling -> standard abbreviation, such as
+            STREET_TYPE_ALIASES.
+
+    Returns:
+        Lower-case spelling -> upper-case standard abbreviation.
+    """
+    lookup: dict[str, str] = {}
+    for standard, spellings in USPS_STREET_SUFFIXES.items():
+        for spelling in spellings:
+            lookup.setdefault(spelling.lower(), standard)
+    lookup.update({standard.lower(): standard for standard in USPS_STREET_SUFFIXES})
+    lookup.update({k.strip().lower(): v.strip().upper() for k, v in local_aliases.items()})
+    return lookup
+
+
+def parse_street_type(name: str, street_types: Mapping[str, str] | None = None) -> tuple[str, str]:
     """Return a normalized base (including direction) and canonical street type.
 
     Recognize a type only at the end, optionally before a trailing direction.
     This preserves 'St Johns' and 'Old Court Rd'. A one-word name such as
     'Broadway' or 'Court' has no inferred type. Unknown types remain in the
     base and return an empty type; extend STREET_TYPE_ALIASES to recognize them.
+
+    Args:
+        name: A road name or one street from a stop name.
+        street_types: Output of :func:`build_street_type_lookup`. Defaults to
+            the USPS list plus STREET_TYPE_ALIASES; pass a prebuilt lookup
+            when parsing many names.
+
+    Returns:
+        ``(base, street type)``; the type is ``""`` when none is recognized.
     """
+    if street_types is None:
+        street_types = build_street_type_lookup(STREET_TYPE_ALIASES)
     words = normalize_street(name, set()).split()
     if not words:
         return "", ""
@@ -684,7 +897,7 @@ def parse_street_type(name: str) -> tuple[str, str]:
         position -= 1
     if position < 1:
         return " ".join(words), ""
-    street_type = STREET_TYPE_ALIASES.get(words[position], "")
+    street_type = street_types.get(words[position], "")
     if street_type:
         del words[position]
     return " ".join(words), street_type
@@ -816,19 +1029,20 @@ def detect_street_type_mismatches(
     ):
         raise ValueError("Require finite radii with 0 < candidate_distance <= ambiguity_distance.")
 
+    street_types = build_street_type_lookup(STREET_TYPE_ALIASES)
     findings = []
     for rec in stops_df.itertuples(index=False):
         sid, sname = str(rec.stop_id), str(rec.stop_name)
         nearby = []
         for name, distance in nearby_roads.get(sid, []):
             if distance <= ambiguity_distance:
-                base, street_type = parse_street_type(name)
+                base, street_type = parse_street_type(name, street_types)
                 nearby.append((base, street_type, str(name), distance))
 
         # An empty modifier set preserves types while reusing the existing
         # intersection-name splitting rules. Compare each named street alone.
         for street in split_stop_name(sname, set()):
-            base, stop_type = parse_street_type(street)
+            base, stop_type = parse_street_type(street, street_types)
             if not base or not stop_type:
                 continue
             same_base = [road for road in nearby if road[0] == base]

@@ -7,6 +7,7 @@ runs with its geoprocessing steps replaced by fakes.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import re
 import sys
@@ -528,7 +529,11 @@ def test_distance_in_sr_units_rejects_unprojected_sr(mod: types.ModuleType) -> N
         ("Buckley's Gate Dr", ("buckleys gate", "DR")),
         ("Broadway", ("broadway", "")),
         ("Court", ("court", "")),
-        ("Columbia Pike", ("columbia pike", "")),
+        ("Columbia Pike", ("columbia", "PIKE")),
+        ("Hunter Mill Crossing", ("hunter mill", "XING")),
+        ("Shady Grove Place", ("shady grove", "PL")),
+        ("Green Mdw", ("green", "MDW")),
+        ("Elm Cutoff", ("elm cutoff", "")),
         ("", ("", "")),
     ],
 )
@@ -677,7 +682,7 @@ def test_street_type_keeps_trailing_direction_in_base(mod: types.ModuleType) -> 
 
 @pytest.mark.parametrize(
     ("stop_name", "road"),
-    [("Broadway", "Broadway St"), ("Columbia Pike", "Columbia Rd")],
+    [("Broadway", "Broadway St"), ("Elm Cutoff", "Elm Rd")],
 )
 def test_street_type_skips_stop_without_recognized_type(
     mod: types.ModuleType, stop_name: str, road: str
@@ -777,3 +782,47 @@ def test_extract_config_block_reads_this_scripts_configuration(mod: types.Module
     block = mod.extract_config_block(mod.resolve_source_file())
     assert "GTFS_FOLDER" in block
     assert "REQUIRE_RUN_LOG" in block
+
+
+# ---------------------------------------------------------------------------
+# build_street_type_lookup (USPS Publication 28, Appendix C1)
+# ---------------------------------------------------------------------------
+
+
+def test_build_street_type_lookup_uses_usps_list(mod: types.ModuleType) -> None:
+    lookup = mod.build_street_type_lookup({})
+    assert len(mod.USPS_STREET_SUFFIXES) == 202  # 206 primary names, 4 share a standard
+    assert lookup["pike"] == lookup["pikes"] == "PIKE"
+    assert lookup["parks"] == "PARK"
+    assert lookup["place"] == "PL"  # primary name, though not listed as a spelling
+    assert lookup["mdw"] == "MDW"  # MEADOW's standard, also listed under MEADOWS
+    assert lookup["meadows"] == "MDWS"
+    assert lookup["tpke"] == "TPKE"  # standards map to themselves
+    assert "la" not in lookup  # not in Publication 28
+
+
+def test_build_street_type_lookup_local_aliases_take_precedence(mod: types.ModuleType) -> None:
+    lookup = mod.build_street_type_lookup({"LA": "ln", "lake": ""})
+    assert lookup["la"] == "LN"
+    assert mod.parse_street_type("Burke Lake", lookup) == ("burke lake", "")
+
+
+def test_street_type_flags_pike(mod: types.ModuleType) -> None:
+    out = _type_check(mod, "Columbia Rd", [("Columbia Pike", 30.0)])
+    assert out["road_street_type"].tolist() == ["PIKE"]
+
+
+def test_street_type_lists_match_geopandas_script(mod: types.ModuleType) -> None:
+    # The two scripts carry separate copies; read the other one's as data.
+    source = Path("scripts/gtfs_data_quality/stop_vs_roadname_checker_gpd.py").read_text(
+        encoding="utf-8"
+    )
+    values = {}
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            name = getattr(target, "id", "")
+            if name in ("USPS_STREET_SUFFIXES", "STREET_TYPE_ALIASES") and node.value is not None:
+                values[name] = ast.literal_eval(node.value)
+    assert values["USPS_STREET_SUFFIXES"] == mod.USPS_STREET_SUFFIXES
+    assert values["STREET_TYPE_ALIASES"] == mod.STREET_TYPE_ALIASES

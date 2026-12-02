@@ -758,7 +758,11 @@ def test_load_gtfs_data_keeps_literal_na(tmp_path: Path) -> None:
         ("Buckley's Gate Dr", ("buckleys gate", "DR")),
         ("Broadway", ("broadway", "")),
         ("Court", ("court", "")),
-        ("Columbia Pike", ("columbia pike", "")),
+        ("Columbia Pike", ("columbia", "PIKE")),
+        ("Hunter Mill Crossing", ("hunter mill", "XING")),
+        ("Shady Grove Place", ("shady grove", "PL")),
+        ("Green Mdw", ("green", "MDW")),
+        ("Elm Cutoff", ("elm cutoff", "")),
         ("", ("", "")),
     ],
 )
@@ -857,7 +861,7 @@ def test_street_type_keeps_trailing_direction_in_base() -> None:
 
 @pytest.mark.parametrize(
     ("stop_name", "road"),
-    [("Broadway", "Broadway St"), ("Columbia Pike", "Columbia Rd")],
+    [("Broadway", "Broadway St"), ("Elm Cutoff", "Elm Rd")],
 )
 def test_street_type_skips_stop_without_recognized_type(stop_name: str, road: str) -> None:
     assert _type_check(stop_name, [(road, 30)]).empty
@@ -985,3 +989,31 @@ def test_extract_config_block_reads_this_scripts_configuration() -> None:
     block = target.extract_config_block(target.resolve_source_file())
     assert "GTFS_FOLDER" in block
     assert "REQUIRE_RUN_LOG" in block
+
+
+# ---------------------------------------------------------------------------
+# build_street_type_lookup (USPS Publication 28, Appendix C1)
+# ---------------------------------------------------------------------------
+
+
+def test_build_street_type_lookup_uses_usps_list() -> None:
+    lookup = target.build_street_type_lookup({})
+    assert len(target.USPS_STREET_SUFFIXES) == 202  # 206 primary names, 4 share a standard
+    assert lookup["pike"] == lookup["pikes"] == "PIKE"
+    assert lookup["parks"] == "PARK"
+    assert lookup["place"] == "PL"  # primary name, though not listed as a spelling
+    assert lookup["mdw"] == "MDW"  # MEADOW's standard, also listed under MEADOWS
+    assert lookup["meadows"] == "MDWS"
+    assert lookup["tpke"] == "TPKE"  # standards map to themselves
+    assert "la" not in lookup  # not in Publication 28
+
+
+def test_build_street_type_lookup_local_aliases_take_precedence() -> None:
+    lookup = target.build_street_type_lookup({"LA": "ln", "lake": ""})
+    assert lookup["la"] == "LN"
+    assert target.parse_street_type("Burke Lake", lookup) == ("burke lake", "")
+
+
+def test_street_type_flags_pike() -> None:
+    out = _type_check("Columbia Rd", [("Columbia Pike", 30)])
+    assert out["road_street_type"].tolist() == ["PIKE"]
