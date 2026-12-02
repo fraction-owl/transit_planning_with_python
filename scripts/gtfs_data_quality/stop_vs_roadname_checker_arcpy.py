@@ -7,6 +7,10 @@ to adjacent street names. Intended for QA of stop name consistency in GIS-based 
 Outputs:
     - CSV of potential stop name typos and similarity scores. The CSV is
       rewritten on every run; a run with no findings writes a header-only CSV.
+    - Separate street_type_mismatches.csv when CHECK_STREET_TYPES is enabled.
+      A correction needs a same-base road within the candidate radius and
+      exactly one recognized type within the larger ambiguity radius. These
+      are review suggestions, not proof that the stop name is wrong.
     - File geodatabase with intermediate feature classes for inspection.
 
 Typical usage:
@@ -19,6 +23,7 @@ from __future__ import annotations
 import datetime as _dt  # aliased: notebooks often rebind 'datetime' to the module
 import difflib
 import logging
+import math
 import os
 import re
 import sys
@@ -50,6 +55,67 @@ TARGET_CRS = 2248  # example: NAD83 / Maryland (US ft). change if needed
 BUFFER_DISTANCE = 50
 BUFFER_DISTANCE_UNIT = "feet"  # 'feet' or 'meters'
 SIMILARITY_THRESHOLD = 80  # 0-100
+
+# Suffix candidates must be within the candidate radius. Competing variants
+# are checked within the larger ambiguity radius. Both use BUFFER_DISTANCE_UNIT
+# and are independent of the fuzzy check's BUFFER_DISTANCE. Suitable values
+# depend on the local road layout.
+CHECK_STREET_TYPES = True
+STREET_TYPE_CANDIDATE_DISTANCE = 100
+STREET_TYPE_AMBIGUITY_DISTANCE = 200
+STREET_TYPE_OUTPUT_CSV = "street_type_mismatches.csv"
+
+# Explicit aliases for this additional check; extend for local naming practices.
+# Unknown/missing types are not proposed as corrections. These aliases do not
+# change the existing fuzzy typo check's normalization.
+STREET_TYPE_ALIASES = {
+    "aly": "ALY",
+    "alley": "ALY",
+    "ave": "AVE",
+    "av": "AVE",
+    "avenue": "AVE",
+    "blvd": "BLVD",
+    "boulevard": "BLVD",
+    "cir": "CIR",
+    "circle": "CIR",
+    "ct": "CT",
+    "court": "CT",
+    "cts": "CTS",
+    "courts": "CTS",
+    "cres": "CRES",
+    "crescent": "CRES",
+    "dr": "DR",
+    "drive": "DR",
+    "expy": "EXPY",
+    "expressway": "EXPY",
+    "fwy": "FWY",
+    "freeway": "FWY",
+    "hwy": "HWY",
+    "highway": "HWY",
+    "ln": "LN",
+    "la": "LN",  # Local stop-name abbreviation, e.g. WILTSHIRE LA.
+    "lane": "LN",
+    "loop": "LOOP",
+    "pkwy": "PKWY",
+    "parkway": "PKWY",
+    "pl": "PL",
+    "place": "PL",
+    "plz": "PLZ",
+    "plaza": "PLZ",
+    "rd": "RD",
+    "road": "RD",
+    "sq": "SQ",
+    "square": "SQ",
+    "st": "ST",
+    "street": "ST",
+    "ter": "TER",
+    "terrace": "TER",
+    "trl": "TRL",
+    "trail": "TRL",
+    "tpke": "TPKE",
+    "turnpike": "TPKE",
+    "way": "WAY",
+}
 
 # Roadway field requirements
 REQUIRED_COLUMNS_ROADWAY = [
@@ -544,6 +610,249 @@ def detect_typos(
     return pd.DataFrame(out_rows).sort_values("similarity_score", ascending=False).drop_duplicates()
 
 
+# -----------------------------------------------------------------------------
+# STREET-TYPE CHECK
+# -----------------------------------------------------------------------------
+
+# Metres per unit for the units BUFFER_DISTANCE_UNIT accepts.
+UNIT_TO_METRES: dict[str, float] = {"feet": 0.3048, "meters": 1.0}
+
+
+def distance_in_sr_units(value: float, unit: str, meters_per_unit: float) -> float:
+    """Convert a distance into the linear units of a projected spatial reference.
+
+    Args:
+        value: The distance to convert.
+        unit: The unit of *value*; a key of :data:`UNIT_TO_METRES`.
+        meters_per_unit: Metres per linear unit of the spatial reference, e.g.
+            ``arcpy.SpatialReference(2248).metersPerUnit``.
+
+    Returns:
+        The distance expressed in the spatial reference's linear units.
+
+    Raises:
+        ValueError: If *unit* is not supported or *meters_per_unit* is not
+            positive (the spatial reference is not projected).
+    """
+    factor = UNIT_TO_METRES.get(unit.strip().lower())
+    if factor is None:
+        raise ValueError(f"Unit '{unit}' not supported; use one of {sorted(UNIT_TO_METRES)}.")
+    if not meters_per_unit or meters_per_unit <= 0:
+        raise ValueError("Street-type checks require a projected TARGET_CRS with linear units.")
+    return value * factor / meters_per_unit
+
+
+def parse_street_type(name: str) -> tuple[str, str]:
+    """Return a normalized base (including direction) and canonical street type.
+
+    Recognize a type only at the end, optionally before a trailing direction.
+    This preserves 'St Johns' and 'Old Court Rd'. A one-word name such as
+    'Broadway' or 'Court' has no inferred type. Unknown types remain in the
+    base and return an empty type; extend STREET_TYPE_ALIASES to recognize them.
+    """
+    words = normalize_street(name, set()).split()
+    if not words:
+        return "", ""
+    directions = {"n", "s", "e", "w", "ne", "nw", "se", "sw", "nb", "sb", "eb", "wb"}
+    directions.update(
+        {
+            "north",
+            "south",
+            "east",
+            "west",
+            "northeast",
+            "northwest",
+            "southeast",
+            "southwest",
+            "northbound",
+            "southbound",
+            "eastbound",
+            "westbound",
+        }
+    )
+    position = len(words) - 1
+    if words[position] in directions:
+        position -= 1
+    if position < 1:
+        return " ".join(words), ""
+    street_type = STREET_TYPE_ALIASES.get(words[position], "")
+    if street_type:
+        del words[position]
+    return " ".join(words), street_type
+
+
+def within_distance_join_fc(target: str, join: str, out_fc: str, dist: float, unit: str) -> None:
+    """Join each target feature to every join feature within a distance.
+
+    Args:
+        target: The target feature class (stop points).
+        join: The feature class to join (roads).
+        out_fc: The path for the output feature class. Its ``TARGET_FID`` and
+            ``JOIN_FID`` fields hold the object IDs of each pair.
+        dist: The search distance.
+        unit: The units for the search distance (e.g., 'feet', 'meters').
+    """
+    if arcpy.Exists(out_fc):
+        arcpy.management.Delete(out_fc)
+    arcpy.analysis.SpatialJoin(
+        target,
+        join,
+        out_fc,
+        join_operation="JOIN_ONE_TO_MANY",
+        join_type="KEEP_COMMON",
+        match_option="WITHIN_A_DISTANCE",
+        search_radius=f"{dist} {unit}",
+    )
+
+
+def road_distances_by_stop(
+    join_fc: str, stops_fc: str, roads_fc: str, fullname: str
+) -> dict[str, list[tuple[str, float]]]:
+    """Map each stop ID to the name and distance of every road joined to it.
+
+    Args:
+        join_fc: Output of :func:`within_distance_join_fc`, with the stop
+            points as target and the roads as join features.
+        stops_fc: The stop points used as the join target.
+        roads_fc: The roads used as the join features.
+        fullname: The field containing the full roadway name.
+
+    Returns:
+        A dictionary mapping each ``stop_id`` to ``(road name, distance)``
+        pairs, one per joined road feature. Distances are planar, in the
+        layers' shared linear units. Stops with no joined road are absent.
+    """
+    pairs = []
+    with arcpy.da.SearchCursor(join_fc, ["TARGET_FID", "JOIN_FID"]) as cur:
+        for target_fid, join_fid in cur:
+            if join_fid is not None and join_fid >= 0:
+                pairs.append((target_fid, join_fid))
+    stop_fids = {target_fid for target_fid, _ in pairs}
+    road_fids = {join_fid for _, join_fid in pairs}
+
+    stops = {}
+    with arcpy.da.SearchCursor(stops_fc, ["OID@", "SHAPE@", "stop_id"]) as cur:
+        for oid, shape, stop_id in cur:
+            if oid in stop_fids and shape is not None:
+                stops[oid] = (shape, str(stop_id))
+    roads = {}
+    with arcpy.da.SearchCursor(roads_fc, ["OID@", "SHAPE@", fullname]) as cur:
+        for oid, shape, name in cur:
+            if oid in road_fids and shape is not None:
+                roads[oid] = (shape, name)
+
+    nearby: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    for target_fid, join_fid in pairs:
+        if target_fid in stops and join_fid in roads:
+            point, stop_id = stops[target_fid]
+            line, name = roads[join_fid]
+            nearby[stop_id].append((name, point.distanceTo(line)))
+    return dict(nearby)
+
+
+def detect_street_type_mismatches(
+    stops_df: pd.DataFrame,
+    nearby_roads: dict[str, list[tuple[str, float]]],
+    candidate_distance: float,
+    ambiguity_distance: float,
+    unit: str,
+) -> pd.DataFrame:
+    """Flag unique nearby type conflicts using two inclusive distance limits.
+
+    Distances use the layers' common projected units. A candidate must lie
+    within candidate_distance. All same-base road features within the larger
+    ambiguity_distance must have one recognized type, different from the
+    stop's type. A missing type on a same-base road also suppresses a finding.
+
+    Names come from FULLNAME. Base matching is exact after punctuation/case
+    normalization, with directional words preserved. Multiple segments or
+    equivalent type spellings count as one variant. Unknown types and missing
+    stop types are skipped. This check is independent of fuzzy similarity.
+
+    Args:
+        stops_df: DataFrame of GTFS stops with stop_id and stop_name.
+        nearby_roads: Output of :func:`road_distances_by_stop`: stop_id ->
+            ``(road name, distance)`` for roads within ambiguity_distance.
+        candidate_distance: Largest distance at which a road can be proposed.
+        ambiguity_distance: Distance within which competing types are sought.
+        unit: Name of the distance unit, reported in the output.
+
+    Returns:
+        A DataFrame with one row per flagged street in a stop name. Has the
+        same columns, with no rows, when nothing is found.
+
+    Raises:
+        ValueError: Unless 0 < candidate_distance <= ambiguity_distance and
+            both are finite.
+    """
+    columns = [
+        "stop_id",
+        "stop_name",
+        "street_in_stop_name",
+        "issue_type",
+        "street_base",
+        "stop_street_type",
+        "road_street_type",
+        "candidate_road_name",
+        "candidate_distance",
+        "distance_unit",
+        "candidate_radius",
+        "ambiguity_radius",
+    ]
+    if (
+        not math.isfinite(candidate_distance)
+        or not math.isfinite(ambiguity_distance)
+        or candidate_distance <= 0
+        or ambiguity_distance < candidate_distance
+    ):
+        raise ValueError("Require finite radii with 0 < candidate_distance <= ambiguity_distance.")
+
+    findings = []
+    for rec in stops_df.itertuples(index=False):
+        sid, sname = str(rec.stop_id), str(rec.stop_name)
+        nearby = []
+        for name, distance in nearby_roads.get(sid, []):
+            if distance <= ambiguity_distance:
+                base, street_type = parse_street_type(name)
+                nearby.append((base, street_type, str(name), distance))
+
+        # An empty modifier set preserves types while reusing the existing
+        # intersection-name splitting rules. Compare each named street alone.
+        for street in split_stop_name(sname, set()):
+            base, stop_type = parse_street_type(street)
+            if not base or not stop_type:
+                continue
+            same_base = [road for road in nearby if road[0] == base]
+            types = {road[1] for road in same_base}
+            if len(types) != 1 or "" in types or stop_type in types:
+                continue
+            candidates = [road for road in same_base if road[3] <= candidate_distance]
+            if not candidates:
+                continue
+            # One finding per named street; report the closest supporting
+            # segment, with a deterministic name tie-breaker.
+            candidate = min(candidates, key=lambda road: (road[3], road[2]))
+            findings.append(
+                {
+                    "stop_id": sid,
+                    "stop_name": sname,
+                    "street_in_stop_name": street,
+                    "issue_type": "street_type_mismatch",
+                    "street_base": base,
+                    "stop_street_type": stop_type,
+                    "road_street_type": candidate[1],
+                    "candidate_road_name": candidate[2],
+                    "candidate_distance": candidate[3],
+                    "distance_unit": unit,
+                    "candidate_radius": candidate_distance,
+                    "ambiguity_radius": ambiguity_distance,
+                }
+            )
+    return (
+        pd.DataFrame(findings, columns=pd.Index(columns)).drop_duplicates().reset_index(drop=True)
+    )
+
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -594,6 +903,34 @@ def main() -> int:
     type_field = col_map.get("RW_TYPE_US")
     mods = modifiers_from_roads(roads_proj, type_field) if type_field else set()
     logging.info("Found %d modifiers.", len(mods))
+
+    # Street-type check, on the projected stop points. A disabled check
+    # leaves any earlier street-type report untouched.
+    if CHECK_STREET_TYPES:
+        sr = arcpy.SpatialReference(TARGET_CRS)
+        candidate_distance = distance_in_sr_units(
+            STREET_TYPE_CANDIDATE_DISTANCE, BUFFER_DISTANCE_UNIT, sr.metersPerUnit
+        )
+        ambiguity_distance = distance_in_sr_units(
+            STREET_TYPE_AMBIGUITY_DISTANCE, BUFFER_DISTANCE_UNIT, sr.metersPerUnit
+        )
+        near_fc = fgdb_path(WORK_GDB, "stops_roads_near")
+        logging.info(
+            "Checking street types (%s/%s %s) …",
+            STREET_TYPE_CANDIDATE_DISTANCE,
+            STREET_TYPE_AMBIGUITY_DISTANCE,
+            BUFFER_DISTANCE_UNIT,
+        )
+        within_distance_join_fc(
+            stops_proj, roads_proj, near_fc, STREET_TYPE_AMBIGUITY_DISTANCE, BUFFER_DISTANCE_UNIT
+        )
+        nearby = road_distances_by_stop(near_fc, stops_proj, roads_proj, col_map["FULLNAME"])
+        type_df = detect_street_type_mismatches(
+            stops_df, nearby, candidate_distance, ambiguity_distance, sr.linearUnitName
+        )
+        type_csv = os.path.join(OUTPUT_DIR, STREET_TYPE_OUTPUT_CSV)
+        type_df.to_csv(type_csv, index=False)
+        logging.info("Wrote %d street-type mismatches → %s", len(type_df), type_csv)
 
     # Buffer stops
     stops_buf = fgdb_path(WORK_GDB, "stops_buf")

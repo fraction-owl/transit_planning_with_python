@@ -67,10 +67,11 @@ BUFFER_DISTANCE_UNIT = "feet"  # 'feet', 'meters', or 'us survey foot'
 
 # Suffix candidates must be within the candidate radius. Competing variants
 # are checked within the larger ambiguity radius. Both use BUFFER_DISTANCE_UNIT
-# and are independent of the fuzzy check's BUFFER_DISTANCE_VALUE.
+# and are independent of the fuzzy check's BUFFER_DISTANCE_VALUE. Suitable
+# values depend on the local road layout.
 CHECK_STREET_TYPES = True
-STREET_TYPE_CANDIDATE_DISTANCE_VALUE = 200
-STREET_TYPE_AMBIGUITY_DISTANCE_VALUE = 500
+STREET_TYPE_CANDIDATE_DISTANCE_VALUE = 100
+STREET_TYPE_AMBIGUITY_DISTANCE_VALUE = 200
 STREET_TYPE_OUTPUT_CSV_NAME = "street_type_mismatches.csv"
 
 # Explicit aliases for this additional check; extend for local naming practices.

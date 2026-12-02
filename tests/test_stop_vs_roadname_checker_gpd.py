@@ -734,3 +734,187 @@ def test_load_gtfs_data_keeps_literal_na(tmp_path: Path) -> None:
     )
     data = target.load_gtfs_data(str(tmp_path), files=["stops.txt"])
     assert data["stops"]["stop_id"].tolist() == ["NA"]
+
+
+# ---------------------------------------------------------------------------
+# parse_street_type
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("Wolftrap Rd", ("wolftrap", "RD")),
+        ("Wolftrap Road", ("wolftrap", "RD")),
+        ("WILTSHIRE LA", ("wiltshire", "LN")),
+        ("Park St SE", ("park se", "ST")),
+        ("N Washington St", ("n washington", "ST")),
+        ("St Johns Rd", ("st johns", "RD")),
+        ("Old Court Rd", ("old court", "RD")),
+        ("Buckley's Gate Dr", ("buckleys gate", "DR")),
+        ("Broadway", ("broadway", "")),
+        ("Court", ("court", "")),
+        ("Columbia Pike", ("columbia pike", "")),
+        ("", ("", "")),
+    ],
+)
+def test_parse_street_type(name: str, expected: tuple[str, str]) -> None:
+    assert target.parse_street_type(name) == expected
+
+
+def test_parse_street_type_non_string_is_empty() -> None:
+    assert target.parse_street_type(None) == ("", "")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# process_street_type_mismatches
+# ---------------------------------------------------------------------------
+
+
+def _type_check(
+    stop_name: str,
+    roads: list[tuple[str, float]],
+    candidate: float = 100.0,
+    ambiguity: float = 200.0,
+) -> pd.DataFrame:
+    """Check one stop at the origin; each road is a line ``offset`` metres north."""
+    stops = gpd.GeoDataFrame(
+        {"stop_id": ["1"], "stop_name": [stop_name]}, geometry=[Point(0, 0)], crs=TARGET_CRS
+    )
+    roads_gdf = gpd.GeoDataFrame(
+        {"FULLNAME": [name for name, _ in roads]},
+        geometry=[LineString([(-1000, offset), (1000, offset)]) for _, offset in roads],
+        crs=TARGET_CRS,
+    )
+    return target.process_street_type_mismatches(stops, roads_gdf, candidate, ambiguity)
+
+
+def test_street_type_flags_mismatch_within_candidate_radius() -> None:
+    out = _type_check("Wolftrap Dr", [("Wolftrap Rd", 30)])
+    assert out.to_dict("records") == [
+        {
+            "stop_id": "1",
+            "stop_name": "Wolftrap Dr",
+            "street_in_stop_name": "wolftrap dr",
+            "issue_type": "street_type_mismatch",
+            "street_base": "wolftrap",
+            "stop_street_type": "DR",
+            "road_street_type": "RD",
+            "candidate_road_name": "Wolftrap Rd",
+            "candidate_distance": 30.0,
+            "distance_unit": "metre",
+            "candidate_radius": 100.0,
+            "ambiguity_radius": 200.0,
+        }
+    ]
+
+
+def test_street_type_candidate_radius_is_inclusive() -> None:
+    assert len(_type_check("Wolftrap Dr", [("Wolftrap Rd", 100)])) == 1
+
+
+def test_street_type_skips_road_beyond_candidate_radius() -> None:
+    # Inside the ambiguity radius, but too far to be proposed.
+    assert _type_check("Wolftrap Dr", [("Wolftrap Rd", 150)]).empty
+
+
+def test_street_type_competing_type_within_ambiguity_radius_suppresses() -> None:
+    assert _type_check("Larne Dr", [("Larne Ct", 30), ("Larne Rd", 150)]).empty
+
+
+def test_street_type_competing_type_beyond_ambiguity_radius_is_ignored() -> None:
+    out = _type_check("Larne Dr", [("Larne Ct", 30), ("Larne Rd", 250)])
+    assert out["road_street_type"].tolist() == ["CT"]
+
+
+def test_street_type_same_base_road_without_type_suppresses() -> None:
+    assert _type_check("Elm Ave", [("Elm St", 30), ("Elm", 150)]).empty
+
+
+def test_street_type_equivalent_spelling_is_not_a_mismatch() -> None:
+    assert _type_check("Main St", [("Main Street", 30)]).empty
+
+
+def test_street_type_reports_closest_of_equivalent_variants() -> None:
+    out = _type_check("Main Ave", [("Main Street", 60), ("Main St", 30), ("Main St", 80)])
+    assert out["candidate_road_name"].tolist() == ["Main St"]
+    assert out["candidate_distance"].tolist() == [30.0]
+
+
+def test_street_type_checks_each_street_in_intersection_name() -> None:
+    out = _type_check("Oak Ave & Elm Rd", [("Oak St", 30), ("Elm Rd", 40)])
+    assert out["street_in_stop_name"].tolist() == ["oak ave"]
+
+
+def test_street_type_keeps_trailing_direction_in_base() -> None:
+    assert len(_type_check("Park St SE", [("Park Ave SE", 30)])) == 1
+    assert _type_check("Park St SE", [("Park Ave NE", 30)]).empty
+
+
+@pytest.mark.parametrize(
+    ("stop_name", "road"),
+    [("Broadway", "Broadway St"), ("Columbia Pike", "Columbia Rd")],
+)
+def test_street_type_skips_stop_without_recognized_type(stop_name: str, road: str) -> None:
+    assert _type_check(stop_name, [(road, 30)]).empty
+
+
+def test_street_type_empty_result_keeps_columns() -> None:
+    out = _type_check("Main St", [])
+    assert out.empty
+    assert "candidate_road_name" in out.columns
+
+
+@pytest.mark.parametrize(
+    ("candidate", "ambiguity"),
+    [(0.0, 200.0), (300.0, 200.0), (float("nan"), 200.0), (100.0, float("inf"))],
+)
+def test_street_type_rejects_invalid_radii(candidate: float, ambiguity: float) -> None:
+    with pytest.raises(ValueError, match="candidate_distance <= ambiguity_distance"):
+        _type_check("Main St", [("Main Rd", 30)], candidate, ambiguity)
+
+
+def test_street_type_rejects_mismatched_crs() -> None:
+    stops = gpd.GeoDataFrame(
+        {"stop_id": ["1"], "stop_name": ["Main St"]}, geometry=[Point(0, 0)], crs=TARGET_CRS
+    )
+    roads = _make_roads_gdf(["Main Rd"]).to_crs("EPSG:4326")
+    with pytest.raises(ValueError, match="matching projected CRSs"):
+        target.process_street_type_mismatches(stops, roads, 100.0, 200.0)
+
+
+def test_street_type_rejects_buffered_stops() -> None:
+    stops = gpd.GeoDataFrame(
+        {"stop_id": ["1"], "stop_name": ["Main St"]}, geometry=[Point(0, 0)], crs=TARGET_CRS
+    )
+    buffered = target.create_buffered_stops(stops, 10.0)
+    with pytest.raises(ValueError, match="point geometries"):
+        target.process_street_type_mismatches(buffered, _make_roads_gdf(["Main Rd"]), 100.0, 200.0)
+
+
+def test_main_writes_street_type_mismatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The stop sits on "Main Rd".
+    _run_main(tmp_path, monkeypatch, "Main St")
+    out = pd.read_csv(tmp_path / "out" / target.STREET_TYPE_OUTPUT_CSV_NAME, dtype=str)
+    assert out["candidate_road_name"].tolist() == ["Main Rd"]
+    assert out["stop_street_type"].tolist() == ["ST"]
+
+
+def test_main_street_type_radius_is_separate_from_fuzzy_buffer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 20 m (~66 ft) from the road: outside the 50 ft fuzzy buffer, inside 100 ft.
+    monkeypatch.setattr(target, "STREET_TYPE_CANDIDATE_DISTANCE_VALUE", 100)
+    _run_main(tmp_path, monkeypatch, "Main St", stop_y=4_300_020)
+    out = pd.read_csv(tmp_path / "out" / target.STREET_TYPE_OUTPUT_CSV_NAME, dtype=str)
+    assert out["candidate_road_name"].tolist() == ["Main Rd"]
+
+
+def test_main_skips_street_type_check_when_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(target, "CHECK_STREET_TYPES", False)
+    _run_main(tmp_path, monkeypatch, "Main St")
+    assert not (tmp_path / "out" / target.STREET_TYPE_OUTPUT_CSV_NAME).exists()
