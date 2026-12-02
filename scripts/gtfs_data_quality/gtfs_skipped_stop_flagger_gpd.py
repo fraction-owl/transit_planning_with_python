@@ -114,9 +114,15 @@ STOP_KEY_FIELD = "stop_code" if USE_STOP_CODE else "stop_id"
 #   - Names (short_name or long_name) that should be ignored entirely
 #     (e.g., express patterns that intentionally skip stops).
 #   - Route IDs that should be ignored explicitly.
+# Each list is the union of the inline set and an optional text file (one
+# entry per line; blank lines are skipped and "#" starts a comment). Set a file
+# to None to use the inline set only. sample_data/express_routes_example.txt
+# lists route_ids, so it goes in ROUTE_ID_WHITELIST_FILE.
 ROUTE_NAME_WHITELIST: Set[str] = set()
+ROUTE_NAME_WHITELIST_FILE: Optional[str] = None
 ROUTE_NAME_WHITELIST_FIELD = "route_short_name"  # or "route_long_name"
 ROUTE_ID_WHITELIST: Set[str] = set()
+ROUTE_ID_WHITELIST_FILE: Optional[str] = None
 
 # Target routes: leave empty to analyze all routes, or specify a subset.
 # Example: {"101"} or {"101", "202"}.
@@ -680,6 +686,56 @@ def build_route_shapes_from_reps(
     return result
 
 
+def load_id_set(
+    inline_ids: Optional[Sequence[str]] = None,
+    txt_path: Optional[str] = None,
+    *,
+    kind: str = "id",
+) -> set[str]:
+    """Union an inline list and an optional text file of ids into one set.
+
+    Used to resolve override lists (express routes, express origin stops, …) that
+    a caller may supply inline, in an external file, or both — without repeating
+    the parsing for each one.
+
+    Args:
+        inline_ids: Id values supplied directly (e.g. a config list). ``None`` is
+            treated as empty.
+        txt_path: Path to a text file with one id per line. Blank lines are
+            skipped and ``#`` starts a comment (whole-line or inline). ``None``
+            skips the file. A path that is set but missing is logged as a warning
+            and skipped — the inline ids are still returned.
+        kind: Human-readable noun used only in log messages (e.g.
+            ``"express route"``, ``"express origin stop"``).
+
+    Returns:
+        The unioned set of id strings (possibly empty). Every id is coerced to a
+        trimmed ``str`` so it matches GTFS values, which are read as strings.
+    """
+    ids: set[str] = set()
+
+    for raw in inline_ids or ():
+        text = str(raw).strip()
+        if text:
+            ids.add(text)
+
+    if txt_path:
+        if not os.path.exists(txt_path):
+            logging.warning(
+                "%s file '%s' not found; using inline ids only.", kind.capitalize(), txt_path
+            )
+        else:
+            with open(txt_path, encoding="utf-8") as handle:
+                for line in handle:
+                    text = line.split("#", 1)[0].strip()
+                    if text:
+                        ids.add(text)
+            logging.info("Loaded %s ids from '%s'.", kind, txt_path)
+
+    logging.info("Resolved %d %s id(s).", len(ids), kind)
+    return ids
+
+
 def build_route_id_whitelist(
     routes_df: pd.DataFrame,
     route_name_whitelist: Set[str],
@@ -699,6 +755,18 @@ def build_route_id_whitelist(
     """
     result: Set[str] = {str(r) for r in route_id_whitelist}
 
+    # A listed route that matches nothing is usually a list of names given as
+    # route_ids (or the reverse), so say which entries were not found.
+    unmatched_ids = result - set(routes_df["route_id"].astype(str))
+    if unmatched_ids:
+        logging.warning(
+            "%d whitelisted route_id(s) are not in routes.txt and will have no "
+            "effect: %s. If these are route names, list them in "
+            "ROUTE_NAME_WHITELIST or ROUTE_NAME_WHITELIST_FILE instead.",
+            len(unmatched_ids),
+            ", ".join(sorted(unmatched_ids)),
+        )
+
     if route_name_whitelist:
         if route_name_field not in routes_df.columns:
             logging.warning(
@@ -715,6 +783,16 @@ def build_route_id_whitelist(
         mask = df[route_name_field].isin(route_name_whitelist)
         matched_ids = df.loc[mask, "route_id"].astype(str).tolist()
         result.update(matched_ids)
+
+        unmatched_names = set(route_name_whitelist) - set(df[route_name_field])
+        if unmatched_names:
+            logging.warning(
+                "%d whitelisted route name(s) are not in the '%s' column of "
+                "routes.txt and will have no effect: %s.",
+                len(unmatched_names),
+                route_name_field,
+                ", ".join(sorted(unmatched_names)),
+            )
 
     return result
 
@@ -2176,9 +2254,13 @@ def prepare_gtfs_context() -> GTFSContext:
 
     route_id_whitelist = build_route_id_whitelist(
         routes_df=routes_df,
-        route_name_whitelist={str(x) for x in ROUTE_NAME_WHITELIST},
+        route_name_whitelist=load_id_set(
+            list(ROUTE_NAME_WHITELIST), ROUTE_NAME_WHITELIST_FILE, kind="whitelisted route name"
+        ),
         route_name_field=ROUTE_NAME_WHITELIST_FIELD,
-        route_id_whitelist={str(x) for x in ROUTE_ID_WHITELIST},
+        route_id_whitelist=load_id_set(
+            list(ROUTE_ID_WHITELIST), ROUTE_ID_WHITELIST_FILE, kind="whitelisted route"
+        ),
     )
 
     logging.info("Building shapes GeoDataFrame...")

@@ -1122,6 +1122,44 @@ def test_main_limits_intra_route_check_to_analyzed_routes(
     assert ("T3c" in set(intra["trip_id"])) is r3_reported
 
 
+@pytest.mark.parametrize(
+    ("file_setting", "entry"),
+    [("ROUTE_ID_WHITELIST_FILE", "R3"), ("ROUTE_NAME_WHITELIST_FILE", "R3")],
+    ids=["route-id-file", "route-name-file"],
+)
+def test_main_reads_route_whitelist_from_text_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, file_setting: str, entry: str
+) -> None:
+    whitelist_file = tmp_path / "express_routes.txt"
+    whitelist_file.write_text(f"# Express routes\n\n{entry}  # skips local stops\n")
+    monkeypatch.setattr(target, file_setting, str(whitelist_file))
+    out_dir = _run_main(tmp_path, monkeypatch, set(), set())
+
+    intra = pd.read_csv(out_dir / target.INTRA_ROUTE_FILENAME, dtype=str)
+    assert "T3c" not in set(intra["trip_id"])
+    segments = pd.read_csv(out_dir / target.OUTPUT_FILENAME, dtype=str, keep_default_na=False)
+    assert "R3" not in set(segments["missing_route_id"]) | set(segments["reference_route_id"])
+
+
+def test_build_route_id_whitelist_warns_about_unmatched_entries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    routes = pd.DataFrame({"route_id": ["DC_R20", "DC_R30"], "route_short_name": ["20", "30"]})
+    with caplog.at_level(logging.WARNING):
+        result = target.build_route_id_whitelist(
+            routes,
+            route_name_whitelist={"30", "99"},
+            route_name_field="route_short_name",
+            route_id_whitelist={"DC_R20", "20"},
+        )
+    assert result == {"DC_R20", "20", "DC_R30"}
+    assert "1 whitelisted route_id(s) are not in routes.txt and will have no effect: 20" in (
+        caplog.text
+    )
+    assert "1 whitelisted route name(s) are not in the 'route_short_name' column" in caplog.text
+    assert "no effect: 99." in caplog.text
+
+
 def test_main_writes_csv_headers_when_nothing_is_found(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
