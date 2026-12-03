@@ -587,53 +587,6 @@ def test_build_monthly_timeseries_systemwide_avg_with_partial_month_route(
 
 
 # ---------------------------------------------------------------------------
-# plot_metric_over_time
-# ---------------------------------------------------------------------------
-
-
-def test_plot_metric_over_time_labels_months_without_category_logging(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, config: mod.AppConfig
-) -> None:
-    periods = ["Jul-2024", "Aug-2024", "Sep-2024"]
-    cfg = _with_periods(config, periods, output_dir=tmp_path)
-    # The route has no Jul-2024 row, so its line starts at Aug-2024.
-    df_time = pd.DataFrame(
-        {"period": ["Aug-2024", "Sep-2024"], "route": ["101"] * 2, "weekday_avg": [100.0, 120.0]}
-    )
-    caplog.set_level(logging.INFO, logger="matplotlib.category")
-    with patch.object(mod.plt, "close"):  # keep the figure open for inspection
-        mod.plot_metric_over_time(df_time, "weekday_avg", cfg)
-    ax = mod.plt.gca()
-    labels = [label.get_text() for label in ax.get_xticklabels()]
-    x_min = ax.get_xlim()[0]
-    mod.plt.close("all")
-
-    assert labels == periods
-    # The x-axis still covers only the months with data (Aug at position 1).
-    assert x_min > 0
-    assert not [r for r in caplog.records if r.name == "matplotlib.category"]
-    assert (tmp_path / "plots" / "weekday_avg" / "weekday_avg_route_101.png").exists()
-
-
-def test_plot_metric_over_time_keeps_missing_catalogue_month_as_gap(
-    tmp_path: Path, config: mod.AppConfig
-) -> None:
-    cfg = _with_periods(config, ["Jul-2024", "Sep-2024"], output_dir=tmp_path)
-    df_time = pd.DataFrame(
-        {"period": ["Jul-2024", "Sep-2024"], "route": ["101"] * 2, "weekday_avg": [100.0, 120.0]}
-    )
-    with patch.object(mod.plt, "close"):
-        mod.plot_metric_over_time(df_time, "weekday_avg", cfg)
-    ax = mod.plt.gca()
-    labels = [label.get_text() for label in ax.get_xticklabels()]
-    x_data = list(ax.get_lines()[0].get_xdata())
-    mod.plt.close("all")
-
-    assert labels == ["Jul-2024", "Aug-2024", "Sep-2024"]
-    assert x_data == [0, 1, 2]
-
-
-# ---------------------------------------------------------------------------
 # weekday_holiday_counts
 # ---------------------------------------------------------------------------
 
@@ -911,9 +864,16 @@ def test_load_config_reads_example(config: mod.AppConfig) -> None:
     assert len(config.holidays) == 14
     assert config.service_types["express"] == ["303", "404"]
     assert config.garage_assignments == {}
-    assert config.plot_style == mod.PlotStyle((9.0, 5.0), "o", "-", 45.0, True)
     assert config.log_level == logging.INFO
     assert config.from_run_log is False
+    assert config.ignored_sections == ()
+
+
+def test_load_config_accepts_and_ignores_legacy_plot_sections(tmp_path: Path) -> None:
+    # Configs and run logs written before plotting was removed still load.
+    legacy = "[plots]\nplot_weekday_avg = true\n\n[plot_style]\ngrid = true\n\n[logging]"
+    path = _write_variant(tmp_path, "[logging]", legacy)
+    assert mod.load_config(path).ignored_sections == ("plot_style", "plots")
 
 
 def test_load_config_sorts_periods_chronologically(tmp_path: Path) -> None:
@@ -936,10 +896,11 @@ def test_load_config_keeps_windows_absolute_paths(tmp_path: Path, value: str) ->
     ("old", "new", "message"),
     [
         ("[corridors]", "[corridor]", "Sections: missing"),
-        ("grid = true", "grid = true\ncolour = red", "unknown settings"),
+        ("level = INFO", "level = INFO\ncolour = red", "unknown settings"),
+        ("[logging]", "[charts]\n\n[logging]", "unknown=['charts']"),
         ("express = 303, 404", "express = 101, 404", "appears in both"),
         ("FY26 = 2025-07-01 | 2026-06-30", "FY26 = 2025-07-01 | 2026-06-29", "complete months"),
-        ("FY21 = 2020-07-01", "plots = 2020-07-01", "reserved"),
+        ("FY21 = 2020-07-01", "CON = 2020-07-01", "reserved"),
         ("# Sep-2024 = *", "Jun-2025 = *", "absent from [periods]"),
         ("2027-01-01", "2026-12-31", "duplicate dates"),
         ("Jul-2024 = JULY", "July-2024 = JULY", "Invalid period"),
@@ -1139,12 +1100,11 @@ def _write_project(tmp_path: Path) -> Path:
     workbooks.mkdir()
     _write_workbook(workbooks / "jul.xlsx", 100.0)
     _write_workbook(workbooks / "aug.xlsx", 90.0)
-    plots = "\n".join(f"{flag} = {flag == 'plot_weekday_avg'}" for flag in mod.PLOT_FLAGS)
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     path = config_dir / "ntd_monthly_config.txt"
     path.write_text(
-        f"""\
+        """\
 [paths]
 data_root = ../workbooks
 output_dir = ../out
@@ -1176,16 +1136,6 @@ require_two_months = true
 
 [exclude_data]
 
-[plots]
-{plots}
-
-[plot_style]
-figsize = 9, 5
-marker = o
-linestyle = -
-rotation = 45
-grid = true
-
 [logging]
 level = INFO
 require_run_log = true
@@ -1206,9 +1156,9 @@ def test_main_writes_all_outputs(tmp_path: Path, restore_root_log_level: None) -
         "NegativeTrendFlags.txt",
         "FY25/detailed_FY25_for_plotting.csv",
         "FY25/AggByServiceType_FY25.xlsx",
-        "plots/weekday_avg/weekday_avg_route_SYSTEMWIDE.png",
     ):
         assert (out / name).exists(), name
+    assert not list(out.rglob("*.png"))
     weekday = pd.read_excel(out / "RouteLevelSummary_Weekday.xlsx", dtype={"ROUTE_NAME": str})
     assert dict(zip(weekday["ROUTE_NAME"], weekday["garage"], strict=True)) == {
         "101": "north",
@@ -1219,6 +1169,21 @@ def test_main_writes_all_outputs(tmp_path: Path, restore_root_log_level: None) -
     log = _run_log_text(out)
     assert "Run status:       complete" in log
     assert "SERVICE-DAY COUNTS PER MONTH" in log
+
+
+def test_main_warns_about_legacy_plot_sections_and_makes_no_charts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, restore_root_log_level: None
+) -> None:
+    config_path = _write_project(tmp_path)
+    text = config_path.read_text(encoding="utf-8")
+    legacy = "[plots]\nplot_weekday_avg = true\n\n[plot_style]\ngrid = true\n\n[logging]"
+    config_path.write_text(text.replace("[logging]", legacy), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        assert mod.main(config_path) == 0
+
+    assert "Ignoring [plot_style], [plots]" in caplog.text
+    assert not list((tmp_path / "out").rglob("*.png"))
 
 
 def test_main_replays_run_log_into_new_folder(tmp_path: Path, restore_root_log_level: None) -> None:
