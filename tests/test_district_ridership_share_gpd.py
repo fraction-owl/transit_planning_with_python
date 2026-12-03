@@ -259,6 +259,69 @@ def test_load_stop_ridership_missing_column_raises(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# stop whitelist
+# ---------------------------------------------------------------------------
+
+
+def test_load_stop_ids_from_file_mixed_separators_comments_and_bom(tmp_path: Path) -> None:
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text(
+        "# District 3 stops\n1001, 1002 A17\n\n1003  # on the boundary\n1001\n",
+        encoding="utf-8-sig",
+    )
+    assert target.load_stop_ids_from_file(str(stop_file)) == ["1001", "1002", "A17", "1003"]
+
+
+def test_load_stop_ids_from_file_empty_raises(tmp_path: Path) -> None:
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text("# nothing here\n\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="contains no stop IDs"):
+        target.load_stop_ids_from_file(str(stop_file))
+
+
+def test_load_stop_ids_from_file_missing_raises(tmp_path: Path) -> None:
+    with pytest.raises(OSError, match="STOP_IDS_FILE not found"):
+        target.load_stop_ids_from_file(str(tmp_path / "nope.txt"))
+
+
+def test_resolve_stop_ids_cleans_inline_ids() -> None:
+    assert target.resolve_stop_ids([1001, "1002 ", 1003.0, "", 1001], "") == [
+        "1001",
+        "1002",
+        "1003",
+    ]
+
+
+def test_resolve_stop_ids_file_wins_over_inline(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text("1002\n", encoding="utf-8")
+    assert target.resolve_stop_ids(["1001"], str(stop_file)) == ["1002"]
+    assert "Both STOP_IDS and STOP_IDS_FILE are set" in caplog.text
+
+
+def test_apply_stop_whitelist_keeps_listed_and_warns_on_missing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, ridership, _ = _alloc_fixtures()
+    kept = target.apply_stop_whitelist(ridership, ["1001", "1003", "5555"])
+    assert set(kept) == {"1001", "1003"}
+    assert "5555" in caplog.text
+
+
+def test_apply_stop_whitelist_empty_keeps_all() -> None:
+    _, ridership, _ = _alloc_fixtures()
+    assert target.apply_stop_whitelist(ridership, []) is ridership
+
+
+def test_apply_stop_whitelist_nothing_matched_raises() -> None:
+    _, ridership, _ = _alloc_fixtures()
+    with pytest.raises(ValueError, match="None of the 2 whitelisted"):
+        target.apply_stop_whitelist(ridership, ["01001", "x"])
+
+
+# ---------------------------------------------------------------------------
 # allocation
 # ---------------------------------------------------------------------------
 
@@ -412,6 +475,47 @@ def test_main_end_to_end_full_mode(tmp_path: Path) -> None:
     xlsx = Path(paths["out"]) / "district_ridership_share.xlsx"
     recon = pd.read_excel(xlsx, sheet_name="reconciliation").set_index("category")
     assert recon.loc["boundary_double_count", "boardings"] == 8.0
+
+
+def test_main_end_to_end_inline_stop_whitelist(tmp_path: Path) -> None:
+    paths = _write_inputs(tmp_path)
+    assert target.main(_cli(paths, "--stop-ids", "1001", "1003")) == 0
+
+    xlsx = Path(paths["out"]) / "district_ridership_share.xlsx"
+    summary = pd.read_excel(xlsx, sheet_name="district_ridership").set_index("district")
+    recon = pd.read_excel(xlsx, sheet_name="reconciliation").set_index("category")
+    assert summary.loc["District A", "boardings"] == 19.0  # 15 + 8/2
+    assert summary.loc["District B", "boardings"] == 4.0  # 8/2; 1002 not listed
+    assert summary.loc["District A", "pct_boardings"] == pytest.approx(82.6)
+    assert recon.loc["unmatched_to_gtfs", "boardings"] == 0.0  # 9999 not listed
+    assert recon.loc["grand_total", "boardings"] == 23.0
+
+    runlog = (Path(paths["out"]) / "district_ridership_share_runlog.txt").read_text()
+    assert "Stop whitelist:      2 stop ID(s) from STOP_IDS / --stop-ids" in runlog
+    assert "Resolved IDs:      1001, 1003" in runlog
+
+
+def test_main_end_to_end_stop_whitelist_file(tmp_path: Path) -> None:
+    paths = _write_inputs(tmp_path)
+    stop_file = tmp_path / "district_b_stops.txt"
+    stop_file.write_text("1002\n9999\n", encoding="utf-8")
+    assert target.main(_cli(paths, "--stop-ids-file", str(stop_file))) == 0
+
+    xlsx = Path(paths["out"]) / "district_ridership_share.xlsx"
+    summary = pd.read_excel(xlsx, sheet_name="district_ridership").set_index("district")
+    recon = pd.read_excel(xlsx, sheet_name="reconciliation").set_index("category")
+    assert list(summary.index) == ["District B"]
+    assert summary.loc["District B", "boardings"] == 24.0
+    assert recon.loc["unmatched_to_gtfs", "boardings"] == 7.0
+    assert recon.loc["grand_total", "boardings"] == 31.0
+
+    runlog = (Path(paths["out"]) / "district_ridership_share_runlog.txt").read_text()
+    assert f"Stop IDs file: {stop_file}" in runlog
+
+
+def test_main_missing_stop_ids_file_exits_1(tmp_path: Path) -> None:
+    paths = _write_inputs(tmp_path)
+    assert target.main(_cli(paths, "--stop-ids-file", str(tmp_path / "nope.txt"))) == 1
 
 
 def test_stops_to_gdf_is_wgs84_points() -> None:
