@@ -10,12 +10,12 @@ Start with the task you need. Read the selected script's opening comments for in
 
 | I need to… | Start here | Main input |
 |---|---|---|
-| Summarize monthly ridership | [ntd_monthly_summary.py](scripts/ridership_tools/ntd_monthly_summary.py) | Monthly ridership workbooks |
+| Track NTD ridership trends by route | [ntd_monthly_trends_export.py](scripts/ridership_tools/ntd_monthly_trends_export.py) | Monthly ridership workbooks |
+| Track OTP trends by route or system | [otp_runtime_from_tides.py](scripts/operations_tools/otp_runtime_from_tides.py) | TIDES, with `EXPORT_MONTHLY_REPORTS` on |
 | Answer a stop-ridership request | [data_request_by_stop_processor.py](scripts/ridership_tools/data_request_by_stop_processor.py) | Stop-ridership export |
 | Export timetables | [gtfs_schedule_exporter.py](scripts/gtfs_exports/gtfs_schedule_exporter.py) | GTFS |
 | Check service dates | [gtfs_calendar_inspector.py](scripts/gtfs_data_quality/gtfs_calendar_inspector.py) | GTFS |
 | Compare route changes | [gtfs_route_diff.py](scripts/stop_analysis/gtfs_route_diff.py) | Before/after GTFS |
-| Summarize observed OTP and runtime | [otp_runtime_from_tides.py](scripts/operations_tools/otp_runtime_from_tides.py) | TIDES |
 | Calculate planned service hours | [scheduled_service_hours.py](scripts/gtfs_exports/scheduled_service_hours.py) | GTFS + optional TODS supplements |
 | Screen trip cuts for real savings | [trip_cut_savings.py](scripts/ridership_tools/trip_cut_savings.py) | GTFS with blocks + trip ridership, optional TODS |
 | Review bay assignments | [bay_assignment_optimizer.py](scripts/facilities_tools/bay_assignment_optimizer.py) | GTFS and facility settings |
