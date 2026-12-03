@@ -85,25 +85,6 @@ require_two_months = true
 # Sep-2024 = *
 # Jan-2025 = 101, 202, 303
 
-[plots]
-plot_total_ridership = false
-plot_weekday_avg = true
-plot_saturday_avg = true
-plot_sunday_avg = true
-plot_revenue_hours = false
-plot_trips = false
-plot_revenue_miles = false
-plot_pph = false
-plot_ppt = false
-plot_ppm = false
-
-[plot_style]
-figsize = 9, 5
-marker = o
-linestyle = -
-rotation = 45
-grid = true
-
 [logging]
 # DEBUG / INFO / WARNING / ERROR / CRITICAL
 level = INFO

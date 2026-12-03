@@ -1,16 +1,17 @@
 r"""Analyze NTD monthly ridership using a plain-text config or a previous run log.
 
 The config uses INI sections, read by Python's standard-library configparser.
-No configuration content is executed. Requires Python 3.9+ and the original
-analysis dependencies: pandas, matplotlib, and an Excel engine such as openpyxl.
+No configuration content is executed. Requires Python 3.9+, pandas, and an
+Excel engine such as openpyxl.
 Relative paths resolve against the configuration file's directory. Replaying a
 run log retains that original directory, even if the log has been moved.
 Run-log input creates a new timestamped output folder beside the recorded output
 folder, preserving the earlier results. The workbooks themselves must still exist.
 
-Outputs (as in the original script):
-    Master CSV, monthly workbook, route summaries, service-type summaries, plots,
-    trend flags, and time-window folders.
+Outputs:
+    Master CSV, monthly workbook, route summaries, service-type summaries,
+    trend flags, and time-window folders. This script makes no charts; route
+    ridership charts come from ntd_monthly_trends_export.py.
     The run log records the loaded configuration text and resolved paths. Optional
     garage assignments add metadata to detailed data and route summaries.
 
@@ -40,10 +41,7 @@ from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any, Final, Iterable
 
-import matplotlib.pyplot as plt
 import pandas as pd
-from matplotlib.markers import MarkerStyle
-from matplotlib.ticker import FixedFormatter, FixedLocator
 
 # =============================================================================
 # CONFIGURATION
@@ -84,18 +82,9 @@ MONTH_NAMES: Final[tuple[str, ...]] = (
     "Nov",
     "Dec",
 )
-PLOT_FLAGS: Final[tuple[str, ...]] = (
-    "plot_total_ridership",
-    "plot_weekday_avg",
-    "plot_saturday_avg",
-    "plot_sunday_avg",
-    "plot_revenue_hours",
-    "plot_trips",
-    "plot_revenue_miles",
-    "plot_pph",
-    "plot_ppt",
-    "plot_ppm",
-)
+# Sections from configs and run logs written before this script stopped making
+# charts. They are accepted, so old run logs still replay, and then ignored.
+LEGACY_PLOT_SECTIONS: Final[frozenset[str]] = frozenset({"plots", "plot_style"})
 
 
 @dataclass(frozen=True)
@@ -113,17 +102,6 @@ class TimeWindow:
     label: str
     start: datetime
     end: datetime
-
-
-@dataclass(frozen=True)
-class PlotStyle:
-    """Validated presentation settings."""
-
-    figsize: tuple[float, float]
-    marker: str
-    linestyle: str
-    rotation: float
-    grid: bool
 
 
 @dataclass(frozen=True)
@@ -145,12 +123,11 @@ class AppConfig:
     decline_thresh_pct: float
     require_two_months: bool
     exclude_data: dict[str, str | list[str]]
-    plots: dict[str, bool]
-    plot_style: PlotStyle
     log_level: int
     require_run_log: bool
     from_run_log: bool = False
     config_base_dir: Path | None = None
+    ignored_sections: tuple[str, ...] = ()
 
     @property
     def ordered_periods(self) -> list[str]:
@@ -372,8 +349,6 @@ def parse_config(
         "paths": {"data_root", "output_dir"},
         "holidays": {"dates"},
         "trend": {"rolling_window", "min_coverage", "decline_thresh_pct", "require_two_months"},
-        "plots": set(PLOT_FLAGS),
-        "plot_style": {"figsize", "marker", "linestyle", "rotation", "grid"},
         "logging": {"level", "require_run_log"},
     }
     required_sections = set(fixed_keys) | {
@@ -386,7 +361,9 @@ def parse_config(
     if parser.defaults():
         raise ConfigError("[DEFAULT] entries are not supported; use the named sections.")
     missing_sections = required_sections - set(parser.sections())
-    extra_sections = set(parser.sections()) - required_sections - {"garage_assignments"}
+    extra_sections = (
+        set(parser.sections()) - required_sections - {"garage_assignments"} - LEGACY_PLOT_SECTIONS
+    )
     if missing_sections or extra_sections:
         raise ConfigError(
             f"Sections: missing={sorted(missing_sections)}, unknown={sorted(extra_sections)}."
@@ -415,7 +392,6 @@ def parse_config(
         "NUL",
         *(f"COM{i}" for i in range(1, 10)),
         *(f"LPT{i}" for i in range(1, 10)),
-        "PLOTS",
     }
     for label, value in parser.items("time_windows"):
         if (
@@ -462,19 +438,6 @@ def parse_config(
     if window < 1 or not 0 < coverage <= 1 or not 0 < threshold <= 100:
         raise ConfigError("[trend]: require window >= 1, 0 < coverage <= 1, 0 < decline <= 100.")
 
-    size = split_list(parser.get("plot_style", "figsize"), "[plot_style] figsize")
-    if len(size) != 2:
-        raise ConfigError("[plot_style] figsize: supply width, height in inches.")
-    width, height = float(size[0]), float(size[1])
-    rotation = parser.getfloat("plot_style", "rotation")
-    if not all(math.isfinite(x) and x > 0 for x in (width, height)) or not math.isfinite(rotation):
-        raise ConfigError("[plot_style]: size must be positive/finite and rotation must be finite.")
-    marker = parser.get("plot_style", "marker")
-    MarkerStyle(marker)
-    linestyle = parser.get("plot_style", "linestyle")
-    if linestyle not in {"-", "--", "-.", ":", "solid", "dashed", "dashdot", "dotted", "None", ""}:
-        raise ConfigError(f"[plot_style]: unsupported linestyle {linestyle!r}.")
-
     levels = {
         "DEBUG": logging.DEBUG,
         "INFO": logging.INFO,
@@ -502,12 +465,9 @@ def parse_config(
         decline_thresh_pct=threshold,
         require_two_months=parser.getboolean("trend", "require_two_months"),
         exclude_data=exclusions,
-        plots={flag: parser.getboolean("plots", flag) for flag in PLOT_FLAGS},
-        plot_style=PlotStyle(
-            (width, height), marker, linestyle, rotation, parser.getboolean("plot_style", "grid")
-        ),
         log_level=levels[level],
         require_run_log=parser.getboolean("logging", "require_run_log"),
+        ignored_sections=tuple(sorted(LEGACY_PLOT_SECTIONS & set(parser.sections()))),
     )
 
 
@@ -909,7 +869,7 @@ def summarize_service_days(
 
 
 def build_monthly_timeseries(all_data: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
-    """Convert the year-to-date table into a plotting-ready time series.
+    """Convert the year-to-date table into the monthly time series used for trend flags.
 
     The result has one row per (period, route) plus a *SYSTEMWIDE* row,
     with these columns:
@@ -1009,70 +969,6 @@ def build_monthly_timeseries(all_data: pd.DataFrame, config: AppConfig) -> pd.Da
         )
 
     return pd.concat([df_time, pd.DataFrame(sys_rows)], ignore_index=True)
-
-
-def plot_metric_over_time(df_time: pd.DataFrame, metric: str, config: AppConfig) -> None:
-    """Create a line plot of *metric* by month for every route."""
-    plot_dir = config.output_dir / "plots" / metric
-    plot_dir.mkdir(parents=True, exist_ok=True)
-
-    df_m = df_time[["period", "route", metric]].copy()
-    df_m[metric] = pd.to_numeric(df_m[metric], errors="coerce")
-    # Month strings passed as x-values become Matplotlib categories, which logs
-    # INFO messages for every chart. Plot against positions instead and label them
-    # with a fixed locator/formatter; plt.xticks(ticks, labels) would also stretch
-    # the x-axis to every month, even for a route with no data at the start or end.
-    periods = config.timeline
-    x_pos = range(len(periods))
-
-    for route in sorted(df_m["route"].unique()):
-        df_r = df_m[df_m["route"] == route]
-        y_vals = df_r.set_index("period")[metric].reindex(periods).to_numpy(dtype=float)
-        if pd.isna(y_vals).all():
-            continue  # nothing to plot
-
-        plt.figure(figsize=config.plot_style.figsize)
-        plt.plot(
-            x_pos,
-            y_vals,
-            marker=config.plot_style.marker,
-            linestyle=config.plot_style.linestyle,
-        )
-        plt.gca().xaxis.set_major_locator(FixedLocator(x_pos))
-        plt.gca().xaxis.set_major_formatter(FixedFormatter(periods))
-        plt.title(f"{metric.replace('_', ' ').title()} – Route {route}")
-        plt.xlabel("Month")
-        plt.ylabel(metric.replace("_", " ").title())
-        plt.xticks(rotation=config.plot_style.rotation)
-        plt.grid(config.plot_style.grid)
-
-        numeric = [v for v in y_vals if v is not None and not pd.isna(v)]
-        if numeric:
-            plt.ylim(0, max(numeric) * 1.1)
-
-        plt.tight_layout()
-        plt.savefig(plot_dir / f"{metric}_route_{route}.png", dpi=150)
-        plt.close()
-
-
-def generate_all_plots(df_time: pd.DataFrame, config: AppConfig) -> None:
-    """Generate the plots enabled in the external configuration."""
-    metric_map = {
-        "plot_total_ridership": "total_ridership",
-        "plot_weekday_avg": "weekday_avg",
-        "plot_saturday_avg": "saturday_avg",
-        "plot_sunday_avg": "sunday_avg",
-        "plot_revenue_hours": "revenue_hours",
-        "plot_trips": "trips",
-        "plot_revenue_miles": "revenue_miles",
-        "plot_pph": "pph",
-        "plot_ppt": "ppt",
-        "plot_ppm": "ppm",
-    }
-    for flag, col in metric_map.items():
-        if config.plots[flag]:
-            logging.info("Plotting %s …", col)
-            plot_metric_over_time(df_time, col, config)
 
 
 # =============================================================================
@@ -1246,13 +1142,9 @@ def run_analysis(config: AppConfig) -> int:
             out.to_excel(xw, sheet_name=f"{label}_Route_Level", index=False)
         logging.info("%s summary exported.", label)
 
-    # === STEP 5: TIME-SERIES PLOTS ===========================================
-    logging.info("\n=== STEP 5: TIME-SERIES PLOTS ===")
+    # === STEP 5: TREND FLAGGING (12‑mo baseline) =============================
+    logging.info("\n=== STEP 5: TREND FLAGGING (12‑mo baseline) ===")
     ts = build_monthly_timeseries(all_data, config)
-    generate_all_plots(ts, config)
-
-    # === STEP 5B: TREND FLAGGING (12‑mo baseline) ============================
-    logging.info("\n=== TREND FLAGGING (12‑mo baseline) ===")
     flags = detect_negative_trends_12m(ts, config)
     write_trend_log(flags, config.output_dir)
 
@@ -1337,6 +1229,12 @@ def main(config_file: str | Path = CONFIG_PATH, *, validate_only: bool = False) 
     )
     # Honor the configured level when an IDE or notebook already has handlers.
     logging.getLogger().setLevel(config.log_level)
+    if config.ignored_sections:
+        logging.warning(
+            "Ignoring %s: this script no longer makes charts, so these sections can be "
+            "deleted. Route ridership charts come from ntd_monthly_trends_export.py.",
+            ", ".join(f"[{section}]" for section in config.ignored_sections),
+        )
     if validate_only:
         # print, not logging: the result must show even when [logging] level hides INFO.
         print(  # noqa: T201
