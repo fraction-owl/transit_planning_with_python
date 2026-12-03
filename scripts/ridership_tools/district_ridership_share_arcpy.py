@@ -18,7 +18,10 @@ through with separate percentage columns; boardings is the conventional
 "ridership" figure, while boardings + alightings is stop *activity* and
 double-counts riders. Percent columns default to shares of the allocated
 total; PCT_BASE can widen the denominator to include out-of-district or
-unmatched ridership. A GeoPandas twin, ``district_ridership_share_gpd.py``,
+unmatched ridership. STOP_IDS or STOP_IDS_FILE can limit the analysis to a
+whitelist of stops (for example, the stops affected by a proposed service
+change); district totals, percent shares, and the reconciliation sheet then
+cover only those stops. A GeoPandas twin, ``district_ridership_share_gpd.py``,
 runs without an ArcGIS license.
 
 Inputs
@@ -29,6 +32,8 @@ Inputs
   RIDERSHIP_BY_ROUTE_AND_STOP_(ALL_TIME_PERIODS) export, the same file
   consumed by ``data_request_by_stop_processor.py``.
 - District polygon layer (e.g. a shapefile) with a district identifier field.
+- Optional plain-text stop list (STOP_IDS_FILE): stop IDs to keep, using the
+  same values as the ridership STOP_ID column.
 
 Outputs
 -------
@@ -112,6 +117,23 @@ ROUTES_EXCLUDE: list[str] = []  # drop these (empty drops none)
 # empty-list default.
 TIME_PERIOD_FIELD: str = "TIME_PERIOD"
 TIME_PERIODS: list[str] = []  # e.g. ["AM PEAK", "PM PEAK"]; empty keeps all
+
+# STOP WHITELIST --------------------------------------------------------------
+# Optionally limit the analysis to a whitelist of stops — for example, the
+# stops affected by a proposed service change, to see how their ridership
+# splits across districts. IDs must match the ridership STOP_ID column (the
+# same values as GTFS_JOIN_KEY); numbers or strings both work, and leading
+# zeros are kept ("00123" only matches "00123"). Unlisted stops, and rows with
+# a blank STOP_ID, are dropped before allocation, so district totals, percent
+# shares, and the reconciliation sheet cover the listed stops only. Leave both
+# settings empty to keep all stops.
+STOP_IDS: list[str | int] = []  # e.g. ["1001", "1002"]
+
+# Optional plain-text file of stop IDs, used instead of STOP_IDS when set.
+# IDs may be separated by newlines, commas, or spaces; blank lines and
+# anything after a "#" on a line are ignored. If both STOP_IDS_FILE and
+# STOP_IDS are set, STOP_IDS_FILE wins.
+STOP_IDS_FILE: str = r""  # e.g. r"C:\Data\district_3_stops.txt"
 
 # BOUNDARY ALLOCATION ---------------------------------------------------------
 # How a stop exactly coincident with a shared district boundary is allocated
@@ -849,6 +871,139 @@ def load_stop_ridership(
     }
 
 
+def load_stop_ids_from_file(stop_ids_file: str) -> list[str]:
+    """Read a plain-text list of stop IDs from *stop_ids_file*.
+
+    IDs may be separated by newlines, commas, or whitespace. Blank lines and
+    anything after a ``#`` on a line are ignored, so the file can carry notes
+    (e.g. ``1001  # Main St & 1st Ave``). IDs are kept as strings, since GTFS
+    stop codes and IDs may be alphanumeric, and duplicates are collapsed in
+    first-seen order. A UTF-8 byte-order mark (which Notepad and Excel can
+    prepend) is dropped so it does not attach to the first ID.
+
+    Args:
+        stop_ids_file: Path to the text file of stop IDs.
+
+    Returns:
+        Unique stop IDs in first-seen order.
+
+    Raises:
+        OSError: The file does not exist or cannot be read.
+        ValueError: The file is not UTF-8 text or contains no stop IDs.
+    """
+    if not os.path.isfile(stop_ids_file):
+        raise OSError(f"STOP_IDS_FILE not found: {stop_ids_file}")
+    try:
+        with open(stop_ids_file, encoding="utf-8-sig") as handle:
+            raw_text = handle.read()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"STOP_IDS_FILE '{stop_ids_file}' is not UTF-8 text: {exc}") from exc
+
+    stop_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_line in raw_text.splitlines():
+        line = raw_line.split("#", 1)[0]
+        # Treat commas as whitespace so "1, 2 3" and one-per-line both work.
+        for token in line.replace(",", " ").split():
+            if token not in seen:
+                seen.add(token)
+                stop_ids.append(token)
+
+    if not stop_ids:
+        raise ValueError(f"STOP_IDS_FILE '{stop_ids_file}' contains no stop IDs.")
+    logging.info("Loaded %d stop ID(s) from STOP_IDS_FILE '%s'.", len(stop_ids), stop_ids_file)
+    return stop_ids
+
+
+def resolve_stop_ids(stop_ids: Sequence[str | int], stop_ids_file: str) -> list[str]:
+    """Determine the effective stop whitelist from STOP_IDS and STOP_IDS_FILE.
+
+    Precedence matches ``data_request_by_stop_processor.py``: a non-empty
+    *stop_ids_file* wins and the inline list is ignored (with a warning if
+    both are set). Inline IDs are cleaned the same way as ridership STOP_IDs,
+    so ``1001`` and ``"1001"`` match the same stop.
+
+    Args:
+        stop_ids: Inline stop IDs (STOP_IDS / --stop-ids).
+        stop_ids_file: Path to a stop-ID text file (STOP_IDS_FILE /
+            --stop-ids-file); empty for none.
+
+    Returns:
+        Unique stop IDs as strings, in first-seen order. An empty list means
+        keep all stops.
+
+    Raises:
+        OSError: *stop_ids_file* is set but missing or unreadable.
+        ValueError: *stop_ids_file* is not UTF-8 text or contains no stop IDs.
+    """
+    file_path = str(stop_ids_file).strip()
+    if file_path:
+        loaded = load_stop_ids_from_file(file_path)
+        if stop_ids:
+            logging.warning(
+                "Both STOP_IDS and STOP_IDS_FILE are set; using STOP_IDS_FILE "
+                "and ignoring the inline STOP_IDS list."
+            )
+        return loaded
+    cleaned = (_clean_id(s) for s in stop_ids)
+    return list(dict.fromkeys(s for s in cleaned if s))
+
+
+def apply_stop_whitelist(
+    stop_ridership: dict[str, dict[str, float]],
+    stop_whitelist: Sequence[str],
+) -> dict[str, dict[str, float]]:
+    """Keep only whitelisted stops in the per-stop ridership mapping.
+
+    Runs after the route and time-period filters, so a listed stop whose
+    rows were all filtered out is reported as missing. Missing IDs are a
+    warning rather than an error, since a stop served only by excluded routes
+    or periods is a legitimate outcome; a whitelist that matches nothing
+    fails loud instead (most likely an ID-format mismatch). The
+    MISSING_STOP_ID_KEY entry (rows with a blank STOP_ID) can never be
+    listed, so it is dropped whenever a whitelist is set.
+
+    Args:
+        stop_ridership: Mapping stop ID -> {metric: value} from
+            load_stop_ridership.
+        stop_whitelist: Stop IDs to keep. Empty keeps every stop.
+
+    Returns:
+        The filtered mapping (the input itself when the whitelist is empty).
+
+    Raises:
+        ValueError: None of the whitelisted IDs appear in the ridership data.
+    """
+    if not stop_whitelist:
+        return stop_ridership
+    wanted = set(stop_whitelist) - {MISSING_STOP_ID_KEY}
+    kept = {k: v for k, v in stop_ridership.items() if k in wanted}
+    real_stops = sorted(k for k in stop_ridership if k != MISSING_STOP_ID_KEY)
+    if not kept:
+        raise ValueError(
+            f"None of the {len(wanted)} whitelisted stop ID(s) appear in the ridership "
+            "data (after route/time-period filters). Check that they use the same values "
+            f"as the '{RIDERSHIP_STOP_ID_FIELD}' column. Whitelist sample: "
+            f"{sorted(wanted)[:5]}; ridership sample: {real_stops[:5]}"
+        )
+    missing = sorted(wanted - set(kept))
+    if missing:
+        logging.warning(
+            "%d whitelisted stop ID(s) have no ridership after route/time-period "
+            "filters and are skipped: %s",
+            len(missing),
+            missing,
+        )
+    logging.info(
+        "Stop whitelist kept %d of %d stop(s); boardings %.1f of %.1f.",
+        len(kept),
+        len(real_stops),
+        sum(v.get("boardings", 0.0) for v in kept.values()),
+        sum(v.get("boardings", 0.0) for v in stop_ridership.values()),
+    )
+    return kept
+
+
 def allocate_ridership_to_districts(
     stop_to_districts: dict[str, set[str]],
     stop_ridership: dict[str, dict[str, float]],
@@ -998,7 +1153,8 @@ def build_reconciliation_frame(
             join-key match, or only missing/invalid coordinates).
         missing_stop_id: ridership rows whose STOP_ID is blank.
         grand_total: allocated + outside + unmatched + missing — the full
-            ridership file, excluding the double-count row.
+            ridership file (only the whitelisted stops, when a stop
+            whitelist is set), excluding the double-count row.
 
     Values are unrounded; the workbook applies display formats.
 
@@ -1191,17 +1347,24 @@ def _live_config_snapshot() -> str:
     return "\n".join(lines)
 
 
-def input_fingerprints(gtfs_input: str, excel_file: str, districts_fc: str) -> List[str]:
+def input_fingerprints(
+    gtfs_input: str,
+    excel_file: str,
+    districts_fc: str,
+    stop_ids_file: str = "",
+) -> List[str]:
     """Return SHA-256 fingerprint lines for the primary inputs, for provenance.
 
     A folder GTFS input fingerprints its stops.txt; a zip or stops.txt input
     fingerprints the file itself. The districts layer fingerprints the .shp
-    and .dbf sidecars (geometry + attributes).
+    and .dbf sidecars (geometry + attributes). A stop-ID text file, when
+    used, is fingerprinted too.
 
     Args:
         gtfs_input: The GTFS feed path actually used for this run.
         excel_file: The ridership Excel path actually used for this run.
         districts_fc: The district layer path actually used for this run.
+        stop_ids_file: The stop-ID text file used for this run, or empty.
 
     Returns:
         Formatted "label: path" / "sha256: digest" line pairs for the run log.
@@ -1216,6 +1379,8 @@ def input_fingerprints(gtfs_input: str, excel_file: str, districts_fc: str) -> L
     dbf = os.path.splitext(districts_fc)[0] + ".dbf"
     if os.path.isfile(dbf):
         targets.append(("Districts .dbf", dbf))
+    if stop_ids_file:
+        targets.append(("Stop IDs file", stop_ids_file))
 
     lines: list[str] = []
     for label, path in targets:
@@ -1323,6 +1488,11 @@ def run_analysis(args: argparse.Namespace) -> None:
             is True (this run's workbook is removed first, so it is never
             left without a matching configuration record).
     """
+    # Resolve the whitelist first so a bad STOP_IDS_FILE fails before the
+    # work geodatabase is created and before the slower GTFS and Excel reads.
+    stop_ids_file = str(args.stop_ids_file).strip()
+    stop_whitelist = resolve_stop_ids(args.stop_ids, stop_ids_file)
+
     work_gdb = ensure_work_gdb(args.work_dir, WORK_GDB_NAME)
     arcpy.env.workspace = work_gdb
     logging.info("Workspace: %s", work_gdb)
@@ -1331,6 +1501,7 @@ def run_analysis(args: argparse.Namespace) -> None:
     stop_ridership = load_stop_ridership(
         args.excel_file, args.routes, args.routes_exclude, args.time_periods
     )
+    stop_ridership = apply_stop_whitelist(stop_ridership, stop_whitelist)
 
     validate_district_field(args.districts_fc, args.district_field)
     stops_wgs84 = stops_to_points(stops_df, work_gdb)
@@ -1376,10 +1547,22 @@ def run_analysis(args: argparse.Namespace) -> None:
         f"Time periods:        {list(args.time_periods) if args.time_periods else 'all'}",
         f"Geo transformation:  {transformation_applied}",
     ]
+    if stop_whitelist:
+        # Pin the resolved IDs: the config block records only the file path,
+        # and the file could be edited after this run.
+        source = stop_ids_file or "STOP_IDS / --stop-ids"
+        effective_settings += [
+            f"Stop whitelist:      {len(stop_whitelist)} stop ID(s) from {source}",
+            f"  Resolved IDs:      {', '.join(stop_whitelist)}",
+        ]
+    else:
+        effective_settings.append("Stop whitelist:      none (all stops)")
     log_ok = write_run_log(
         args.output_dir,
         effective_settings=effective_settings,
-        fingerprints=input_fingerprints(args.gtfs_input, args.excel_file, args.districts_fc),
+        fingerprints=input_fingerprints(
+            args.gtfs_input, args.excel_file, args.districts_fc, stop_ids_file
+        ),
     )
     if not log_ok and REQUIRE_RUN_LOG:
         try:
@@ -1489,6 +1672,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         nargs="*",
         default=TIME_PERIODS,
         help="TIME_PERIOD values to keep (empty sums all periods).",
+    )
+    p.add_argument(
+        "--stop-ids",
+        nargs="*",
+        default=STOP_IDS,
+        help="Stop IDs to keep, matched against the ridership STOP_ID column (empty keeps all).",
+    )
+    p.add_argument(
+        "--stop-ids-file",
+        default=STOP_IDS_FILE,
+        help="Text file of stop IDs to keep (newline-, comma-, or space-separated); "
+        "overrides --stop-ids when set.",
     )
     p.add_argument(
         "--geo-transformation",
