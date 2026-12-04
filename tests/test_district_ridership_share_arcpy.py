@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import logging
 import sys
 import types
 from collections.abc import Iterator
@@ -160,6 +161,123 @@ def test_all_blank_stop_ids_fail_loud(mod: types.ModuleType, tmp_path: Path) -> 
         mod.load_stop_ridership(_excel(tmp_path, df))
 
 
+# --- stop whitelist ----------------------------------------------------------
+
+
+def test_load_stop_ids_from_file_mixed_separators_comments_and_bom(
+    mod: types.ModuleType, tmp_path: Path
+) -> None:
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text(
+        "# District 3 stops\n00123, 1002 A17\n\n1003  # on the boundary\n1002\n",
+        encoding="utf-8-sig",
+    )
+    assert mod.load_stop_ids_from_file(str(stop_file)) == ["00123", "1002", "A17", "1003"]
+
+
+def test_load_stop_ids_from_file_missing_or_empty_fails(
+    mod: types.ModuleType, tmp_path: Path
+) -> None:
+    with pytest.raises(OSError, match="STOP_IDS_FILE not found"):
+        mod.load_stop_ids_from_file(str(tmp_path / "nope.txt"))
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text("# nothing here\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="contains no stop IDs"):
+        mod.load_stop_ids_from_file(str(stop_file))
+
+
+def test_resolve_stop_ids_cleans_inline_ids_and_file_wins(
+    mod: types.ModuleType, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert mod.resolve_stop_ids([1001, "1002 ", 1003.0, "", 1001], "") == ["1001", "1002", "1003"]
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text("1002\n", encoding="utf-8")
+    assert mod.resolve_stop_ids(["1001"], str(stop_file)) == ["1002"]
+    assert "Both STOP_IDS and STOP_IDS_FILE are set" in caplog.text
+
+
+def test_stop_whitelist_keeps_leading_zeros_and_drops_blank_stop_rows(
+    mod: types.ModuleType, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    df = pd.DataFrame(_ridership(["00123", "123", None], [1.0, 2.0, 4.0], [0.0, 0.0, 0.0]))
+    stop_ridership = mod.load_stop_ridership(_excel(tmp_path, df))
+    assert mod.MISSING_STOP_ID_KEY in stop_ridership
+    kept = mod.apply_stop_whitelist(stop_ridership, ["00123", "5555"])
+    assert set(kept) == {"00123"}  # "123" is a different stop; blank-ID rows drop out
+    assert "5555" in caplog.text
+    assert "kept 1 of 2 stop(s)" in caplog.text
+
+
+def test_stop_whitelist_empty_keeps_all_and_no_match_fails(mod: types.ModuleType) -> None:
+    ridership = {
+        "1": {"boardings": 1.0, "alightings": 0.0, "total": 1.0},
+        "": {"boardings": 2.0, "alightings": 0.0, "total": 2.0},
+    }
+    assert mod.apply_stop_whitelist(ridership, []) is ridership
+    with pytest.raises(ValueError, match=r"None of the 1 whitelisted.*ridership sample: \['1'\]"):
+        mod.apply_stop_whitelist(ridership, ["01"])
+
+
+def test_run_analysis_applies_stop_whitelist_file(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    excel = _excel(
+        tmp_path,
+        pd.DataFrame(
+            _ridership(
+                ["00123", "00456", "789", None], [10.0, 20.0, 30.0, 40.0], [1.0, 2.0, 3.0, 4.0]
+            )
+        ),
+    )
+    stops = pd.DataFrame(
+        {"stop_key": ["00123", "00456", "789"], "stop_lon": [-77.0] * 3, "stop_lat": [38.9] * 3}
+    )
+    stop_file = tmp_path / "study_area_stops.txt"
+    stop_file.write_text("00123\n789  # boundary stop\n", encoding="utf-8")
+    districts = {"00123": {"A"}, "00456": {"B"}, "789": {"A", "B"}}
+    monkeypatch.setattr(mod, "ensure_work_gdb", lambda work_dir, name: "gdb")
+    monkeypatch.setattr(mod, "load_gtfs_stops", lambda path: stops)
+    monkeypatch.setattr(mod, "filter_stops", lambda df, key: df)
+    monkeypatch.setattr(mod, "validate_district_field", lambda fc, field: None)
+    monkeypatch.setattr(mod, "stops_to_points", lambda df, gdb: "pts")
+    monkeypatch.setattr(mod, "project_stops_to_district_sr", lambda *a: ("proj", "none"))
+    monkeypatch.setattr(mod, "containment_join_stops_to_districts", lambda *a: "sj")
+    monkeypatch.setattr(mod, "extract_stop_districts", lambda fc, field: districts)
+    out_dir = tmp_path / "out"
+    args = argparse.Namespace(
+        work_dir=str(tmp_path),
+        gtfs_input="gtfs",
+        excel_file=excel,
+        districts_fc="districts.shp",
+        district_field="DISTRICT",
+        gtfs_join_key="stop_code",
+        routes=[],
+        routes_exclude=[],
+        time_periods=[],
+        stop_ids=["00456"],  # ignored: the file wins
+        stop_ids_file=str(stop_file),
+        geo_transformation=None,
+        boundary_allocation="split",
+        pct_base="allocated",
+        output_dir=str(out_dir),
+    )
+    mod.run_analysis(args)
+
+    xlsx = out_dir / mod.OUTPUT_EXCEL_NAME
+    summary = pd.read_excel(xlsx, sheet_name="district_ridership").set_index("district")
+    recon = pd.read_excel(xlsx, sheet_name="reconciliation").set_index("category")
+    assert summary.loc["A", "boardings"] == pytest.approx(25.0)  # 10 + 30/2
+    assert summary.loc["B", "boardings"] == pytest.approx(15.0)  # 30/2; 00456 not listed
+    assert recon.loc["missing_stop_id", "boardings"] == 0.0  # blank-ID row dropped
+    assert recon.loc["grand_total", "boardings"] == pytest.approx(40.0)
+
+    runlog = (out_dir / "district_ridership_share_runlog.txt").read_text(encoding="utf-8")
+    assert f"Stop whitelist:      2 stop ID(s) from {stop_file}" in runlog
+    assert "Resolved IDs:      00123, 789" in runlog
+    assert f"Stop IDs file: {stop_file}" in runlog
+
+
 # --- rounding ----------------------------------------------------------------
 
 
@@ -291,6 +409,8 @@ def test_failed_run_log_removes_workbook(
         routes=[],
         routes_exclude=[],
         time_periods=[],
+        stop_ids=[],
+        stop_ids_file="",
         geo_transformation=None,
         boundary_allocation="split",
         pct_base="allocated",
