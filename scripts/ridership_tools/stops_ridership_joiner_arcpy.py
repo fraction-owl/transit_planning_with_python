@@ -1,9 +1,23 @@
 """Join ridership data to bus stop features, optionally with a spatial join to polygon areas.
 
-Designed for ArcGIS Pro workflows, this script merges stop-level ridership data from
-an Excel file with stop locations (from a shapefile or GTFS stops.txt, in a feed folder
-or .zip), and optionally joins to a polygon layer (e.g., Census Blocks) for geographic
-aggregation.
+Designed for ArcGIS Pro workflows, this script merges stop-level ridership data with
+stop locations (from a shapefile or GTFS stops.txt, in a feed folder or .zip), and
+optionally joins to a polygon layer (e.g., Census Blocks) for geographic aggregation.
+
+Ridership can come from any of three sources (RIDERSHIP_SOURCE):
+
+- The Ridecheck STOP_USAGE_(BY_STOP_ID).XLSX export (XBOARDINGS / XALIGHTINGS).
+- The Ridecheck RIDERSHIP_BY_ROUTE_AND_STOP_(ALL_TIME_PERIODS).XLSX export
+  (BOARD_ALL / ALIGHT_ALL, one row per route, direction, time period and stop; the
+  periods are summed to a daily total).
+- TIDES stop_visits.csv and trips_performed.csv. Their counts are averaged to daily
+  boardings and alightings per route_id and stop_id over the service dates kept
+  (see the TIDES settings), so they read like the Ridecheck averages. TIDES stop_id
+  is the GTFS stop_id, so a TIDES run joins on TIDES_GTFS_KEY_FIELD.
+
+Every source becomes one row per route and stop before the join; the XBOARDINGS /
+XALIGHTINGS columns and XBOARD / XALIGHT / XTOTAL fields in the outputs carry
+whichever source was read.
 
 Outputs:
     Shapefiles land in OUTPUT_FOLDER/shapefiles/; CSVs and the run log stay at the
@@ -42,11 +56,12 @@ import os
 import shutil
 import sys
 import time
+import warnings
 import zipfile
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import IO, Callable, List, Optional, Tuple
+from typing import IO, Any, Callable, Iterable, List, Optional, Tuple
 
 import arcpy
 import pandas as pd
@@ -77,10 +92,34 @@ CONFIG_END_MARKER: str = "# === END CONFIG ==="
 # routes.txt and stops.txt can all be read from it.
 BUS_STOPS_INPUT = r"Your\File\Path\To\GTFS_folder"  # folder, .zip, stops.txt, or .shp
 
-# Path to Excel with ridership data.
+# Which ridership input to read:
+#   "stop_usage"                  - STOP_USAGE_(BY_STOP_ID).XLSX in EXCEL_FILE
+#   "ridership_by_route_and_stop" - RIDERSHIP_BY_ROUTE_AND_STOP_(ALL_TIME_PERIODS).XLSX
+#                                   in EXCEL_FILE (all time periods are summed)
+#   "tides"                       - TIDES_STOP_VISITS_PATH + TIDES_TRIPS_PERFORMED_PATH
+RIDERSHIP_SOURCE: str = "stop_usage"
+
+# Path to the Excel ridership export (either Ridecheck export).
 EXCEL_FILE = r"Your\File\Path\To\STOP_USAGE_(BY_STOP_ID).XLSX"
 
-# Optional: Filter your Excel data for certain routes. If empty, no filter.
+# TIDES tables (RIDERSHIP_SOURCE = "tides"). Boardings and alightings are summed
+# per route_id x stop_id and divided by the number of service dates with any
+# observed stop visit after the filters below, giving average daily values.
+# As in ridership_from_tides.py, canceled and non-revenue trips, Skipped visits,
+# exact duplicate visits, and whole trips with missing APC counts are left out.
+TIDES_STOP_VISITS_PATH = r"Your\File\Path\To\stop_visits.csv"
+TIDES_TRIPS_PERFORMED_PATH = r"Your\File\Path\To\trips_performed.csv"
+# Days of the week to average over (full names or three-letter abbreviations);
+# an empty list keeps every day.
+TIDES_DAYS_OF_WEEK: list[str] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
+# Optional service-date range as "YYYY-MM-DD", both ends inclusive. None = no limit.
+TIDES_START_DATE: Optional[str] = None
+TIDES_END_DATE: Optional[str] = None
+# Service dates to leave out, e.g. holidays on a weekday: ["2026-01-19"].
+TIDES_EXCLUDE_DATES: list[str] = []
+
+# Optional: Filter the ridership data for certain routes. If empty, no filter.
+# Excel sources: ROUTE_NAME values. TIDES: GTFS route_id values.
 # Example: ROUTE_FILTER_LIST = ["101", "202"]
 ROUTE_FILTER_LIST: list[str] = []
 
@@ -113,8 +152,12 @@ POLYGON_WITH_RIDERSHIP_SHP = os.path.join(SHAPEFILE_DIR, "polygon_with_ridership
 
 # FIELDS & JOIN KEYS -------------------------------------------------------
 # 1. Key fields in the bus stops data:
-GTFS_KEY_FIELD = "stop_code"  # GTFS "unique" stop identifier
-SHAPE_KEY_FIELD = "StopId"  # Shapefile "unique" stop identifier
+GTFS_KEY_FIELD = "stop_code"  # GTFS "unique" stop identifier (Excel sources)
+# TIDES stop_visits.stop_id is the GTFS stop_id, so TIDES runs join on this field.
+TIDES_GTFS_KEY_FIELD = "stop_id"
+# Shapefile "unique" stop identifier. It must hold the IDs your ridership source
+# uses: the Excel STOP_ID, or the GTFS stop_id for TIDES.
+SHAPE_KEY_FIELD = "StopId"
 
 # 2. Additional useful fields in GTFS or shapefile:
 GTFS_SECONDARY_ID_FIELD = "stop_id"  # For reference, e.g. "stop_id" in stops.txt
@@ -141,7 +184,8 @@ RIDERSHIP_BINS: list[tuple[float, float, str, str]] = [
 
 # Draw every shape_id for a route (all patterns/directions) vs. only the single
 # longest representative shape. Ridership ROUTE_NAME is matched to GTFS routes on
-# route_short_name (uppercased + stripped); adjust normalize_route_name if needed.
+# route_short_name (route_id for TIDES), uppercased + stripped; adjust
+# normalize_route_name if needed.
 PLOT_ALL_SHAPES_PER_ROUTE: bool = True
 
 PLOT_DIR: str = os.path.join(OUTPUT_FOLDER, PLOT_SUBDIR)
@@ -197,9 +241,36 @@ SOURCE_FILE_OVERRIDE: str = r""
 _PLACEHOLDER_PATHS: dict[str, str] = {
     "BUS_STOPS_INPUT": r"Your\File\Path\To\GTFS_folder",
     "EXCEL_FILE": r"Your\File\Path\To\STOP_USAGE_(BY_STOP_ID).XLSX",
+    "TIDES_STOP_VISITS_PATH": r"Your\File\Path\To\stop_visits.csv",
+    "TIDES_TRIPS_PERFORMED_PATH": r"Your\File\Path\To\trips_performed.csv",
     "OUTPUT_FOLDER": r"Your\Folder\Path\To\Output",
     "POLYGON_LAYER": r"Your\File\Path\To\census_blocks.shp",
 }
+
+# Boardings / alightings columns of each Ridecheck Excel export (both also carry
+# STOP_ID and ROUTE_NAME). They are renamed to XBOARDINGS / XALIGHTINGS on read.
+EXCEL_RIDERSHIP_COLUMNS: dict[str, tuple[str, str]] = {
+    "stop_usage": ("XBOARDINGS", "XALIGHTINGS"),
+    "ridership_by_route_and_stop": ("BOARD_ALL", "ALIGHT_ALL"),
+}
+RIDERSHIP_SOURCES: tuple[str, ...] = (*EXCEL_RIDERSHIP_COLUMNS, "tides")
+
+# Path settings each RIDERSHIP_SOURCE does not read (skipped by the placeholder guard).
+_UNUSED_PATHS: dict[str, tuple[str, ...]] = {
+    "stop_usage": ("TIDES_STOP_VISITS_PATH", "TIDES_TRIPS_PERFORMED_PATH"),
+    "ridership_by_route_and_stop": ("TIDES_STOP_VISITS_PATH", "TIDES_TRIPS_PERFORMED_PATH"),
+    "tides": ("EXCEL_FILE",),
+}
+
+_WEEKDAY_NAMES: tuple[str, ...] = (
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+)
 
 # =============================================================================
 # FUNCTIONS
@@ -397,12 +468,12 @@ def create_bus_stops_feature_class() -> Tuple[str, List[str]]:
         logging.info("GTFS stops feature class created at: %s", GTFS_STOPS_FC)
         bus_stops_fc = GTFS_STOPS_FC
 
-        # Fields to export to CSV: the GTFS key field, secondary field, plus polygon fields.
-        fields_to_export = [
-            GTFS_KEY_FIELD,
-            GTFS_SECONDARY_ID_FIELD,
-            "stop_name",
-        ] + extra_fields
+        # Fields to export to CSV: the GTFS key field, secondary field, plus polygon
+        # fields. dict.fromkeys drops the secondary field when it is the key (TIDES).
+        fields_to_export = (
+            list(dict.fromkeys([gtfs_key_field(), GTFS_SECONDARY_ID_FIELD, "stop_name"]))
+            + extra_fields
+        )
 
     else:
         # Using an existing shapefile of bus stops directly
@@ -464,18 +535,347 @@ def spatial_join_bus_stops_to_polygons(bus_stops_fc: str, fields_to_export: List
     return current_fc
 
 
-def read_and_filter_ridership_data() -> pd.DataFrame:
-    """Read ridership data from EXCEL_FILE and optionally filter by routes.
+def gtfs_key_field() -> str:
+    """Return the stops.txt field the ridership stop IDs match.
 
-    Return a DataFrame with aggregated totals.
+    TIDES stop_visits carry the GTFS stop_id (TIDES_GTFS_KEY_FIELD); the Ridecheck
+    exports carry the public stop number (GTFS_KEY_FIELD).
     """
-    df_excel = pd.read_excel(EXCEL_FILE)
+    return TIDES_GTFS_KEY_FIELD if RIDERSHIP_SOURCE == "tides" else GTFS_KEY_FIELD
+
+
+def _clean_id(value: Any) -> Optional[str]:
+    """Render one identifier as a trimmed string; missing or blank -> None.
+
+    Integral floats lose their trailing '.0' (a numeric column holding a blank
+    reads 123 as 123.0), so the same ID matches whether it was read as a number
+    or as text. Leading zeros in text IDs are kept.
+    """
+    if pd.isna(value):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    text = str(value).strip()
+    return text or None
+
+
+def validate_ridership_settings() -> None:
+    """Check RIDERSHIP_SOURCE and the TIDES date settings before anything runs.
+
+    Raises:
+        ValueError: RIDERSHIP_SOURCE is unknown, or a TIDES day or date setting
+            cannot be read.
+    """
+    if RIDERSHIP_SOURCE not in RIDERSHIP_SOURCES:
+        raise ValueError(
+            f"RIDERSHIP_SOURCE must be one of {list(RIDERSHIP_SOURCES)}, got {RIDERSHIP_SOURCE!r}."
+        )
+    if RIDERSHIP_SOURCE == "tides":
+        _tides_weekday_numbers(TIDES_DAYS_OF_WEEK)
+        _parse_setting_date(TIDES_START_DATE, "TIDES_START_DATE")
+        _parse_setting_date(TIDES_END_DATE, "TIDES_END_DATE")
+        for value in TIDES_EXCLUDE_DATES:
+            _parse_setting_date(value, "TIDES_EXCLUDE_DATES")
+
+
+def _tides_weekday_numbers(days: Iterable[str]) -> set[int]:
+    """Map day names (full or three-letter, any case) to weekday numbers (Monday = 0).
+
+    Raises:
+        ValueError: A name is not a day of the week.
+    """
+    lookup = {name: i for i, name in enumerate(_WEEKDAY_NAMES)}
+    lookup.update({name[:3]: i for i, name in enumerate(_WEEKDAY_NAMES)})
+    numbers: set[int] = set()
+    for day in days:
+        key = str(day).strip().lower()
+        if key not in lookup:
+            raise ValueError(f"TIDES_DAYS_OF_WEEK has {day!r}, which is not a day of the week.")
+        numbers.add(lookup[key])
+    return numbers
+
+
+def _parse_setting_date(value: Optional[str], setting: str) -> Optional[pd.Timestamp]:
+    """Parse a "YYYY-MM-DD" setting to a midnight Timestamp; None or blank -> None.
+
+    Raises:
+        ValueError: The value is not a readable date.
+    """
+    if value is None or not str(value).strip():
+        return None
+    message = f"{setting} must be a date like '2026-01-31', got {value!r}."
+    try:
+        stamp = pd.Timestamp(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if not isinstance(stamp, pd.Timestamp):  # e.g. "NaT"
+        raise ValueError(message)
+    return stamp.normalize()
+
+
+def _parse_tides_dates(values: pd.Series) -> pd.Series:
+    """Parse a TIDES service_date column to midnight timestamps (NaT where unreadable)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return pd.to_datetime(values, errors="coerce").dt.normalize()
+
+
+def _tides_status(df: pd.DataFrame, column: str, blank: str) -> pd.Series:
+    """Return *column* stripped and casefolded, blanks as *blank* (all *blank* if absent)."""
+    if column not in df.columns:
+        return pd.Series(blank, index=df.index)
+    text = df[column].fillna("").astype(str).str.strip()
+    return text.where(text != "", blank).str.casefold()
+
+
+def load_tides_ridership(
+    stop_visits_path: str | os.PathLike[str], trips_performed_path: str | os.PathLike[str]
+) -> pd.DataFrame:
+    """Average TIDES stop visits to daily boardings and alightings per route and stop.
+
+    Follows ridership_from_tides.py's defaults. Stop visits join trips_performed on
+    service_date + trip_id_performed (dates compared parsed, since the two exports
+    may format them differently). Canceled trips, trips whose trip_type is not In
+    service, Skipped visits and exact duplicate visits are left out. The two doors'
+    counts are summed, a blank door counting 0 beside a filled one. A performed trip
+    with any visit whose counts are missing (schedule_relationship Missing, every
+    boarding or every alighting column blank, or text that is not a number) is left
+    out as unobserved. The TIDES_DAYS_OF_WEEK / TIDES_START_DATE / TIDES_END_DATE /
+    TIDES_EXCLUDE_DATES filters then apply, and each route x stop total is divided
+    by the number of service dates with any visit left (before ROUTE_FILTER_LIST),
+    so the values are average daily boardings and alightings.
+
+    Args:
+        stop_visits_path: TIDES stop_visits.csv.
+        trips_performed_path: TIDES trips_performed.csv.
+
+    Returns:
+        route_id and stop_id (text; blank -> None), avg_daily_boardings and
+        avg_daily_alightings, one row per route_id x stop_id.
+
+    Raises:
+        FileNotFoundError: A TIDES file does not exist.
+        ValueError: A required column is missing, a setting cannot be read, or no
+            stop visit is left after the filters.
+    """
+    weekdays = _tides_weekday_numbers(TIDES_DAYS_OF_WEEK)
+    start = _parse_setting_date(TIDES_START_DATE, "TIDES_START_DATE")
+    end = _parse_setting_date(TIDES_END_DATE, "TIDES_END_DATE")
+    excluded = [_parse_setting_date(d, "TIDES_EXCLUDE_DATES") for d in TIDES_EXCLUDE_DATES]
+
+    tables: dict[str, pd.DataFrame] = {}
+    for name, path in (
+        ("stop_visits", stop_visits_path),
+        ("trips_performed", trips_performed_path),
+    ):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"TIDES {name} file not found: {path}")
+        # Only empty cells are blank, so text such as "n/a" in a count column reads
+        # as a missing count rather than an unused door.
+        tables[name] = pd.read_csv(
+            path, dtype=str, keep_default_na=False, na_values=[""], low_memory=False
+        )
+    visits, trips = tables["stop_visits"], tables["trips_performed"]
+    keys = ["service_date", "trip_id_performed"]
+    for name, df, required in (
+        ("stop_visits", visits, [*keys, "stop_id"]),
+        ("trips_performed", trips, [*keys, "route_id"]),
+    ):
+        missing_cols = [c for c in required if c not in df.columns]
+        if missing_cols:
+            raise ValueError(f"TIDES {name} has no {', '.join(missing_cols)} column(s).")
+    boarding_cols = [c for c in ("boarding_1", "boarding_2") if c in visits.columns]
+    alighting_cols = [c for c in ("alighting_1", "alighting_2") if c in visits.columns]
+    if not boarding_cols:
+        raise ValueError("TIDES stop_visits has no boarding_1 or boarding_2 column.")
+    if not alighting_cols:
+        logging.warning("TIDES stop_visits has no alighting_1 / alighting_2; alightings are 0.")
+
+    n_duplicate = int(visits.duplicated().sum())
+    if n_duplicate:
+        logging.warning("Removed %d exact duplicate TIDES stop visit(s).", n_duplicate)
+        visits = visits.drop_duplicates()
+
+    visits = visits.assign(service_date=_parse_tides_dates(visits["service_date"]))
+    trips = trips.assign(service_date=_parse_tides_dates(trips["service_date"]))
+    bad_dates = visits["service_date"].isna()
+    if bad_dates.any():
+        logging.warning(
+            "%d TIDES stop visit(s) have an unreadable service_date; they are left out.",
+            int(bad_dates.sum()),
+        )
+        visits = visits.loc[~bad_dates]
+    trips = trips.loc[trips["service_date"].notna()].drop_duplicates(keys)
+    unmatched = ~pd.MultiIndex.from_frame(visits[keys]).isin(pd.MultiIndex.from_frame(trips[keys]))
+    if unmatched.any():
+        logging.warning(
+            "%d TIDES stop visit(s) have no trips_performed row with the same service_date "
+            "and trip_id_performed; they are left out.",
+            int(unmatched.sum()),
+        )
+    canceled = _tides_status(trips, "schedule_relationship", "scheduled").isin(
+        ["canceled", "cancelled"]
+    )
+    revenue = _tides_status(trips, "trip_type", "in service") == "in service"
+    trips = trips.loc[revenue & ~canceled, [*keys, "route_id"]]
+    n_matched = int((~unmatched).sum())
+    df = visits.drop(columns="route_id", errors="ignore").merge(trips, on=keys, how="inner")
+    if len(df) < n_matched:
+        logging.info(
+            "Left out %d TIDES stop visit(s) on canceled or non-revenue trips.",
+            n_matched - len(df),
+        )
+
+    dates = df["service_date"]
+    keep = pd.Series(True, index=df.index)
+    if weekdays:
+        keep &= dates.dt.dayofweek.isin(sorted(weekdays))
+    if start is not None:
+        keep &= dates >= start
+    if end is not None:
+        keep &= dates <= end
+    if excluded:
+        keep &= ~dates.isin(excluded)
+    df = df.loc[keep]
+
+    skipped = _tides_status(df, "schedule_relationship", "scheduled") == "skipped"
+    if skipped.any():
+        logging.info("Left out %d Skipped TIDES stop visit(s).", int(skipped.sum()))
+        df = df.loc[~skipped]
+
+    missing = _tides_status(df, "schedule_relationship", "scheduled") == "missing"
+    counts: dict[str, pd.Series] = {}
+    for target, cols in (("boardings", boarding_cols), ("alightings", alighting_cols)):
+        total = pd.Series(0.0, index=df.index)
+        all_blank = pd.Series(bool(cols), index=df.index)
+        for col in cols:
+            text = df[col].fillna("").astype(str).str.strip()
+            blank = text == ""
+            numbers = pd.to_numeric(text.where(~blank), errors="coerce").astype("float64")
+            missing |= ~blank & numbers.isna()  # text that is not a number
+            all_blank &= blank
+            total += numbers.fillna(0.0)
+        missing |= all_blank
+        counts[target] = total
+    df = df.assign(**counts)
+
+    trip_key = df["service_date"].astype(str) + "|" + df["trip_id_performed"].astype(str)
+    bad_trips = trip_key[missing].unique()
+    if len(bad_trips):
+        drop = trip_key.isin(bad_trips)
+        logging.warning(
+            "Left out %d TIDES trip(s) (%d stop visits) with missing APC counts as unobserved.",
+            len(bad_trips),
+            int(drop.sum()),
+        )
+        df = df.loc[~drop]
+    if df.empty:
+        raise ValueError(
+            "No TIDES stop visits are left; check the TIDES paths, TIDES_DAYS_OF_WEEK, "
+            "TIDES_START_DATE / TIDES_END_DATE and TIDES_EXCLUDE_DATES."
+        )
+
+    n_days = int(df["service_date"].nunique())
+    logging.info(
+        "TIDES ridership averaged over %d service date(s), %s to %s.",
+        n_days,
+        df["service_date"].min().date(),
+        df["service_date"].max().date(),
+    )
+    df = df.assign(route_id=df["route_id"].map(_clean_id), stop_id=df["stop_id"].map(_clean_id))
+    out = df.groupby(["route_id", "stop_id"], dropna=False, as_index=False)[
+        ["boardings", "alightings"]
+    ].sum()
+    out["avg_daily_boardings"] = out["boardings"] / n_days
+    out["avg_daily_alightings"] = out["alightings"] / n_days
+    return out[["route_id", "stop_id", "avg_daily_boardings", "avg_daily_alightings"]]
+
+
+def _read_excel_ridership() -> pd.DataFrame:
+    """Read either Ridecheck export into ROUTE_NAME, STOP_ID, XBOARDINGS, XALIGHTINGS.
+
+    STOP_ID and ROUTE_NAME are read as text and cleaned with _clean_id, so "00123"
+    keeps its zeros and a numeric route 798 matches "798". Blank or non-numeric
+    boardings/alightings count as 0 with a warning.
+
+    Raises:
+        FileNotFoundError: EXCEL_FILE does not exist.
+        ValueError: A column RIDERSHIP_SOURCE needs is missing.
+    """
+    board_col, alight_col = EXCEL_RIDERSHIP_COLUMNS[RIDERSHIP_SOURCE]
+    if not os.path.isfile(EXCEL_FILE):
+        raise FileNotFoundError(f"EXCEL_FILE not found: {EXCEL_FILE}")
+    df = pd.read_excel(
+        EXCEL_FILE,
+        dtype={"STOP_ID": str, "ROUTE_NAME": str},
+        keep_default_na=False,
+        na_values=[""],
+    )
+    missing_cols = [c for c in ("STOP_ID", "ROUTE_NAME", board_col, alight_col) if c not in df]
+    if missing_cols:
+        hint = ""
+        for source, (other_board, other_alight) in EXCEL_RIDERSHIP_COLUMNS.items():
+            if source != RIDERSHIP_SOURCE and {other_board, other_alight} <= set(df.columns):
+                hint = (
+                    f" It has {other_board} / {other_alight}, so it looks like the other "
+                    f"export: set RIDERSHIP_SOURCE = {source!r}."
+                )
+        raise ValueError(
+            f"EXCEL_FILE '{EXCEL_FILE}' has no {', '.join(missing_cols)} column(s), which "
+            f"RIDERSHIP_SOURCE = {RIDERSHIP_SOURCE!r} needs.{hint}"
+        )
+    if "TIME_PERIOD" in df.columns:
+        logging.info(
+            "Summing ridership across time periods: %s.",
+            ", ".join(sorted(df["TIME_PERIOD"].dropna().astype(str).unique())),
+        )
+    for col in (board_col, alight_col):
+        values = pd.to_numeric(df[col], errors="coerce")
+        n_bad = int(values.isna().sum())
+        if n_bad:
+            logging.warning("%s: %d blank or non-numeric value(s) counted as 0.", col, n_bad)
+        df[col] = values.fillna(0.0)
+    df["STOP_ID"] = df["STOP_ID"].map(_clean_id)
+    df["ROUTE_NAME"] = df["ROUTE_NAME"].map(_clean_id)
+    df = df.rename(columns={board_col: "XBOARDINGS", alight_col: "XALIGHTINGS"})
+    return df[["ROUTE_NAME", "STOP_ID", "XBOARDINGS", "XALIGHTINGS"]]
+
+
+def read_and_filter_ridership_data() -> pd.DataFrame:
+    """Read ridership from RIDERSHIP_SOURCE and optionally filter by routes.
+
+    Rows are collapsed to one per route and stop (the route-and-stop export has a
+    row per direction and time period), so every source reaches the join in the
+    same shape.
+
+    Returns:
+        ROUTE_NAME, STOP_ID (text), XBOARDINGS, XALIGHTINGS and TOTAL, one row per
+        route and stop. For TIDES, ROUTE_NAME is the GTFS route_id and the values
+        are average daily boardings/alightings (see load_tides_ridership).
+    """
+    try:
+        if RIDERSHIP_SOURCE == "tides":
+            df_excel = load_tides_ridership(TIDES_STOP_VISITS_PATH, TIDES_TRIPS_PERFORMED_PATH)
+            df_excel = df_excel.rename(
+                columns={
+                    "route_id": "ROUTE_NAME",
+                    "stop_id": "STOP_ID",
+                    "avg_daily_boardings": "XBOARDINGS",
+                    "avg_daily_alightings": "XALIGHTINGS",
+                }
+            )
+        else:
+            df_excel = _read_excel_ridership()
+    except (OSError, ValueError) as exc:
+        logging.error("Could not read the ridership data: %s", exc)
+        sys.exit(1)
 
     # Optional route filter
     if ROUTE_FILTER_LIST:
         initial_count = len(df_excel)
-        df_excel = df_excel[df_excel["ROUTE_NAME"].isin(ROUTE_FILTER_LIST)]
-        logging.info("Filtered Excel data to routes in %s.", ROUTE_FILTER_LIST)
+        wanted = {_clean_id(r) for r in ROUTE_FILTER_LIST}
+        df_excel = df_excel[df_excel["ROUTE_NAME"].isin(wanted)]
+        logging.info("Filtered ridership data to routes in %s.", ROUTE_FILTER_LIST)
         logging.info(
             "Records reduced from %d to %d.",
             initial_count,
@@ -483,6 +883,18 @@ def read_and_filter_ridership_data() -> pd.DataFrame:
         )
     else:
         logging.info("No route filter applied.")
+
+    n_blank = int(df_excel["STOP_ID"].isna().sum())
+    if n_blank:
+        logging.warning(
+            "%d ridership row(s) have a blank STOP_ID (boardings %.1f); they match no stop.",
+            n_blank,
+            float(df_excel.loc[df_excel["STOP_ID"].isna(), "XBOARDINGS"].sum()),
+        )
+
+    df_excel = df_excel.groupby(["ROUTE_NAME", "STOP_ID"], dropna=False, as_index=False)[
+        ["XBOARDINGS", "XALIGHTINGS"]
+    ].sum()
 
     # Calculate TOTAL
     df_excel["TOTAL"] = df_excel["XBOARDINGS"] + df_excel["XALIGHTINGS"]
@@ -498,17 +910,17 @@ def merge_ridership_and_csv(
 
     Returns:
       - df_joined: merged DataFrame
-      - key_field: which field was used as the merge key (GTFS_KEY_FIELD or SHAPE_KEY_FIELD)
+      - key_field: which field was used as the merge key (gtfs_key_field() or SHAPE_KEY_FIELD)
     """
     # Read from the CSV we created in the spatial join (or direct bus stops).
     df_csv = pd.read_csv(OUTPUT_CSV)
 
     # Merge on appropriate key (GTFS vs. shapefile)
     if IS_GTFS_INPUT:
+        key_field = gtfs_key_field()
         df_excel["STOP_ID"] = df_excel["STOP_ID"].astype(str)
-        df_csv[GTFS_KEY_FIELD] = df_csv[GTFS_KEY_FIELD].astype(str)
-        df_joined = df_excel.merge(df_csv, left_on="STOP_ID", right_on=GTFS_KEY_FIELD, how="inner")
-        key_field = GTFS_KEY_FIELD
+        df_csv[key_field] = df_csv[key_field].astype(str)
+        df_joined = df_excel.merge(df_csv, left_on="STOP_ID", right_on=key_field, how="inner")
     else:
         df_excel["STOP_ID"] = df_excel["STOP_ID"].astype(str)
         df_csv[SHAPE_KEY_FIELD] = df_csv[SHAPE_KEY_FIELD].astype(str)
@@ -715,11 +1127,14 @@ def aggregate_ridership(df_joined: pd.DataFrame) -> None:
     )
 
 
-def process_stops_for_single_run() -> None:
+def process_stops_for_single_run(df_excel: pd.DataFrame) -> None:
     """(Helper) Original single-run flow (no splitting by route).
 
     Creates one shapefile for the entire network of bus stops,
     and now also exports an intermediate aggregated ridership CSV.
+
+    Args:
+        df_excel: Output of read_and_filter_ridership_data.
     """
     # Step 1: Create or identify the bus-stops feature class
     bus_stops_fc, fields_to_export = create_bus_stops_feature_class()
@@ -727,8 +1142,7 @@ def process_stops_for_single_run() -> None:
     # Step 2: Spatial Join (optional) → also exports CSV of bus stops (+ polygons)
     current_fc = spatial_join_bus_stops_to_polygons(bus_stops_fc, fields_to_export)
 
-    # Step 3: Read ridership data from Excel & optionally filter by routes
-    df_excel = read_and_filter_ridership_data()
+    # Step 3: Ridership (read and route-filtered in main) arrives as df_excel.
 
     # ─── AGGREGATE PER STOP (network-wide) ───
     # Collapse any multi-route rows down to one row per STOP_ID
@@ -756,13 +1170,16 @@ def process_stops_for_single_run() -> None:
     logging.info("Single-run process complete.")
 
 
-def process_stops_per_route() -> None:
+def process_stops_per_route(df_excel: pd.DataFrame) -> None:
     """Per-route flow: one BusStops_<route>.shp per unique ROUTE_NAME.
 
     After all routes are processed, the polygon aggregation runs once over the
     concatenated per-route joined frames, so a stop served by several routes
     contributes each route's ridership to its polygon (same totals as the
     single-run collapse-then-merge path).
+
+    Args:
+        df_excel: Output of read_and_filter_ridership_data.
     """
     # Step 1: Create or identify the bus stops feature class
     bus_stops_fc, fields_to_export = create_bus_stops_feature_class()
@@ -770,8 +1187,7 @@ def process_stops_per_route() -> None:
     # Step 2: Spatial Join (Optional) -> also exports CSV
     current_fc = spatial_join_bus_stops_to_polygons(bus_stops_fc, fields_to_export)
 
-    # Step 3: Read ridership data from Excel & optionally filter by routes
-    df_excel = read_and_filter_ridership_data()
+    # Step 3: Ridership (read and route-filtered in main) arrives as df_excel.
 
     # Identify unique routes
     unique_routes = df_excel["ROUTE_NAME"].unique()
@@ -892,18 +1308,25 @@ def _polyline_length(pl: pd.DataFrame) -> float:
     return float(d.sum())
 
 
-def build_route_shape_lookup(gtfs_dir: str) -> tuple:
-    """Map normalized route_short_name -> (list of centerline polylines, color).
+def build_route_shape_lookup(gtfs_dir: str, route_field: str = "route_short_name") -> tuple:
+    """Map normalized *route_field* -> (list of centerline polylines, color).
 
     Reads routes.txt, trips.txt and shapes.txt. Each polyline is a DataFrame with
     ordered 'lon'/'lat' columns. Honors PLOT_ALL_SHAPES_PER_ROUTE (all patterns vs.
     single longest representative). Routes with no usable shape are omitted.
 
+    Args:
+        gtfs_dir: GTFS feed folder or .zip.
+        route_field: routes.txt column the ridership route names match:
+            route_short_name for the Excel sources, route_id for TIDES.
+
     Returns:
         (name_to_polylines, name_to_color) where name_to_color maps each route
         name to a '#RRGGBB' string from route_color, or None when absent/invalid.
     """
-    routes = _read_gtfs_table(gtfs_dir, "routes.txt", ["route_id", "route_short_name"])
+    routes = _read_gtfs_table(
+        gtfs_dir, "routes.txt", list(dict.fromkeys(["route_id", route_field]))
+    )
     trips = _read_gtfs_table(gtfs_dir, "trips.txt", ["route_id", "shape_id"])
     shapes = _read_gtfs_table(
         gtfs_dir,
@@ -938,7 +1361,7 @@ def build_route_shape_lookup(gtfs_dir: str) -> tuple:
     name_to_polylines: dict = {}
     name_to_color: dict = {}
     for _, r in routes.iterrows():
-        norm = normalize_route_name(r["route_short_name"])
+        norm = normalize_route_name(r[route_field])
         if not norm:
             continue
         pls = [
@@ -960,13 +1383,14 @@ def build_route_shape_lookup(gtfs_dir: str) -> tuple:
 
 
 def load_stop_coords(gtfs_dir: str) -> pd.DataFrame:
-    """Return GTFS stop coordinates keyed by stop_code (the stable public key)."""
-    stops = _read_gtfs_table(gtfs_dir, "stops.txt", ["stop_code", "stop_lat", "stop_lon"])
-    stops = stops.dropna(subset=["stop_code", "stop_lat", "stop_lon"]).copy()
+    """Return GTFS stop coordinates keyed by gtfs_key_field() (stop_code, or stop_id for TIDES)."""
+    key = gtfs_key_field()
+    stops = _read_gtfs_table(gtfs_dir, "stops.txt", [key, "stop_lat", "stop_lon"])
+    stops = stops.dropna(subset=[key, "stop_lat", "stop_lon"]).copy()
     stops["stop_lat"] = stops["stop_lat"].astype(float)
     stops["stop_lon"] = stops["stop_lon"].astype(float)
-    stops["stop_code"] = stops["stop_code"].astype(str)
-    return stops[["stop_code", "stop_lat", "stop_lon"]]
+    stops[key] = stops[key].astype(str)
+    return stops[[key, "stop_lat", "stop_lon"]]
 
 
 def _normalize_hex_color(value: object) -> Optional[str]:
@@ -1183,12 +1607,15 @@ def plot_route_ridership(
     logging.info("Saved plot: %s", out_path)
 
 
-def generate_route_plots() -> None:
+def generate_route_plots(ridership: pd.DataFrame) -> None:
     """Render per-route boardings and alightings maps from GTFS shapes.
 
     Fails loud (sys.exit(1)) if BUS_STOPS_INPUT is not a GTFS folder/.zip/stops.txt or
     if a required GTFS file is missing. Routes with no matching shape or no matching
     stop coordinates are skipped and reported, not silently dropped.
+
+    Args:
+        ridership: Output of read_and_filter_ridership_data (route-level rows).
     """
     gtfs_dir = resolve_gtfs_dir(BUS_STOPS_INPUT)
     if gtfs_dir is None:
@@ -1200,14 +1627,15 @@ def generate_route_plots() -> None:
 
     os.makedirs(PLOT_DIR, exist_ok=True)
 
-    name_to_polylines, name_to_color = build_route_shape_lookup(gtfs_dir)
+    route_field = "route_id" if RIDERSHIP_SOURCE == "tides" else "route_short_name"
+    name_to_polylines, name_to_color = build_route_shape_lookup(gtfs_dir, route_field)
     stop_coords = load_stop_coords(gtfs_dir)
+    stop_key = gtfs_key_field()
 
     # Optional roads basemap, read once and reused (bbox-filtered per route).
     roads_indexed = load_road_polylines(ROADS_SHAPEFILE) if ROADS_SHAPEFILE.strip() else None
 
     # Route-level ridership (before the network-wide per-stop collapse used elsewhere)
-    ridership = read_and_filter_ridership_data()
     ridership["STOP_ID"] = ridership["STOP_ID"].astype(str)
     ridership = ridership.groupby(["ROUTE_NAME", "STOP_ID"], as_index=False).agg(
         {"XBOARDINGS": "sum", "XALIGHTINGS": "sum"}
@@ -1224,7 +1652,7 @@ def generate_route_plots() -> None:
 
         route_color = name_to_color.get(norm) if USE_GTFS_ROUTE_COLOR else None
 
-        merged = grp.merge(stop_coords, left_on="STOP_ID", right_on="stop_code", how="inner")
+        merged = grp.merge(stop_coords, left_on="STOP_ID", right_on=stop_key, how="inner")
         if merged.empty:
             logging.warning("Route %s: no GTFS stop coordinates matched; skipping.", route_name)
             skipped.append(str(route_name))
@@ -1405,11 +1833,20 @@ def main() -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
+    try:
+        validate_ridership_settings()
+    except ValueError as exc:
+        logging.error("%s", exc)
+        return 2
+
     # Placeholder guard: refuse to run (and create nothing) if any path constant
-    # is still at its shipped default. POLYGON_LAYER = "" is a valid opt-out and
-    # is not flagged.
+    # the chosen RIDERSHIP_SOURCE reads is still at its shipped default.
+    # POLYGON_LAYER = "" is a valid opt-out and is not flagged.
+    unused = _UNUSED_PATHS[RIDERSHIP_SOURCE]
     still_default = [
-        name for name, default in _PLACEHOLDER_PATHS.items() if globals()[name] == default
+        name
+        for name, default in _PLACEHOLDER_PATHS.items()
+        if name not in unused and globals()[name] == default
     ]
     if still_default:
         logging.warning(
@@ -1419,20 +1856,25 @@ def main() -> int:
         )
         return 2
 
+    # Read the ridership first, so a bad ridership input stops the run before
+    # any folder is created or geoprocessing runs.
+    logging.info("RIDERSHIP_SOURCE = %s.", RIDERSHIP_SOURCE)
+    ridership = read_and_filter_ridership_data()
+
     for folder in (OUTPUT_FOLDER, SHAPEFILE_DIR):
         os.makedirs(folder, exist_ok=True)
 
     if not SPLIT_BY_ROUTE:
         logging.info("SPLIT_BY_ROUTE = False. Running single shapefile process.")
-        process_stops_for_single_run()
+        process_stops_for_single_run(ridership.copy())
     else:
         logging.info("SPLIT_BY_ROUTE = True. Creating one shapefile per route.")
-        process_stops_per_route()
+        process_stops_per_route(ridership.copy())
 
     # Per-route ridership maps (independent of SPLIT_BY_ROUTE).
     if DRAW_PLOTS:
         logging.info("DRAW_PLOTS = True. Generating per-route ridership maps.")
-        generate_route_plots()
+        generate_route_plots(ridership.copy())
 
     if not write_run_log(OUTPUT_FOLDER) and REQUIRE_RUN_LOG:
         logging.error(
