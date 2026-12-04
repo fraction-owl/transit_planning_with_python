@@ -1,8 +1,9 @@
 """Compare public-service and concept GTFS stops without conflating feed scope.
 
-Python 3.9+; requires pandas, numpy, openpyxl. No ArcPy or SciPy required. Edit the
-CONFIGURATION block and run in an IDE/notebook, or use CLI options. Paths may be GTFS ZIP
-archives or extracted folders; relative paths resolve against this script's folder.
+Python 3.9+; requires pandas, numpy, openpyxl (geopandas only for STOP_CLUSTERS_PATH).
+No ArcPy or SciPy required. Edit the CONFIGURATION block and run in an IDE/notebook, or
+use CLI options. Paths may be GTFS ZIP archives or extracted folders; relative paths
+resolve against this script's folder.
 
 DEFAULT: SCOPE_MODE='after_routes' for a partial Remix/concept export.
 PRIMARY_STOP_KEY='stop_code' compares public stop codes across feeds ('stop_id' for
@@ -21,13 +22,19 @@ stop_id values remain matched; those ID changes are flagged separately.
 - route_pairings.json saves resolved pairs and no-match decisions for reuse with
   --route-pairs-file. CLI choices override file/config for each named route.
 - Use 'all_stops' for an intentional inventory comparison of two complete feeds.
+- Optional STOP_CLUSTERS_PATH (polygons, e.g. one per transit center) groups stops by
+  location. A stop dropped from scope while another stop in its cluster stays in scope
+  is flagged as a move within the cluster; stop-level tables and counts are unchanged,
+  and *_excluding_cluster_moves counts net these out. Stops without valid coordinates
+  or outside every polygon are their own location.
 
 Outputs (in a new timestamped run folder):
   stops_comparison.xlsx, summary.json, run_settings.json, gtfs_stop_diff.log, plus a
   CSV for each workbook sheet. Primary sheets: summary, route_scope, modified,
   removed_from_scope, new_stop_codes (new_stop_ids with PRIMARY_STOP_KEY='stop_id'),
   existing_stops_new_to_scope, needs_review, attribute_summary; also route_changes,
-  stop_id_code_changes and reused_stop_comparison. ADDITIONS_OUTPUT_MODE controls the
+  stop_id_code_changes and reused_stop_comparison (stop_clusters when STOP_CLUSTERS_PATH
+  is set: one row per cluster in either scope). ADDITIONS_OUTPUT_MODE controls the
   addition tables: separate (default), combined, new_only, or existing_only.
   "New" means the primary key is absent from the full current inventory; candidate ID
   matches still require review before claiming new poles. 'removed_from_scope' means
@@ -45,6 +52,7 @@ Typical usage:
     python gtfs_stop_diff.py --scope all_stops --before a.zip --after b.zip
     python gtfs_stop_diff.py --route-pair "353New" "353" --no-route-match "400X"
     python gtfs_stop_diff.py --route-pairs-file "previous_run/route_pairings.json"
+    python gtfs_stop_diff.py --stop-clusters clusters.shp --stop-cluster-name-field NAME
 Notebook:
     summary = run_compare()  # or main(["--before", ..., "--after", ...])
 """
@@ -55,6 +63,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -67,7 +76,13 @@ import numpy as np
 import pandas as pd
 
 if TYPE_CHECKING:
+    import geopandas as gpd
     from numpy.typing import NDArray
+else:
+    try:  # Optional: only STOP_CLUSTERS_PATH needs geopandas.
+        import geopandas as gpd
+    except ImportError:  # pragma: no cover - depends on the environment
+        gpd = None
 
 # =============================================================================
 # CONFIGURATION -- EDIT HERE
@@ -110,6 +125,15 @@ ENABLE_NEAREST_MATCHES = True
 ENABLE_ROUTE_CONTEXT = True  # Required in after_routes mode; optional in all_stops.
 # Attributes explicitly ignored here still appear in the full inventories.
 IGNORE_ATTRIBUTES: list[str] = []
+# Optional stop-cluster polygons: a .shp, a .zip holding one, or a GeoPackage/GeoJSON,
+# e.g. one polygon per transit center or multi-bay stop (needs geopandas; the layer
+# needs a CRS). A stop dropped from scope while another stop in its cluster stays in
+# scope is a move within the cluster, not a lost location. Draw each polygon around
+# one boarding location: one spanning both sides of a street hides one-way removals.
+STOP_CLUSTERS_PATH: Path | None = None
+# Optional field naming each cluster; polygons sharing a name form one cluster.
+# Leave "" to number clusters by position in the file ("Cluster 1" is the first).
+STOP_CLUSTER_NAME_FIELD = ""
 LOG_LEVEL = logging.INFO
 
 # === END CONFIG ===
@@ -118,7 +142,7 @@ LOG_LEVEL = logging.INFO
 # Models and shared helpers
 # =============================================================================
 LOGGER = logging.getLogger("gtfs_stop_diff")
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 ATTRIBUTES = (
     "stop_name",
     "stop_code",
@@ -738,6 +762,253 @@ def annotate_stops(feed: Feed, stop_ids: set[str], route_ids: set[str]) -> pd.Da
 
 
 # =============================================================================
+# Stop clusters -- optional polygons that group bays into one boarding location
+# =============================================================================
+def require_geopandas() -> None:
+    """Explain the optional dependency before any cluster work starts."""
+    if gpd is None:
+        raise ImportError(
+            "STOP_CLUSTERS_PATH needs geopandas (pip install -r requirements.txt); "
+            "leave it unset to compare without stop clusters."
+        )
+
+
+def load_shapefile(path: str, member: Optional[str] = None) -> gpd.GeoDataFrame:
+    """Load a shapefile given a direct ``.shp`` path or a ``.zip`` archive.
+
+    Args:
+        path: Path to a ``.shp`` file, or to a ``.zip`` archive containing
+            one. A zipped shapefile is opened directly via GDAL's ``zip://``
+            virtual filesystem, so the archive is never extracted to disk.
+        member: For a ``.zip`` containing more than one ``.shp``, the name
+            of the one to load (matched case-insensitively against its
+            base filename, e.g. ``"Hospitals.shp"``). Ignored when *path*
+            is a direct ``.shp`` file. Required when the archive contains
+            more than one shapefile. macOS metadata entries (anything under
+            ``__MACOSX/`` and ``._*`` files) are not counted as shapefiles.
+
+    Returns:
+        The loaded :class:`geopandas.GeoDataFrame`.
+
+    Raises:
+        OSError: *path* does not exist.
+        ValueError: *path* is neither a ``.shp`` nor a ``.zip`` file; the
+            zip is unreadable/corrupt; the zip contains no shapefile; the
+            zip contains more than one shapefile and *member* was not
+            supplied; or *member* does not match any shapefile in the zip.
+    """
+    if not os.path.exists(path):
+        raise OSError(f"The path '{path}' does not exist.")
+
+    lower_path = path.lower()
+    if lower_path.endswith(".shp"):
+        logging.info("Reading %s", path)
+        return gpd.read_file(path)
+
+    if not lower_path.endswith(".zip"):
+        raise ValueError(f"'{path}' is neither a .shp nor a .zip file.")
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            # Zips made with macOS Finder add __MACOSX/._<name>.shp metadata
+            # files next to the real ones; they are not shapefiles.
+            shp_members = [
+                name
+                for name in archive.namelist()
+                if name.lower().endswith(".shp")
+                and not name.startswith("__MACOSX/")
+                and not os.path.basename(name).startswith("._")
+            ]
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"'{path}' is not a valid zip archive.") from exc
+
+    if not shp_members:
+        raise ValueError(f"No .shp file found inside '{path}'.")
+
+    if member is not None:
+        matches = [name for name in shp_members if os.path.basename(name).lower() == member.lower()]
+        if not matches:
+            raise ValueError(f"'{member}' not found inside '{path}'. Available: {shp_members}")
+        chosen = matches[0]
+    elif len(shp_members) == 1:
+        chosen = shp_members[0]
+    else:
+        raise ValueError(
+            f"'{path}' contains {len(shp_members)} shapefiles; pass `member=` to "
+            f"choose one of: {shp_members}"
+        )
+
+    source = f"zip://{path}!{chosen}"
+    logging.info("Reading %s", source)
+    return gpd.read_file(source)
+
+
+def load_stop_clusters(path: Path, name_field: str = "") -> gpd.GeoDataFrame:
+    """Read cluster polygons and name each one; polygons sharing a name form one cluster.
+
+    Args:
+        path: A ``.shp``, a ``.zip`` holding one, or another polygon layer that
+            geopandas reads, such as a GeoPackage.
+        name_field: Attribute naming each cluster. When blank, or for a polygon
+            whose name is blank, the polygon's position names it ("Cluster 1").
+
+    Returns:
+        A GeoDataFrame with ``stop_cluster`` and geometry columns.
+
+    Raises:
+        ImportError: geopandas is not installed.
+        FileNotFoundError: *path* does not exist.
+        ValueError: The layer is empty, has no CRS, lacks *name_field*, or holds
+            missing or non-polygon geometries.
+    """
+    require_geopandas()
+    if not path.exists():
+        raise FileNotFoundError(f"Stop cluster layer not found: {path}")
+    if path.suffix.lower() in {".shp", ".zip"}:
+        zones = load_shapefile(str(path))
+    else:
+        zones = gpd.read_file(path)
+    label = f"Stop cluster layer {path.name}"
+    if zones.empty:
+        raise ValueError(f"{label} contains no features.")
+    if zones.crs is None:
+        raise ValueError(f"{label} has no CRS (missing .prj?).")
+    geometry = zones.geometry
+    polygon = geometry.geom_type.isin(["Polygon", "MultiPolygon"]) & ~geometry.is_empty
+    if not polygon.all():
+        features = (np.flatnonzero(~polygon.to_numpy()) + 1).tolist()
+        raise ValueError(f"{label}: features {features[:10]} are missing or not polygons.")
+    numbers = pd.Series([f"Cluster {n}" for n in range(1, len(zones) + 1)], index=zones.index)
+    if name_field:
+        if name_field not in zones.columns:
+            fields = [column for column in zones.columns if column != geometry.name]
+            raise ValueError(f"{label} has no field {name_field!r}; fields: {fields}")
+        names = normalize_text(zones[name_field])
+        names = names.mask(names.eq(""), numbers)
+    else:
+        names = numbers
+    out = zones[[geometry.name]].copy()
+    out.insert(0, "stop_cluster", names.to_numpy())
+    LOGGER.info(
+        "Loaded %d stop cluster polygon(s) forming %d cluster(s) from %s",
+        len(out),
+        out["stop_cluster"].nunique(),
+        path.name,
+    )
+    return out
+
+
+def assign_stop_clusters(
+    stops: pd.DataFrame,
+    clusters: gpd.GeoDataFrame,
+    label: str,
+) -> pd.Series:
+    """Name the cluster each stop falls inside or on the edge of; blank if none.
+
+    Each feed is assigned by its own coordinates, so a concept bay with a new
+    stop_code still joins its cluster. Stops without valid coordinates get no
+    cluster. A stop inside two differently named clusters stops the run: a stop
+    belongs to one boarding location.
+    """
+    require_geopandas()
+    result = pd.Series("", index=stops.index, dtype=object)
+    rows = np.flatnonzero(stops["coordinate_status"].eq("valid").to_numpy())
+    if not len(rows):
+        return result
+    points = gpd.GeoDataFrame(
+        {"row": rows},
+        geometry=gpd.points_from_xy(
+            stops["stop_lon"].to_numpy(dtype=float)[rows],
+            stops["stop_lat"].to_numpy(dtype=float)[rows],
+        ),
+        crs="EPSG:4326",
+    ).to_crs(clusters.crs)
+    joined = gpd.sjoin(points, clusters, how="inner", predicate="intersects")
+    names = joined[["row", "stop_cluster"]].drop_duplicates()
+    overlaps = names.loc[names["row"].duplicated(keep=False)]
+    if not overlaps.empty:
+        sample = [
+            f"{stops['stop_id'].iloc[row]} in {join_labels(list(group))}"
+            for row, group in overlaps.groupby("row")["stop_cluster"]
+        ]
+        raise ValueError(
+            f"{label}: stops fall inside more than one stop cluster (sample: {sample[:10]}). "
+            "Clusters may touch but not overlap."
+        )
+    result.iloc[names["row"].to_numpy()] = names["stop_cluster"].to_numpy()
+    return result
+
+
+def cluster_keys(frame: pd.DataFrame) -> dict[str, set[str]]:
+    """Map each cluster to the comparison keys of its stops in *frame*."""
+    clustered = frame.loc[frame["stop_cluster"].ne("")]
+    return {
+        str(name): set(group) for name, group in clustered.groupby("stop_cluster")["comparison_key"]
+    }
+
+
+def cluster_routes(frame: pd.DataFrame, column: str) -> dict[str, str]:
+    """Combine a "; "-joined route-label column across each cluster's stops."""
+    clustered = frame.loc[frame["stop_cluster"].ne("")]
+    return {
+        str(name): join_labels([label for value in group for label in value.split("; ") if label])
+        for name, group in clustered.groupby("stop_cluster")[column]
+    }
+
+
+def summarize_clusters(
+    before_scope: pd.DataFrame,
+    after_scope: pd.DataFrame,
+    before_full: pd.DataFrame,
+) -> pd.DataFrame:
+    """One row per cluster with a stop in either scope, comparing its member stops.
+
+    other_current_routes lists current routes outside the compared scope at any
+    of the cluster's stops; in after_routes mode they are assumed unchanged.
+    """
+    columns = [
+        "stop_cluster",
+        "status",
+        "before_scope_stops",
+        "after_scope_stops",
+        "before_only_stops",
+        "after_only_stops",
+        "before_scope_routes",
+        "after_scope_routes",
+        "other_current_routes",
+    ]
+    before_keys, after_keys = cluster_keys(before_scope), cluster_keys(after_scope)
+    before_routes = cluster_routes(before_scope, "scope_routes")
+    after_routes = cluster_routes(after_scope, "scope_routes")
+    other_routes = cluster_routes(before_full, "other_routes")
+    rows: list[dict[str, Any]] = []
+    for name in sorted(set(before_keys) | set(after_keys), key=route_sort_key):
+        before_set, after_set = before_keys.get(name, set()), after_keys.get(name, set())
+        if not before_set:
+            status = "cluster_new_to_scope"
+        elif not after_set:
+            status = "cluster_removed_from_scope"
+        elif before_set != after_set:
+            status = "stops_changed_within_cluster"
+        else:
+            status = "same_stops"
+        rows.append(
+            {
+                "stop_cluster": name,
+                "status": status,
+                "before_scope_stops": join_labels(before_set),
+                "after_scope_stops": join_labels(after_set),
+                "before_only_stops": join_labels(before_set - after_set),
+                "after_only_stops": join_labels(after_set - before_set),
+                "before_scope_routes": before_routes.get(name, ""),
+                "after_scope_routes": after_routes.get(name, ""),
+                "other_current_routes": other_routes.get(name, ""),
+            }
+        )
+    return pd.DataFrame(rows, columns=pd.Index(columns))
+
+
+# =============================================================================
 # Compare shared IDs, diagnose attributes, and retain uncertain coordinate cases
 # =============================================================================
 def haversine_feet(
@@ -1106,8 +1377,14 @@ def build_reports(
     top_n: int,
     additions_output_mode: str = "separate",
     primary_stop_key: str = "stop_code",
+    use_stop_clusters: bool = False,
 ) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
-    """Build auditable tables without labelling partial-feed omissions closures."""
+    """Build auditable tables without labelling partial-feed omissions closures.
+
+    With use_stop_clusters, both feeds' stops need a stop_cluster column (from
+    assign_stop_clusters). Cluster results annotate the stop-level tables and add
+    counts; they never reclassify stops or change the stop-level counts.
+    """
     full_b = comparison_inventory(
         annotate_stops(before, scope.before_ids, scope.before_route_ids),
         primary_stop_key,
@@ -1191,6 +1468,32 @@ def build_reports(
     added["has_id_match_candidate"] = added["comparison_key"].isin(
         set(candidates["after_comparison_key"])
     )
+    cluster_table: pd.DataFrame | None = None
+    if use_stop_clusters:
+        require_columns(full_b, {"stop_cluster"}, "before stops")
+        require_columns(full_a, {"stop_cluster"}, "after stops")
+        before_clusters, after_clusters = cluster_keys(b), cluster_keys(a)
+        removed["cluster_after_scope_stops"] = [
+            join_labels(after_clusters.get(name, set())) for name in removed["stop_cluster"]
+        ]
+        removed["cluster_still_served"] = removed["cluster_after_scope_stops"].ne("")
+        added["cluster_before_scope_stops"] = [
+            join_labels(before_clusters.get(name, set())) for name in added["stop_cluster"]
+        ]
+        added["cluster_already_served"] = added["cluster_before_scope_stops"].ne("")
+        for frame, column, verb in (
+            (removed, "cluster_after_scope_stops", "stays in scope"),
+            (added, "cluster_before_scope_stops", "was already in scope"),
+        ):
+            frame["interpretation"] = [
+                f"{text} Cluster {name!r} {verb} at {keys}: a move within the cluster."
+                if keys
+                else text
+                for text, name, keys in zip(
+                    frame["interpretation"], frame["stop_cluster"], frame[column]
+                )
+            ]
+        cluster_table = summarize_clusters(b, a, full_b)
     addition_tables = addition_output_tables(added, additions_output_mode, primary_stop_key)
     exported_addition_count = sum(len(frame) for frame in addition_tables.values())
     route_change_mask = (
@@ -1278,6 +1581,29 @@ def build_reports(
         "reused_stops_needs_review_count": int(reused["needs_review"].sum()),
         "inventory_modified_in_after_scope_count": int(changed.sum() + reused_modified.sum()),
         "removed_with_current_other_routes": int(removed["current_other_routes"].ne("").sum()),
+        "stop_clusters_used": use_stop_clusters,
+        "removed_cluster_still_served_count": (
+            int(removed["cluster_still_served"].sum()) if use_stop_clusters else None
+        ),
+        "removed_excluding_cluster_moves_count": (
+            int((~removed["cluster_still_served"]).sum()) if use_stop_clusters else None
+        ),
+        "added_cluster_already_served_count": (
+            int(added["cluster_already_served"].sum()) if use_stop_clusters else None
+        ),
+        "added_excluding_cluster_moves_count": (
+            int((~added["cluster_already_served"]).sum()) if use_stop_clusters else None
+        ),
+        "clusters_removed_from_scope_count": (
+            int(cluster_table["status"].eq("cluster_removed_from_scope").sum())
+            if cluster_table is not None
+            else None
+        ),
+        "clusters_new_to_scope_count": (
+            int(cluster_table["status"].eq("cluster_new_to_scope").sum())
+            if cluster_table is not None
+            else None
+        ),
         "candidate_id_pairs": len(candidates),
         "shared_secondary_id_changes": int(common["secondary_id_changed"].sum()),
         "stop_id_code_change_count": len(identifier_changes),
@@ -1316,6 +1642,7 @@ def build_reports(
         "modified": common.loc[changed].reset_index(drop=True),
         "removed_from_scope": removed.reset_index(drop=True),
         **addition_tables,
+        **({"stop_clusters": cluster_table} if cluster_table is not None else {}),
         "needs_review": common.loc[review].reset_index(drop=True),
         "reused_stop_comparison": reused,
         "unchanged": common.loc[~changed & ~review].reset_index(drop=True),
@@ -1390,6 +1717,8 @@ def run_compare(
     route_pairs_file: Path | None = None,
     additions_output_mode: str | None = None,
     primary_stop_key: str | None = None,
+    stop_clusters_path: Path | None = None,
+    stop_cluster_name_field: str | None = None,
 ) -> dict[str, Any]:
     """Notebook-friendly entry point. Defaults are read at call time, not import."""
     before_path = resolve_path(Path(before_dir if before_dir is not None else BEFORE_GTFS_DIR))
@@ -1433,6 +1762,15 @@ def run_compare(
     for path in (before_path, after_path):
         if not path.exists():
             raise FileNotFoundError(f"GTFS source not found: {path}")
+    raw_clusters = stop_clusters_path if stop_clusters_path is not None else STOP_CLUSTERS_PATH
+    clusters_path = resolve_path(Path(raw_clusters)) if raw_clusters is not None else None
+    cluster_field = (
+        stop_cluster_name_field if stop_cluster_name_field is not None else STOP_CLUSTER_NAME_FIELD
+    )
+    if clusters_path is not None:
+        require_geopandas()
+        if not clusters_path.exists():
+            raise FileNotFoundError(f"Stop cluster layer not found: {clusters_path}")
     output_dir = output_root / datetime.now().strftime("stop_diff_%Y%m%d_%H%M%S_%f")
     output_dir.mkdir(parents=True, exist_ok=False)
     setup_logging(output_dir)
@@ -1449,6 +1787,16 @@ def run_compare(
     # Validate before prompting, so invalid stop codes do not waste route-pairing work.
     comparison_inventory(before.stops, stop_key, "before")
     comparison_inventory(after.stops, stop_key, "after")
+    if clusters_path is not None:
+        clusters = load_stop_clusters(clusters_path, cluster_field)
+        for feed, label in ((before, "before"), (after, "after")):
+            feed.stops["stop_cluster"] = assign_stop_clusters(feed.stops, clusters, label)
+            LOGGER.info(
+                "%s: %d of %d stops fall inside a stop cluster.",
+                label,
+                int(feed.stops["stop_cluster"].ne("").sum()),
+                len(feed.stops),
+            )
     scope = make_scope(before, after, mode, names, mapping, no_match, policy)
     LOGGER.info(
         "Scoped stops: before=%d of %d; after=%d of %d. Scoped routes: %d -> %d.",
@@ -1471,6 +1819,7 @@ def run_compare(
         NEAREST_CANDIDATES_PER_STOP,
         additions_output_mode=additions_mode,
         primary_stop_key=stop_key,
+        use_stop_clusters=clusters_path is not None,
     )
     summary["output_directory"] = str(output_dir)
     tables["summary"] = pd.concat(
@@ -1510,6 +1859,8 @@ def run_compare(
         "nearest_matches_enabled": ENABLE_NEAREST_MATCHES,
         "nearest_max_feet": NEAREST_MATCHES_MAX_FEET,
         "nearest_candidates_per_stop": NEAREST_CANDIDATES_PER_STOP,
+        "stop_clusters_path": str(clusters_path) if clusters_path is not None else None,
+        "stop_cluster_name_field": cluster_field if clusters_path is not None else None,
         "service_date_filter": None,
     }
     write_outputs(output_dir, tables, summary, settings)
@@ -1524,6 +1875,20 @@ def run_compare(
         summary["added_new_key_count"],
         summary["added_existing_inventory_count"],
     )
+    if summary["stop_clusters_used"]:
+        LOGGER.info(
+            "Stop clusters: %d of %d removed and %d of %d added stops are moves within a "
+            "cluster; excluding them, removed=%d and added=%d. Clusters removed from "
+            "scope=%d; new to scope=%d.",
+            summary["removed_cluster_still_served_count"],
+            summary["removed_from_scope_count"],
+            summary["added_cluster_already_served_count"],
+            summary["added_to_scope_count"],
+            summary["removed_excluding_cluster_moves_count"],
+            summary["added_excluding_cluster_moves_count"],
+            summary["clusters_removed_from_scope_count"],
+            summary["clusters_new_to_scope_count"],
+        )
     LOGGER.info(
         "Addition detail mode=%s; exported %d of %d additions. Summary retains both categories.",
         additions_mode,
@@ -1620,6 +1985,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "or existing stops only"
         ),
     )
+    parser.add_argument(
+        "--stop-clusters",
+        type=Path,
+        default=STOP_CLUSTERS_PATH,
+        help="Optional stop-cluster polygons (.shp, .zip or GeoPackage); needs geopandas",
+    )
+    parser.add_argument(
+        "--stop-cluster-name-field",
+        default=STOP_CLUSTER_NAME_FIELD,
+        help="Field naming each stop cluster; blank numbers clusters by position",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--route-context", dest="route_context", action="store_true")
     group.add_argument("--no-route-context", dest="route_context", action="store_false")
@@ -1702,6 +2078,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             unmatched_policy=args.unmatched_routes,
             additions_output_mode=args.additions,
             primary_stop_key=args.primary_stop_key,
+            stop_clusters_path=args.stop_clusters,
+            stop_cluster_name_field=args.stop_cluster_name_field,
         )
     except KeyboardInterrupt:
         print("Route comparison cancelled.", file=sys.stderr)  # noqa: T201
