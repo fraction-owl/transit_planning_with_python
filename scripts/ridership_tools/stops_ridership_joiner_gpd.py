@@ -20,6 +20,12 @@ Outputs:
     - Optional polygon layer with aggregated ridership
     - Optional per-route boardings/alightings maps from GTFS shapes (see DRAW_PLOTS)
 
+Supported ridership schemas:
+    XBOARDINGS/XALIGHTINGS or BOARD_ALL/ALIGHT_ALL. Detailed route/direction/
+    stop/time-period rows are summed per stop (and per route/stop when
+    SPLIT_BY_ROUTE). Values keep their source units; trip fields are not used to
+    infer averages or totals.
+
 Multi-period mode:
     Write stop_ridership_by_period.csv and optional WGS84 GeoPackage. SPLIT_BY_ROUTE
     also writes route_stop_ridership_by_period for observed route/stop combinations.
@@ -55,6 +61,8 @@ from typing import IO, Any, Iterable, Optional
 
 import geopandas as gpd
 import pandas as pd
+
+LOGGER = logging.getLogger("stops_ridership_joiner_gpd")
 
 # Path to this script's own source. Undefined in a Jupyter kernel (no __file__),
 # so fall back to None; the run log handles a missing source gracefully.
@@ -99,6 +107,23 @@ WRITE_COMPARISON_GPKG = True
 MOVE_THRESHOLD_FT = 75.0  # Flag largest move between successive available locations.
 
 ROUTE_FILTER_LIST: list[str] = []
+
+# Empty lists retain all values. Comparisons ignore case and surrounding spaces.
+TIME_PERIOD_FILTER_LIST: list[str] = []
+DIRECTION_FILTER_LIST: list[str] = []  # Matches DIRECTION_NAME.
+
+# Optional stop filter: identifiers match Excel EXCEL_STOP_ID_FIELD and the
+# configured stop join key (GTFS_KEY_FIELD for GTFS, SHAPE_KEY_FIELD otherwise).
+# A nonempty STOP_FILTER_FILE takes precedence over STOP_FILTER_LIST.
+# File format: UTF-8 .txt, one identifier per line; blank lines and lines
+# beginning with # are ignored. Do not include a header or stop names.
+# To disable filtering, set STOP_FILTER_FILE = "" and STOP_FILTER_LIST = [].
+# Rows with a blank stop ID drop out when a filter is set. With PERIOD_INPUTS,
+# the filter applies to every period and limits the comparison to these stops.
+# Example: STOP_FILTER_LIST = ["1001", "1002", "1003"]
+STOP_FILTER_FILE: str = r""
+STOP_FILTER_LIST: list[str] = []
+
 SPLIT_BY_ROUTE = False
 
 # Each run writes into its own new folder, OUTPUT_FOLDER/stops_ridership_<timestamp>,
@@ -131,10 +156,35 @@ GTFS_LON_FIELD = "stop_lon"
 GTFS_LAT_FIELD = "stop_lat"
 
 # Excel fields expected
-EXCEL_STOP_ID_FIELD = "STOP_ID"
-EXCEL_ROUTE_FIELD = "ROUTE_NAME"
-EXCEL_BOARD_FIELD = "XBOARDINGS"
-EXCEL_ALIGHT_FIELD = "XALIGHTINGS"
+EXCEL_STOP_ID_FIELD = "STOP_ID"  # Must contain the configured stop join key.
+EXCEL_ROUTE_FIELD = "ROUTE_NAME"  # Set to ROUTE_NUMBER if that holds route codes.
+
+# Boardings/alightings columns. auto accepts exactly one complete column pair:
+#   x: XBOARDINGS / XALIGHTINGS
+#   board_all: BOARD_ALL / ALIGHT_ALL
+# If both pairs exist, choose the intended schema explicitly. Outputs label the
+# chosen pair XBOARDINGS / XALIGHTINGS; ridership_value_issues.csv names the
+# source column.
+RIDERSHIP_SCHEMA: str = "auto"  # "auto", "x", or "board_all"
+RIDERSHIP_SHEET: str | int = 0  # Worksheet name or zero-based position.
+
+# Both supported schemas are treated as additive boardings/alightings in the
+# workbook's units. Do NOT multiply or divide by TRIPS_ALL / TRIPS_GROSS.
+# Counts, averages per day, and averages per trip are not interchangeable.
+# Only sum mutually exclusive source rows using a consistent reporting basis.
+# Recognized summary labels mixed with detail for the same route/stop cause an
+# error. Select either summary or detail with the filters above; do not mix them.
+SUMMARY_LABELS: list[str] = [
+    "ALL",
+    "TOTAL",
+    "GRAND TOTAL",
+    "ALL DAY",
+    "DAILY TOTAL",
+    "ALL TIME PERIODS",
+    "ALL PERIODS",
+    "ALL DIRECTIONS",
+    "BOTH DIRECTIONS",
+]
 
 # Output ridership fields (short for shapefile compatibility)
 OUT_BOARD = "XBOARD"
@@ -231,6 +281,11 @@ REQUIRE_RUN_LOG: bool = True
 SOURCE_FILE_OVERRIDE: str = r""
 
 # === END CONFIG ===
+
+# Internal names for the boardings/alightings pair chosen by RIDERSHIP_SCHEMA;
+# read_and_filter_excel renames the source columns to these.
+EXCEL_BOARD_FIELD = "XBOARDINGS"
+EXCEL_ALIGHT_FIELD = "XALIGHTINGS"
 
 # =============================================================================
 # HELPERS
@@ -342,20 +397,66 @@ def _clean_id(value: Any) -> Optional[str]:
     """Render one identifier as a trimmed string; missing or blank -> None.
 
     Integral floats lose their trailing '.0' (a numeric column holding a blank
-    reads 123 as 123.0), so the same ID matches whether it was read as a number
-    or as text. Leading zeros in text IDs are kept.
+    reads 123 as 123.0), and so does text such as "123.0" (a number exported as
+    text), so the same ID matches whether it was read as a number or as text.
+    Leading zeros and letter suffixes in text IDs are kept.
     """
     if pd.isna(value):
         return None
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     text = str(value).strip()
+    whole, dot, fraction = text.partition(".")
+    if dot and whole.isdigit() and fraction and set(fraction) == {"0"}:
+        return whole
     return text or None
 
 
 def _safe_to_str(series: pd.Series) -> pd.Series:
     """Normalize identifier values with _clean_id, preserving NaNs."""
     return series.map(_clean_id).astype(object)
+
+
+def _upper_labels(series: pd.Series) -> pd.Series:
+    """Return trimmed, uppercased label text; blank cells become ""."""
+    return series.map(lambda value: (_clean_id(value) or "").upper())
+
+
+def load_stop_filter() -> list[str]:
+    """Read the file override or list; an explicitly empty file is an error."""
+    path_text = STOP_FILTER_FILE.strip()
+    if path_text:
+        path = Path(path_text)
+        if path.suffix.lower() != ".txt":
+            raise ValueError("STOP_FILTER_FILE must be a .txt file with one identifier per line.")
+        if not path.is_file():
+            raise FileNotFoundError(f"Stop filter file not found: {path}")
+        values = [
+            line.strip()
+            for line in path.read_text(encoding="utf-8-sig").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        LOGGER.info("Using stop filter file: %s (overrides STOP_FILTER_LIST).", path)
+    else:
+        values = STOP_FILTER_LIST
+    keys = [key for key in dict.fromkeys(_clean_id(value) for value in values) if key]
+    if (path_text or values) and not keys:
+        raise ValueError("The configured stop filter contains no usable identifiers.")
+    return keys
+
+
+def configure_logging() -> None:
+    """Use the current notebook stream without reusing root logger handlers."""
+    for handler in list(LOGGER.handlers):
+        LOGGER.removeHandler(handler)
+        handler.close()
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(LOG_LEVEL)
+    LOGGER.propagate = False
 
 
 def _require_columns(df: pd.DataFrame, required: Iterable[str], context: str) -> None:
@@ -433,7 +534,7 @@ def _drop_case_insensitive_duplicate_fields(gdf: gpd.GeoDataFrame) -> gpd.GeoDat
             continue
         key = col.lower()
         if key in seen:
-            logging.warning(
+            LOGGER.warning(
                 "Dropping column '%s' from vector output: it collides "
                 "case-insensitively with '%s' (OGR field names are case-insensitive).",
                 col,
@@ -460,7 +561,7 @@ def write_vector(gdf: gpd.GeoDataFrame, path: Path, layer: Optional[str] = None)
 def _write_csv(df: pd.DataFrame, path: Path) -> None:
     """Write *df* to *path* as CSV and log it."""
     df.to_csv(path, index=False)
-    logging.info("Wrote %s", path)
+    LOGGER.info("Wrote %s", path)
 
 
 # =============================================================================
@@ -572,7 +673,7 @@ def load_bus_stops(source: Optional[Path] = None) -> tuple[gpd.GeoDataFrame, str
             geometry=gpd.points_from_xy(df[GTFS_LON_FIELD], df[GTFS_LAT_FIELD]),
             crs="EPSG:4326",
         )
-        logging.info("Loaded GTFS stops.txt with %d records.", len(gdf))
+        LOGGER.info("Loaded GTFS stops.txt with %d records.", len(gdf))
         return gdf, GTFS_KEY_FIELD
 
     gdf = (
@@ -585,7 +686,7 @@ def load_bus_stops(source: Optional[Path] = None) -> tuple[gpd.GeoDataFrame, str
         [SHAPE_KEY_FIELD, SHAPE_SECONDARY_ID_FIELD],
         context=f"stop layer {source}",
     )
-    logging.info("Loaded stop layer with %d features: %s", len(gdf), source)
+    LOGGER.info("Loaded stop layer with %d features: %s", len(gdf), source)
     return gdf, SHAPE_KEY_FIELD
 
 
@@ -598,7 +699,7 @@ def spatial_join_to_polygons(
     inside no polygon, so the reconciliation can report them separately.
     """
     if not POLYGON_LAYER:
-        logging.info("POLYGON_LAYER is None; skipping spatial join.")
+        LOGGER.info("POLYGON_LAYER is None; skipping spatial join.")
         return stops, None
 
     polygons = (
@@ -626,8 +727,67 @@ def spatial_join_to_polygons(
         columns=[c for c in joined.columns if c.startswith("index_")], errors="ignore"
     )
 
-    logging.info("Spatial join complete. Stops rows: %d.", len(joined))
+    LOGGER.info("Spatial join complete. Stops rows: %d.", len(joined))
     return joined, polygons
+
+
+def select_ridership_columns(columns: Iterable[str]) -> tuple[str, str]:
+    """Resolve a complete input measure pair; never silently choose between two."""
+    columns = list(columns)
+    pairs = {"x": ("XBOARDINGS", "XALIGHTINGS"), "board_all": ("BOARD_ALL", "ALIGHT_ALL")}
+    schema = RIDERSHIP_SCHEMA.strip().lower()
+    if schema == "auto":
+        matches = [name for name, pair in pairs.items() if set(pair).issubset(columns)]
+        if len(matches) != 1:
+            raise ValueError(
+                "Cannot uniquely identify ridership columns. Expected XBOARDINGS/"
+                "XALIGHTINGS or BOARD_ALL/ALIGHT_ALL. If both exist, set "
+                "RIDERSHIP_SCHEMA to 'x' or 'board_all'. "
+                f"Available columns: {columns}"
+            )
+        schema = matches[0]
+    if schema not in pairs:
+        raise ValueError("RIDERSHIP_SCHEMA must be 'auto', 'x', or 'board_all'.")
+    pair = pairs[schema]
+    if not set(pair).issubset(columns):
+        raise ValueError(f"Schema {schema!r} requires columns {pair}.")
+    LOGGER.info("Using ridership schema %s: %s / %s.", schema, *pair)
+    return pair
+
+
+def reject_overlapping_summaries(df: pd.DataFrame) -> None:
+    """Reject recognizable summary/detail overlap within the same route/stop.
+
+    Labels alone cannot prove that source records do not overlap. This catches
+    common totals, not every possible vendor subtotal or duplicate report row.
+    Blank route or stop IDs form their own group, so they are checked too.
+    """
+    labels = {str(value).strip().upper() for value in SUMMARY_LABELS}
+    keys = [EXCEL_ROUTE_FIELD, EXCEL_STOP_ID_FIELD]
+    dimensions = [name for name in ("TIME_PERIOD", "DIRECTION_NAME") if name in df.columns]
+    for dimension in dimensions:
+        # Check at route/stop level conservatively: an all-day/both-directions
+        # row can overlap detail even when another dimension also says ALL.
+        flags = df[keys].copy()
+        flags["summary"] = _upper_labels(df[dimension]).isin(labels)
+        grouped = flags.groupby(keys, dropna=False)["summary"].agg(["any", "all"])
+        if (grouped["any"] & ~grouped["all"]).any():
+            raise ValueError(
+                f"{dimension} contains summary and detail rows for the same route/stop. "
+                "Use TIME_PERIOD_FILTER_LIST or DIRECTION_FILTER_LIST to select "
+                "one reporting level before summing ridership."
+            )
+
+
+def _parse_ridership(series: pd.Series) -> pd.Series:
+    """Convert boardings/alightings cells to numbers; NaN where a cell isn't one.
+
+    Thousands separators in text cells ("1,200") are accepted.
+    """
+    text = series.map(
+        lambda value: value.replace(",", "").strip() if isinstance(value, str) else value
+    )
+    return pd.to_numeric(text, errors="coerce")
 
 
 def find_value_issues(df: pd.DataFrame) -> pd.DataFrame:
@@ -651,7 +811,7 @@ def find_value_issues(df: pd.DataFrame) -> pd.DataFrame:
     parts: list[pd.DataFrame] = []
     for col in (EXCEL_BOARD_FIELD, EXCEL_ALIGHT_FIELD):
         original = df[col]
-        values = pd.to_numeric(original, errors="coerce")
+        values = _parse_ridership(original)
         blank = original.isna()
         checks = {"blank": blank, "malformed": values.isna() & ~blank, "negative": values < 0}
         for issue, mask in checks.items():
@@ -678,38 +838,58 @@ def find_value_issues(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def read_and_filter_excel(source: Optional[Path] = None) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Read ridership data from Excel and optionally filter by routes; adds TOTAL.
+    """Read and filter ridership rows from Excel; adds TOTAL.
 
     STOP_ID and ROUTE_NAME are read as text (only blank cells count as
     missing) and normalized with _clean_id, so "00123" keeps its zeros and a
     numeric route 798 matches "798". Rows with a blank STOP_ID are kept (as
-    NaN) so the reconciliation can account for them.
+    NaN) so the reconciliation can account for them, unless a stop filter is
+    set.
 
-    Boardings/alightings are checked with find_value_issues after the route
-    filter. Malformed and blank values raise or count as 0 per
+    The boardings/alightings pair chosen by RIDERSHIP_SCHEMA is renamed to
+    EXCEL_BOARD_FIELD / EXCEL_ALIGHT_FIELD. Route, time-period, direction and
+    stop filters apply in that order; then summary rows mixed with detail rows
+    for one route/stop raise (reject_overlapping_summaries).
+
+    Boardings/alightings are checked with find_value_issues after the filters.
+    Malformed and blank values raise or count as 0 per
     MALFORMED_VALUE_POLICY / BLANK_VALUE_POLICY; negative values are kept. Each
     kind is logged with its count and sum. TOTAL is computed afterwards, so it
-    always equals boardings + alightings.
+    always equals boardings + alightings. Rows stay unaggregated, so the
+    reconciliation and unmatched_ridership.csv can list them.
 
     Returns:
-        (ridership rows, value issues from find_value_issues).
+        (ridership rows, value issues from find_value_issues; their 'field'
+        names the source column).
 
     Raises:
-        ValueError: A policy is invalid, or values its "error" policy covers
-            are present.
+        ValueError: A policy or schema is invalid, the filters leave no rows,
+            summary and detail rows overlap, or values an "error" policy
+            covers are present.
     """
     source = EXCEL_FILE if source is None else source
+    requested_stops = load_stop_filter()
     df = pd.read_excel(
         source,
+        sheet_name=RIDERSHIP_SHEET,
         dtype={EXCEL_STOP_ID_FIELD: str, EXCEL_ROUTE_FIELD: str},
         keep_default_na=False,
         na_values=[""],
     )
 
     _require_columns(
-        df,
-        [EXCEL_STOP_ID_FIELD, EXCEL_ROUTE_FIELD, EXCEL_BOARD_FIELD, EXCEL_ALIGHT_FIELD],
-        context=f"Excel ridership file {source}",
+        df, [EXCEL_STOP_ID_FIELD, EXCEL_ROUTE_FIELD], context=f"Excel ridership file {source}"
+    )
+    board_source, alight_source = select_ridership_columns(df.columns)
+    # Drop an unused, same-named pair (e.g. XBOARDINGS when BOARD_ALL is chosen)
+    # so the rename cannot produce duplicate columns.
+    unused = [
+        col
+        for col in (EXCEL_BOARD_FIELD, EXCEL_ALIGHT_FIELD)
+        if col in df.columns and col not in (board_source, alight_source)
+    ]
+    df = df.drop(columns=unused).rename(
+        columns={board_source: EXCEL_BOARD_FIELD, alight_source: EXCEL_ALIGHT_FIELD}
     )
     df[EXCEL_STOP_ID_FIELD] = _safe_to_str(df[EXCEL_STOP_ID_FIELD])
     df[EXCEL_ROUTE_FIELD] = _safe_to_str(df[EXCEL_ROUTE_FIELD])
@@ -718,11 +898,38 @@ def read_and_filter_excel(source: Optional[Path] = None) -> tuple[pd.DataFrame, 
         before = len(df)
         wanted = {_clean_id(r) for r in ROUTE_FILTER_LIST}
         df = df[df[EXCEL_ROUTE_FIELD].isin(wanted)].copy()
-        logging.info("Route filter applied. Records: %d -> %d", before, len(df))
+        LOGGER.info("Route filter applied. Records: %d -> %d", before, len(df))
     else:
-        logging.info("No route filter applied.")
+        LOGGER.info("No route filter applied.")
+    for column, values in (
+        ("TIME_PERIOD", TIME_PERIOD_FILTER_LIST),
+        ("DIRECTION_NAME", DIRECTION_FILTER_LIST),
+    ):
+        if values:
+            if column not in df.columns:
+                raise ValueError(f"A filter was set for missing column {column}.")
+            before = len(df)
+            allowed = {(_clean_id(value) or "").upper() for value in values}
+            df = df[_upper_labels(df[column]).isin(allowed)].copy()
+            LOGGER.info("%s filter applied. Records: %d -> %d", column, before, len(df))
+    if requested_stops:
+        missing = sorted(set(requested_stops) - set(df[EXCEL_STOP_ID_FIELD].dropna()))
+        if missing:
+            LOGGER.warning(
+                "Requested stops absent from ridership after route/time/direction filtering: %s",
+                ", ".join(missing),
+            )
+        before = len(df)
+        df = df[df[EXCEL_STOP_ID_FIELD].isin(requested_stops)].copy()
+        LOGGER.info("Stop filter applied. Records: %d -> %d", before, len(df))
+    if df.empty:
+        raise ValueError(f"No ridership records remain in {source} after the configured filters.")
+    reject_overlapping_summaries(df)
 
     issues = find_value_issues(df)
+    issues["field"] = issues["field"].map(
+        {EXCEL_BOARD_FIELD: board_source, EXCEL_ALIGHT_FIELD: alight_source}
+    )
     for issue, policy, setting in (
         ("malformed", MALFORMED_VALUE_POLICY, "MALFORMED_VALUE_POLICY"),
         ("blank", BLANK_VALUE_POLICY, "BLANK_VALUE_POLICY"),
@@ -738,7 +945,7 @@ def read_and_filter_excel(source: Optional[Path] = None) -> tuple[pd.DataFrame, 
                 "then listed in ridership_value_issues.csv)."
             )
     for (field, issue), grp in issues.groupby(["field", "issue"]):
-        logging.warning(
+        LOGGER.warning(
             "%s: %d %s value(s); sum of values used = %.1f (see ridership_value_issues.csv).",
             field,
             len(grp),
@@ -747,12 +954,12 @@ def read_and_filter_excel(source: Optional[Path] = None) -> tuple[pd.DataFrame, 
         )
 
     for col in (EXCEL_BOARD_FIELD, EXCEL_ALIGHT_FIELD):
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+        df[col] = _parse_ridership(df[col]).fillna(0.0)
     df["TOTAL"] = df[EXCEL_BOARD_FIELD] + df[EXCEL_ALIGHT_FIELD]
 
     blank_ids = df[EXCEL_STOP_ID_FIELD].isna()
     if blank_ids.any():
-        logging.warning(
+        LOGGER.warning(
             "%d ridership row(s) have a blank %s (boardings %.1f); they are listed in "
             "unmatched_ridership.csv and counted in the reconciliation.",
             int(blank_ids.sum()),
@@ -818,14 +1025,14 @@ def merge_ridership(
             )
         for col in (EXCEL_BOARD_FIELD, EXCEL_ALIGHT_FIELD, "TOTAL"):
             out[col] = out[col] / rows_per_stop
-        logging.warning(
+        LOGGER.warning(
             "DUPLICATE_STOP_POLICY = 'split': ridership for %d stop(s) divided evenly across "
             "their matching rows: %s",
             len(dup_keys),
             dup_keys[:10],
         )
 
-    logging.info("Matched stops after join: %d", len(out))
+    LOGGER.info("Matched stops after join: %d", len(out))
     return gpd.GeoDataFrame(out, geometry="geometry", crs=stops.crs)
 
 
@@ -870,7 +1077,7 @@ def aggregate_by_polygon(
     for c in ["XBOARD_SUM", "XALITE_SUM", "TOTAL_SUM"]:
         polygons_out[c] = polygons_out[c].fillna(0.0)
 
-    logging.info("Polygon aggregation complete. Polygons: %d", len(polygons_out))
+    LOGGER.info("Polygon aggregation complete. Polygons: %d", len(polygons_out))
     return gpd.GeoDataFrame(polygons_out, geometry="geometry", crs=polygons.crs)
 
 
@@ -934,7 +1141,7 @@ def build_reconciliation(
     ]
     gap = (parts.sum() - df_excel[metrics].sum()).abs().max()
     if gap > 1e-6:
-        logging.warning("Reconciliation categories differ from grand_total by %.6f.", gap)
+        LOGGER.warning("Reconciliation categories differ from grand_total by %.6f.", gap)
 
     unmatched = df_excel[blank | no_match].copy()
     unmatched["reason"] = blank[blank | no_match].map(
@@ -957,7 +1164,7 @@ def write_reconciliation(
     _write_csv(reconciliation, run_dir / "ridership_reconciliation.csv")
     _write_csv(unmatched, run_dir / "unmatched_ridership.csv")
     for _, row in reconciliation.iterrows():
-        logging.info(
+        LOGGER.info(
             "Reconciliation | %-27s boardings=%.1f alightings=%.1f total=%.1f",
             row["category"],
             row[EXCEL_BOARD_FIELD],
@@ -965,7 +1172,7 @@ def write_reconciliation(
             row["TOTAL"],
         )
     if not unmatched.empty:
-        logging.warning(
+        LOGGER.warning(
             "%d ridership row(s) matched no stop; see unmatched_ridership.csv.", len(unmatched)
         )
 
@@ -1096,11 +1303,15 @@ def run_period_comparison(run_dir: Path) -> None:
     stop_counts = []
     route_counts = []
     metrics = {EXCEL_BOARD_FIELD: "boardings", EXCEL_ALIGHT_FIELD: "alightings", "TOTAL": "total"}
+    requested_stops = load_stop_filter()
     for label, stops_path, workbook in PERIOD_INPUTS:
         period_dir = run_dir / "periods" / label
         period_dir.mkdir(parents=True)
         stops, key = load_bus_stops(Path(stops_path))
         inventory = period_inventory(stops, key)
+        if requested_stops:
+            # Keep the comparison to the listed stops, not every stop in the feed.
+            inventory = inventory.loc[inventory.index.isin(requested_stops)]
         data, issues = read_and_filter_excel(Path(workbook))
         totals = aggregate_excel_per_stop(data)
         matched = merge_ridership(stops, totals, key)
@@ -1114,7 +1325,7 @@ def run_period_comparison(run_dir: Path) -> None:
         )
         if SPLIT_BY_ROUTE:
             if data[EXCEL_ROUTE_FIELD].isna().any():
-                logging.warning("%s: blank-route rows included only in stop totals.", label)
+                LOGGER.warning("%s: blank-route rows included only in stop totals.", label)
             route_counts.append(
                 data.rename(
                     columns={EXCEL_STOP_ID_FIELD: "stop_key", EXCEL_ROUTE_FIELD: "route", **metrics}
@@ -1141,11 +1352,13 @@ def run_period_comparison(run_dir: Path) -> None:
 
 def run_single(run_dir: Path) -> None:
     """Run the non-split pipeline (one output for all matched stops)."""
+    # Validate the ridership before the (slower) stop and polygon reads.
+    df_excel, value_issues = read_and_filter_excel()
+    _write_csv(value_issues, run_dir / "ridership_value_issues.csv")
+
     stops, stops_key_field = load_bus_stops()
     stops_joined, polygons = spatial_join_to_polygons(stops)
 
-    df_excel, value_issues = read_and_filter_excel()
-    _write_csv(value_issues, run_dir / "ridership_value_issues.csv")
     df_excel_stop = aggregate_excel_per_stop(df_excel)
 
     _write_csv(df_excel_stop, run_dir / "agg_ridership_per_stop.csv")
@@ -1156,7 +1369,7 @@ def run_single(run_dir: Path) -> None:
     stops_out = output_path(run_dir, "bus_stops_matched")
     layer = "bus_stops_matched" if stops_out.suffix.lower() == ".gpkg" else None
     write_vector(matched, stops_out, layer=layer)
-    logging.info("Wrote %s", stops_out)
+    LOGGER.info("Wrote %s", stops_out)
 
     _write_csv(matched.drop(columns="geometry"), run_dir / "bus_stops_with_polygon.csv")
     write_reconciliation(run_dir, df_excel, matched, stops_key_field, polygons is not None)
@@ -1167,23 +1380,25 @@ def run_single(run_dir: Path) -> None:
         poly_out_path = output_path(run_dir, "polygon_with_ridership")
         layer = "polygon_with_ridership" if poly_out_path.suffix.lower() == ".gpkg" else None
         write_vector(poly_out, poly_out_path, layer=layer)
-        logging.info("Wrote %s", poly_out_path)
+        LOGGER.info("Wrote %s", poly_out_path)
 
         _write_csv(poly_out.drop(columns="geometry"), run_dir / "agg_ridership_by_polygon.csv")
 
 
 def run_split_by_route(run_dir: Path) -> None:
     """Run the split-by-route pipeline (one output per route)."""
+    # Validate the ridership before the (slower) stop and polygon reads.
+    df_excel, value_issues = read_and_filter_excel()
+    _write_csv(value_issues, run_dir / "ridership_value_issues.csv")
+
     stops, stops_key_field = load_bus_stops()
     stops_joined, polygons = spatial_join_to_polygons(stops)
 
-    df_excel, value_issues = read_and_filter_excel()
-    _write_csv(value_issues, run_dir / "ridership_value_issues.csv")
     unique_routes = sorted(pd.unique(df_excel[EXCEL_ROUTE_FIELD].dropna()))
-    logging.info("Found %d routes.", len(unique_routes))
+    LOGGER.info("Found %d routes.", len(unique_routes))
     n_blank_route = int(df_excel[EXCEL_ROUTE_FIELD].isna().sum())
     if n_blank_route:
-        logging.warning(
+        LOGGER.warning(
             "%d ridership row(s) have a blank %s; they get no per-route output but are "
             "included in the polygon totals and the reconciliation.",
             n_blank_route,
@@ -1199,7 +1414,7 @@ def run_split_by_route(run_dir: Path) -> None:
 
         matched = merge_ridership(stops_joined, df_route_stop, stops_key_field)
         if matched.empty:
-            logging.warning("No matched stops for route %s; skipping.", route)
+            LOGGER.warning("No matched stops for route %s; skipping.", route)
             continue
 
         matched = add_output_ridership_fields(matched)
@@ -1207,7 +1422,7 @@ def run_split_by_route(run_dir: Path) -> None:
         stops_out = output_path(run_dir, "bus_stops_matched", route=str(route))
         layer = f"bus_stops_matched_{route}" if stops_out.suffix.lower() == ".gpkg" else None
         write_vector(matched, stops_out, layer=layer)
-        logging.info("Wrote %s", stops_out)
+        LOGGER.info("Wrote %s", stops_out)
 
         _write_csv(
             matched.drop(columns="geometry"),
@@ -1225,7 +1440,7 @@ def run_split_by_route(run_dir: Path) -> None:
         poly_out_path = output_path(run_dir, "polygon_with_ridership")
         layer = "polygon_with_ridership" if poly_out_path.suffix.lower() == ".gpkg" else None
         write_vector(poly_out, poly_out_path, layer=layer)
-        logging.info("Wrote %s", poly_out_path)
+        LOGGER.info("Wrote %s", poly_out_path)
 
         _write_csv(poly_out.drop(columns="geometry"), run_dir / "agg_ridership_by_polygon.csv")
 
@@ -1252,11 +1467,11 @@ def _read_gtfs_table(gtfs_dir: Path, filename: str, required_cols: list[str]) ->
         with open_gtfs_file(gtfs_dir, filename) as handle:
             df = pd.read_csv(handle, dtype=str)
     except FileNotFoundError:
-        logging.error("Required GTFS file not found: %s", path)
+        LOGGER.error("Required GTFS file not found: %s", path)
         sys.exit(1)
     missing = [c for c in required_cols if c not in df.columns]
     if missing:
-        logging.error("GTFS file '%s' is missing columns: %s", path, missing)
+        LOGGER.error("GTFS file '%s' is missing columns: %s", path, missing)
         sys.exit(1)
     return df
 
@@ -1373,7 +1588,7 @@ def load_road_polylines(roads_fc: Path) -> list:
     cheaply filter to a route's extent before drawing. Fails loud if missing.
     """
     if not Path(roads_fc).exists():
-        logging.error("ROADS_SHAPEFILE set but not found: %s", roads_fc)
+        LOGGER.error("ROADS_SHAPEFILE set but not found: %s", roads_fc)
         sys.exit(1)
 
     roads = (
@@ -1408,7 +1623,7 @@ def load_road_polylines(roads_fc: Path) -> list:
                     df,
                 )
             )
-    logging.info("Loaded %d road segments from %s.", len(indexed), roads_fc)
+    LOGGER.info("Loaded %d road segments from %s.", len(indexed), roads_fc)
     return indexed
 
 
@@ -1597,7 +1812,7 @@ def plot_route_ridership(
     # bbox_inches="tight" ensures an outside legend is included, not clipped.
     fig.savefig(out_path, dpi=PLOT_DPI, bbox_inches="tight")
     plt.close(fig)
-    logging.info("Saved plot: %s", out_path)
+    LOGGER.info("Saved plot: %s", out_path)
 
 
 def generate_route_plots(run_dir: Path) -> None:
@@ -1609,7 +1824,7 @@ def generate_route_plots(run_dir: Path) -> None:
     """
     gtfs_dir = resolve_gtfs_dir(BUS_STOPS_INPUT)
     if gtfs_dir is None:
-        logging.error(
+        LOGGER.error(
             "DRAW_PLOTS is True but BUS_STOPS_INPUT is not a GTFS folder, .zip or stops.txt. "
             "Point BUS_STOPS_INPUT at a GTFS feed folder or .zip to enable plotting."
         )
@@ -1647,7 +1862,7 @@ def generate_route_plots(run_dir: Path) -> None:
             stop_coords, left_on=EXCEL_STOP_ID_FIELD, right_on=GTFS_KEY_FIELD, how="inner"
         )
         if merged.empty:
-            logging.warning("Route %s: no GTFS stop coordinates matched; skipping.", route_name)
+            LOGGER.warning("Route %s: no GTFS stop coordinates matched; skipping.", route_name)
             skipped.append(str(route_name))
             continue
 
@@ -1674,11 +1889,11 @@ def generate_route_plots(run_dir: Path) -> None:
                 route_color=route_color,
             )
         plotted += 1
-        logging.info("Plotted route %s (boardings + alightings).", route_name)
+        LOGGER.info("Plotted route %s (boardings + alightings).", route_name)
 
-    logging.info("Route plots complete: %d plotted, %d skipped.", plotted, len(skipped))
+    LOGGER.info("Route plots complete: %d plotted, %d skipped.", plotted, len(skipped))
     if skipped:
-        logging.warning(
+        LOGGER.warning(
             "No GTFS shape/stop match for %d route(s): %s",
             len(skipped),
             ", ".join(sorted(set(skipped))),
@@ -1730,7 +1945,7 @@ def _resolve_source_path() -> Optional[Path]:
         p = Path(override)
         if p.is_file():
             return p
-        logging.warning("SOURCE_FILE_OVERRIDE set but not found: %s", p)
+        LOGGER.warning("SOURCE_FILE_OVERRIDE set but not found: %s", p)
     return SELF_PATH
 
 
@@ -1771,7 +1986,7 @@ def write_run_log(output_folder: Path) -> bool:
             config_heading = "CONFIGURATION (verbatim from source)"
             source_label = str(source_path)
         except (OSError, ValueError) as exc:
-            logging.warning(
+            LOGGER.warning(
                 "Could not extract config block from '%s' (%s); falling back to a live snapshot.",
                 source_path,
                 exc,
@@ -1801,10 +2016,10 @@ def write_run_log(output_folder: Path) -> bool:
 
     try:
         log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        logging.info("Run log saved to '%s'.", log_path)
+        LOGGER.info("Run log saved to '%s'.", log_path)
         return True
     except OSError as exc:
-        logging.error("Error writing run log: %s", exc)
+        LOGGER.error("Error writing run log: %s", exc)
         return False
 
 
@@ -1824,11 +2039,7 @@ def main() -> int:
         Process exit code: 0 on success, 1 on failure, 2 if required
         CONFIGURATION values are still placeholders.
     """
-    logging.basicConfig(
-        level=LOG_LEVEL,
-        format="%(asctime)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    configure_logging()
 
     _DEFAULT_BUS_STOPS = r"Your\File\Path\To\GTFS_folder"
     _DEFAULT_EXCEL = r"Your\File\Path\To\STOP_USAGE_(BY_STOP_ID).XLSX"
@@ -1836,7 +2047,7 @@ def main() -> int:
         validate_periods()
     else:
         if str(BUS_STOPS_INPUT) == _DEFAULT_BUS_STOPS or str(EXCEL_FILE) == _DEFAULT_EXCEL:
-            logging.warning(
+            LOGGER.warning(
                 "File paths are still set to their defaults. Update BUS_STOPS_INPUT and "
                 "EXCEL_FILE in the CONFIGURATION section before running."
             )
@@ -1849,12 +2060,14 @@ def main() -> int:
         if POLYGON_LAYER is not None and not POLYGON_LAYER.exists():
             raise FileNotFoundError(f"POLYGON_LAYER not found: {POLYGON_LAYER}")
 
-    logging.info("Output folder: %s", OUTPUT_FOLDER)
-    logging.info("Split by route: %s", SPLIT_BY_ROUTE)
-    logging.info("Output format: %s", OUT_FORMAT)
+    load_stop_filter()  # Fail before creating the run folder if the filter file is invalid.
+
+    LOGGER.info("Output folder: %s", OUTPUT_FOLDER)
+    LOGGER.info("Split by route: %s", SPLIT_BY_ROUTE)
+    LOGGER.info("Output format: %s", OUT_FORMAT)
 
     run_dir = new_run_dir(OUTPUT_FOLDER)
-    logging.info("Run folder: %s", run_dir)
+    LOGGER.info("Run folder: %s", run_dir)
 
     # The run log records only the configuration, so it is written before any
     # export. The run folder is new, so removing it touches nothing else.
@@ -1864,7 +2077,7 @@ def main() -> int:
             cleanup = f"removed the run folder {run_dir}"
         except OSError as exc:
             cleanup = f"could not remove the run folder {run_dir} ({exc})"
-        logging.error(
+        LOGGER.error(
             "Run log could not be written; nothing was exported and %s. Set "
             "REQUIRE_RUN_LOG = False to suppress this error when a sidecar file is "
             "genuinely impossible.",
@@ -1883,13 +2096,13 @@ def main() -> int:
 
         # Per-route ridership maps (independent of SPLIT_BY_ROUTE).
         if DRAW_PLOTS:
-            logging.info("DRAW_PLOTS = True. Generating per-route ridership maps.")
+            LOGGER.info("DRAW_PLOTS = True. Generating per-route ridership maps.")
             generate_route_plots(run_dir)
     except Exception:
-        logging.error("Run failed; outputs in %s are incomplete.", run_dir)
+        LOGGER.error("Run failed; outputs in %s are incomplete.", run_dir)
         raise
 
-    logging.info("Done. Script completed successfully.")
+    LOGGER.info("Done. Script completed successfully.")
     return 0
 
 
