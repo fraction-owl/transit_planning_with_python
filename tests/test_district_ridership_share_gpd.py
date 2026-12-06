@@ -423,6 +423,19 @@ def test_allocate_nothing_matched_raises() -> None:
         )
 
 
+def test_allocate_zero_ridership_stops_in_a_district_do_not_raise() -> None:
+    # Stops with no recorded activity (common in a whitelist of stops proposed
+    # for removal) still joined to a district: not a join-key mismatch.
+    zero = {"boardings": 0.0, "alightings": 0.0, "total": 0.0}
+    district_df, alloc_df, diag = target.allocate_ridership_to_districts(
+        {"1001": {"District A"}}, {"1001": zero}, {"1001"}
+    )
+    assert district_df.set_index("district").loc["District A", "boardings"] == 0.0
+    assert district_df["pct_boardings"].tolist() == [0.0]
+    assert alloc_df["stop_key"].tolist() == ["1001"]
+    assert diag["matched"]["boardings"] == 0.0
+
+
 def test_reconciliation_grand_total_excludes_double_count() -> None:
     mapping, ridership, geocoded = _alloc_fixtures()
     _, _, diag = target.allocate_ridership_to_districts(
@@ -511,6 +524,25 @@ def test_main_end_to_end_stop_whitelist_file(tmp_path: Path) -> None:
 
     runlog = (Path(paths["out"]) / "district_ridership_share_runlog.txt").read_text()
     assert f"Stop IDs file: {stop_file}" in runlog
+
+
+def test_main_end_to_end_whitelist_of_zero_ridership_stop(tmp_path: Path) -> None:
+    paths = _write_inputs(tmp_path)
+    pd.DataFrame(
+        {
+            "STOP_ID": [1001.0, 1002.0],
+            "ROUTE_NAME": ["R1", "R1"],
+            "TIME_PERIOD": ["AM Peak", "AM Peak"],
+            "BOARD_ALL": [10.0, 0.0],
+            "ALIGHT_ALL": [1.0, 0.0],
+        }
+    ).to_excel(paths["excel"], index=False)
+    assert target.main(_cli(paths, "--stop-ids", "1002")) == 0
+
+    xlsx = Path(paths["out"]) / "district_ridership_share.xlsx"
+    summary = pd.read_excel(xlsx, sheet_name="district_ridership").set_index("district")
+    assert list(summary.index) == ["District B"]
+    assert summary.loc["District B", "boardings"] == 0.0
 
 
 def test_main_missing_stop_ids_file_exits_1(tmp_path: Path) -> None:

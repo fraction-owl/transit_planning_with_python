@@ -894,9 +894,10 @@ def allocate_ridership_to_districts(
         -> {metric: total}.
 
     Raises:
-        ValueError: *boundary_allocation* or *pct_base* invalid, or nothing
-            allocated (likely a join-key/STOP_ID mismatch — check
-            GTFS_JOIN_KEY).
+        ValueError: *boundary_allocation* or *pct_base* invalid, or no stop
+            with ridership lands in any district (likely a join-key/STOP_ID
+            mismatch — check GTFS_JOIN_KEY). Stops that land in a district
+            with zero ridership do not raise.
     """
     if boundary_allocation not in ("full", "split"):
         raise ValueError(
@@ -937,7 +938,9 @@ def allocate_ridership_to_districts(
                 row[f"{m}_alloc"] = share
             alloc_rows.append(row)
 
-    if all(matched[m] == 0.0 for m in metrics):
+    # Test for allocation rows, not a zero total: stops that join to a
+    # district but carry no recorded activity are a valid result.
+    if not alloc_rows:
         raise ValueError(
             "No ridership allocated to any district. Likely a join-key mismatch "
             f"(GTFS_JOIN_KEY='{join_key}'). Ridership sample: "

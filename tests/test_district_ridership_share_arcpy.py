@@ -287,6 +287,25 @@ def test_per_stop_values_are_not_rounded(mod: types.ModuleType, tmp_path: Path) 
     assert vals["total"] == pytest.approx(vals["boardings"] + vals["alightings"])
 
 
+def test_zero_ridership_stops_in_a_district_do_not_raise(mod: types.ModuleType) -> None:
+    # Stops with no recorded activity (common in a whitelist of stops proposed
+    # for removal) still joined to a district: not a join-key mismatch.
+    zero = {"boardings": 0.0, "alightings": 0.0, "total": 0.0}
+    district_df, alloc_df, diag = mod.allocate_ridership_to_districts(
+        {"1": {"A"}}, {"1": zero}, {"1"}
+    )
+    assert district_df.set_index("district").loc["A", "boardings"] == 0.0
+    assert district_df["pct_boardings"].tolist() == [0.0]
+    assert alloc_df["stop_key"].tolist() == ["1"]
+    assert diag["matched"]["boardings"] == 0.0
+
+
+def test_no_stop_in_any_district_still_fails_loud(mod: types.ModuleType) -> None:
+    ridership = {"1": {"boardings": 5.0, "alightings": 0.0, "total": 5.0}}
+    with pytest.raises(ValueError, match="join-key mismatch"):
+        mod.allocate_ridership_to_districts({}, ridership, set())
+
+
 def test_split_district_totals_reconcile(mod: types.ModuleType) -> None:
     ridership = {"1": {"boardings": 1.1, "alightings": 0.0, "total": 1.1}}
     district_df, alloc_df, diag = mod.allocate_ridership_to_districts(
