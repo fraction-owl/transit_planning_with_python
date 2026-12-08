@@ -196,7 +196,7 @@ def test_run_by_route_skips_route_without_service(
     monkeypatch.setattr(mod, "BY_ROUTE_WRITE_CSV", False)
 
     with caplog.at_level(logging.WARNING):
-        result = mod._run_by_route(str(feed), ["101", "202"], ["4"])
+        result = mod._run_by_route(str(feed), ["101", "202"], ["4"], demographics_fc="work")
     assert list(result["route_short_name"]) == ["101"]
     assert built == [["S1", "S2"]]
     assert "Skipping route 202" in caplog.text
@@ -227,6 +227,8 @@ def _stub_clip(mod: types.ModuleType, buffers_wkid: int = 4326) -> list[tuple[st
     arcpy.analysis = types.SimpleNamespace(
         PairwiseClip=lambda in_fc, clip_fc, out_fc: calls.append(("Clip", clip_fc)),
     )
+    # The post-clip geometry check has its own tests below.
+    mod.check_geometry = lambda fc, **kwargs: None
     return calls
 
 
@@ -276,3 +278,300 @@ def test_buffers_already_in_demographics_sr_are_not_copied_or_deleted(
     calls = _stub_clip(mod, buffers_wkid=2248)
     mod.clip_demographics_to_buffers("demog.shp", "buffers", r"in_memory\clip")
     assert calls == [("Clip", "buffers")]
+
+
+# ---------------------------------------------------------------------------
+# Validation logic (stand-in cursors; native behaviour is covered by
+# test_gtfs_service_demographics_arcpy_native.py, which needs ArcGIS Pro)
+# ---------------------------------------------------------------------------
+
+
+class _Geom:
+    """Stand-in geometry: a perimeter, an area, and the stops it contains."""
+
+    def __init__(self, perimeter_m: float = 0.0, area: float = 1.0, holds: tuple = ()) -> None:
+        self.perimeter_m = perimeter_m
+        self.area = area
+        self.holds = set(holds)
+
+    def getLength(self, method: str, units: str) -> float:  # noqa: N802 - ArcPy's name
+        return self.perimeter_m
+
+    def contains(self, other: object) -> bool:
+        return other in self.holds
+
+
+def _fake_cursors(mod: types.ModuleType, tables: dict[str, list[dict[str, object]]]) -> None:
+    """Serve arcpy.da cursors from ``{dataset: [row dicts]}``; updates write back."""
+
+    class _Search:
+        def __init__(self, fc: str, fields: list[str]) -> None:
+            self.rows, self.fields = tables[fc], list(fields)
+
+        def __enter__(self) -> "_Search":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def __iter__(self) -> Iterator[list[object]]:
+            for row in self.rows:
+                self.current = row
+                yield [row.get(f) for f in self.fields]
+
+    class _Update(_Search):
+        def updateRow(self, values: list[object]) -> None:  # noqa: N802 - ArcPy's name
+            self.current.update(zip(self.fields, values))
+
+    mod.arcpy.da = types.SimpleNamespace(SearchCursor=_Search, UpdateCursor=_Update)
+
+
+def test_parse_count_flags_values_that_are_not_counts(mod: types.ModuleType) -> None:
+    assert mod._parse_count(12) == (12.0, None)
+    assert mod._parse_count("7") == (7.0, None)
+    assert mod._parse_count(None) == (None, "missing or blank")
+    assert mod._parse_count("  ") == (None, "missing or blank")
+    assert mod._parse_count("bad") == (None, "non-numeric")
+    assert mod._parse_count(float("inf")) == (None, "non-finite")
+    assert mod._parse_count(-1) == (None, "negative")
+
+
+def test_fraction_slack_scales_with_clip_snapping(mod: types.ModuleType) -> None:
+    acre = mod.SQ_METERS_PER_ACRE
+    assert mod._fraction_slack(1.0, 0.0, 0.001) == mod.AREA_FRACTION_TOLERANCE
+    # A 1-acre square (~254.5 m around) snapped by 1 mm may grow ~0.25 m².
+    assert mod._fraction_slack(1.0, 254.5, 0.001) == pytest.approx(254.5 * 0.001 / acre)
+
+
+def _area_fixture(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(mod, "safe_add_field", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "calc_field", lambda *args: None)  # area_ac_cl preset in rows
+    monkeypatch.setattr(mod, "_xy_tolerance_m", lambda fc: (0.001, True))
+    _fake_cursors(mod, {"clip": rows})
+
+
+def test_area_percentage_divides_by_original_and_clamps_only_noise(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows: list[dict[str, object]] = [
+        {"OID@": 1, "area_ac_og": 2.0, "area_ac_cl": 1.0, "SHAPE@": _Geom()},
+        {"OID@": 2, "area_ac_og": 1.0, "area_ac_cl": 1.0 + 1e-9, "SHAPE@": _Geom()},
+    ]
+    _area_fixture(mod, monkeypatch, rows)
+    mod.add_clipped_area_and_percentage("clip")
+    assert [r["area_perc"] for r in rows] == [0.5, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("original", "clipped", "message"),
+    [
+        (None, 1.0, "missing or blank original area"),
+        (0.0, 1.0, "zero original area"),
+        (float("nan"), 1.0, "non-finite original area"),
+        (0.5, 1.0, r"outside \[0, 1\]"),  # stale half-size area: once silently doubled
+    ],
+)
+def test_area_percentage_rejects_unusable_denominators(
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    original: object,
+    clipped: float,
+    message: str,
+) -> None:
+    rows: list[dict[str, object]] = [
+        {"OID@": 1, "area_ac_og": original, "area_ac_cl": clipped, "SHAPE@": _Geom(4.0)}
+    ]
+    _area_fixture(mod, monkeypatch, rows)
+    with pytest.raises(mod.AllocationInputError, match=message):
+        mod.add_clipped_area_and_percentage("clip")
+    assert "area_perc" not in rows[0]  # nothing written
+
+
+def _synthetic_row(**overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "OID@": 1,
+        "area_perc": 0.5,
+        "POP_TOT": 100,
+        "HH_TOT": 40,
+        "HH_LOWINC": 10,
+        "MINOR_CNT": 30,
+        "PCT_LOWINC": 25,
+        "PCT_MINOR": 30,
+        "EMP_LO": 4,
+        "EMP_TOT": 20,
+        "CNT_ALLOC": 1,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_synthetic_fields_allocate_validated_counts(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mod, "safe_add_field", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "field_exists", lambda fc, name: True)  # area_perc
+    rows = [_synthetic_row()]
+    _fake_cursors(mod, {"allocated.shp": rows})
+    mod.add_synthetic_fields("allocated.shp", demographics_fc_for_schema="allocated.shp")
+    assert rows[0]["total_pop"] == 50.0
+    assert rows[0]["minor_pop"] == 15.0
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [(None, "missing or blank"), ("bad", "non-numeric"), (-3, "negative")],
+)
+def test_synthetic_fields_reject_unusable_required_counts(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, value: object, kind: str
+) -> None:
+    monkeypatch.setattr(mod, "safe_add_field", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "field_exists", lambda fc, name: True)  # area_perc
+    rows = [_synthetic_row(POP_TOT=value)]
+    _fake_cursors(mod, {"allocated.shp": rows})
+    with pytest.raises(mod.AllocationInputError, match=f"{kind} 'POP_TOT'"):
+        mod.add_synthetic_fields("allocated.shp", demographics_fc_for_schema="allocated.shp")
+    assert "total_pop" not in rows[0]  # nothing written
+
+
+def test_synthetic_fields_reject_rates_above_100(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mod, "safe_add_field", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod, "field_exists", lambda fc, name: True)  # area_perc
+    rows = [_synthetic_row(PCT_MINOR=150)]
+    _fake_cursors(mod, {"legacy.shp": rows})
+    with pytest.raises(mod.AllocationInputError, match="above 100% 'PCT_MINOR'"):
+        mod.add_synthetic_fields("legacy.shp", demographics_fc_for_schema="legacy.shp")
+
+
+def test_pipeline_refuses_a_layer_that_was_not_prepared(mod: types.ModuleType) -> None:
+    with pytest.raises(ValueError, match="not a prepared working copy"):
+        mod._process_service_area_from_stops_layer(
+            stops_layer="stops",
+            run_tag="t",
+            export_final=False,
+            final_export_target="out",
+            demographics_fc="demog.shp",
+        )
+
+
+def test_prepare_working_demographics_never_writes_to_the_source(
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, ...]] = []
+    work = os.path.join(str(tmp_path), "demog_work_t")
+    monkeypatch.setattr(mod, "_scratch_gdb", lambda: str(tmp_path))
+    monkeypatch.setattr(mod, "field_exists", lambda fc, name: True)  # stale area_ac_og
+    monkeypatch.setattr(mod, "check_geometry", lambda fc, **kw: calls.append(("check", fc)))
+    monkeypatch.setattr(mod, "add_original_area_acres", lambda fc: calls.append(("area", fc)))
+    mod.arcpy.Exists = lambda path: False
+    mod.arcpy.management = types.SimpleNamespace(
+        CopyFeatures=lambda src, dst: calls.append(("copy", src, dst)),
+    )
+    _fake_cursors(mod, {work: [{"OID@": 1, "area_ac_og": 2.5}]})
+
+    with caplog.at_level(logging.WARNING):
+        result = mod.prepare_working_demographics("demog.shp", run_tag="t")
+    assert result == work
+    assert calls == [("copy", "demog.shp", work), ("check", work), ("area", work)]
+    assert "already carries 'area_ac_og'" in caplog.text
+    assert work in mod._PREPARED_WORKING_FCS
+
+
+def test_prepare_working_demographics_rejects_polygons_without_area(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    work = os.path.join(str(tmp_path), "demog_work_t")
+    monkeypatch.setattr(mod, "_scratch_gdb", lambda: str(tmp_path))
+    monkeypatch.setattr(mod, "field_exists", lambda fc, name: False)
+    monkeypatch.setattr(mod, "check_geometry", lambda fc, **kw: None)
+    monkeypatch.setattr(mod, "add_original_area_acres", lambda fc: None)
+    mod.arcpy.Exists = lambda path: False
+    mod.arcpy.management = types.SimpleNamespace(CopyFeatures=lambda src, dst: None)
+    _fake_cursors(mod, {work: [{"OID@": 1, "area_ac_og": 0.0}, {"OID@": 2, "area_ac_og": None}]})
+    with pytest.raises(mod.AllocationInputError, match="1 zero area.*1 missing or blank area"):
+        mod.prepare_working_demographics("demog.shp", run_tag="t")
+    assert work not in mod._PREPARED_WORKING_FCS
+
+
+def test_check_buffers_contain_stops_rejects_misplaced_buffers(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mod, "_count", lambda fc: 2)
+    monkeypatch.setattr(mod, "check_geometry", lambda fc, **kw: None)
+    monkeypatch.setattr(mod, "_resolve_field", lambda fc, name: "ORIG_FID")
+    stops = {"OID@": 1, "SHAPE@": "p1"}, {"OID@": 2, "SHAPE@": "p2"}
+    good = [{"ORIG_FID": 1, "SHAPE@": _Geom(holds=("p1",))}]
+    _fake_cursors(
+        mod,
+        {
+            "stops": list(stops),
+            "ok": [*good, {"ORIG_FID": 2, "SHAPE@": _Geom(holds=("p2",))}],
+            "bad": [*good, {"ORIG_FID": 2, "SHAPE@": _Geom(holds=("p1",))}],
+        },
+    )
+    mod.check_buffers_contain_stops("stops", "ok", what="t")
+    with pytest.raises(mod.ServiceAreaGeometryError, match="do not contain the stop"):
+        mod.check_buffers_contain_stops("stops", "bad", what="t")
+
+
+def test_check_buffers_contain_stops_rejects_dropped_buffers(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mod, "_count", lambda fc: {"stops": 3, "buffers": 2}[fc])
+    with pytest.raises(mod.ServiceAreaGeometryError, match="3 stop.*2 buffer"):
+        mod.check_buffers_contain_stops("stops", "buffers", what="t")
+
+
+@pytest.mark.parametrize(("outside", "fails"), [("0", False), ("2", True)])
+def test_check_dissolve_preserves_coverage(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, outside: str, fails: bool
+) -> None:
+    selections: list[tuple[str, bool]] = []
+    monkeypatch.setattr(mod, "_count", lambda fc: 5)
+    monkeypatch.setattr(mod, "check_geometry", lambda fc, **kw: None)
+    mod.arcpy.management = types.SimpleNamespace(
+        MakeFeatureLayer=lambda fc, name: name,
+        SelectLayerByLocation=lambda lyr, rel, sel, invert_spatial_relationship: selections.append(
+            (rel, invert_spatial_relationship)
+        ),
+        GetCount=lambda lyr: types.SimpleNamespace(getOutput=lambda i: outside),
+        Delete=lambda path: None,
+    )
+    if fails:
+        with pytest.raises(mod.ServiceAreaGeometryError, match="lost coverage: 2 of 5"):
+            mod.check_dissolve_preserves_coverage("buffers", "dissolved", what="t")
+    else:
+        mod.check_dissolve_preserves_coverage("buffers", "dissolved", what="t")
+    assert selections == [("WITHIN", True)]
+
+
+def test_check_geometry_reports_problems_by_type(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tables: dict[str, list[dict[str, object]]] = {}
+    monkeypatch.setattr(mod, "_scratch_gdb", lambda: str(tmp_path))
+    mod.arcpy.CreateUniqueName = lambda base, folder: os.path.join(folder, base)
+    mod.arcpy.Exists = lambda path: path in tables
+
+    def check(fc: str, out_table: str, method: str) -> None:
+        assert method == "OGC"
+        tables[out_table] = (
+            [{"PROBLEM": "Self intersections", "FEATURE_ID": i} for i in (3, 9)]
+            if fc == "bad"
+            else []
+        )
+
+    mod.arcpy.management = types.SimpleNamespace(
+        CheckGeometry=check, Delete=lambda path: tables.pop(path)
+    )
+    _fake_cursors(mod, tables)
+    mod.check_geometry("good", what="t")
+    with pytest.raises(mod.ServiceAreaGeometryError, match="2 self intersections"):
+        mod.check_geometry("bad", what="t")
+    assert tables == {}  # the problem table is cleaned up

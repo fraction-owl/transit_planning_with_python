@@ -8,15 +8,28 @@ and feature exports.
 Workflow:
   1) Create stops layer (GTFS filter by service_id and route_short_name, or
      shapefile).
-  2) Buffer and dissolve (optional processing CRS for stability).
-  3) Clip demographics (SR alignment, PairwiseClip with fallbacks).
-  4) Add areas (`area_ac_cl`, `area_perc`) and synthetic counts: area-weighted
+  2) Copy the demographics layer to a working copy in the scratch geodatabase and
+     compute `area_ac_og` (original area, acres) there for every polygon. The input
+     layer is never modified; an `area_ac_og` it already carries is ignored.
+  3) Buffer and dissolve (optional processing CRS for stability). The geometry is
+     checked: one valid buffer per stop, each containing its stop, and a valid
+     dissolved area covering every buffer.
+  4) Clip the working copy (SR alignment, PairwiseClip with fallbacks); clipped
+     pieces keep their whole polygon's `area_ac_og`.
+  5) Add areas (`area_ac_cl`, `area_perc`) and synthetic counts: area-weighted
      block counts (`HH_LOWINC`, `MINOR_CNT`, ...) that uscensus_tiger_join_arcpy
      split from tract totals by block population/households (marked by its
      `CNT_ALLOC` field). A layer without that marker predates the split — its
      `*_CNT` fields repeat whole-tract totals — so it falls back, with a warning,
      to `PCT_* × *_TOT` (tract rate × block total).
-  5) Summarize totals and export.
+  6) Summarize totals and export.
+
+The run stops (exit code 1) rather than produce a silent zero or an inflated total
+when a required demographic value is missing, non-numeric, non-finite, or negative,
+an original area is unusable, a covered fraction falls outside [0, 1] by more than
+clip snapping can explain, or generated geometry is invalid or lost coverage. A
+service area that no demographic feature intersects is reported, not rejected: a
+route can lie outside the supplied Census geography.
 
 GTFS trips are limited to the service day(s) in `SERVICE_IDS_TO_INCLUDE` (GTFS
 `service_id`; default `"4"`). Each run logs `calendar.txt` in full so the
@@ -46,6 +59,7 @@ Typical usage:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import tempfile
 import zipfile
@@ -112,6 +126,7 @@ PROJECTED_BUFFERS_DIR: str = r""
 FINAL_EXPORT_TARGET: str = r"File\Path\To\Your\output_final\output.gdb"
 
 # Processing parameters
+# Stop buffer radius in miles (0.25 mi = 1,320 feet, a typical walk-access catchment).
 BUFFER_DISTANCE_MILES: float = 0.25
 
 # Optional: project just the *processing* into a local planar CRS (WKID),
@@ -188,6 +203,82 @@ class DemogSchema:
     resolved_inputs: Dict[str, str]  # mapping of canonical→resolved name (for diagnostics)
     # True when the layer's *_CNT fields are block-allocated counts (marker present).
     counts_allocated: bool = False
+
+
+# =============================================================================
+# VALIDATION: ERRORS AND TOLERANCES
+#
+# Every count is allocated as count * (clipped area / original area). The checks
+# built on these stop a run whose inputs or intermediate geometry would otherwise
+# turn into a silent zero or an inflated total. Finding no demographic feature in
+# a service area is reported, not rejected: a route can lie outside the supplied
+# Census geography.
+# =============================================================================
+class AllocationInputError(ValueError):
+    """An input to the area-weighted allocation cannot be trusted.
+
+    Raised for a missing, non-finite, or non-positive original area; a required
+    demographic value that is missing, non-numeric, non-finite, or negative (or a
+    percentage above 100); a covered fraction materially outside [0, 1]; or
+    demographic geometry that ArcGIS reports as invalid.
+    """
+
+
+class ServiceAreaGeometryError(ValueError):
+    """Generated service-area geometry is invalid or lost coverage it should hold."""
+
+
+#: Field holding each demographic polygon's ORIGINAL (unclipped) area in acres: the
+#: denominator of every covered fraction. Written only on a working copy, never on
+#: DEMOGRAPHICS_FC itself.
+ORIGINAL_AREA_FIELD: str = "area_ac_og"
+
+#: Smallest slack (as a fraction) by which a covered fraction may fall outside
+#: [0, 1] and be clamped as numerical noise. The slack actually allowed per feature
+#: is the larger of this and the area a clip can add by snapping vertices within
+#: the XY tolerance (perimeter x XY tolerance); anything beyond that is rejected.
+AREA_FRACTION_TOLERANCE: float = 1e-6
+
+SQ_METERS_PER_ACRE: float = 4046.86
+
+#: Working copies made by prepare_working_demographics in this process. Only these
+#: carry verified original areas, so the pipeline refuses any other layer.
+_PREPARED_WORKING_FCS: set[str] = set()
+
+
+def _parse_count(value: Any) -> Tuple[Optional[float], Optional[str]]:
+    """Parse a demographic value; return ``(number, None)`` or ``(None, problem)``."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, "missing or blank"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None, "non-numeric"
+    if not math.isfinite(number):
+        return None, "non-finite"
+    if number < 0:
+        return None, "negative"
+    return number, None
+
+
+def _fraction_slack(original_acres: float, perimeter_m: float, xy_tolerance_m: float) -> float:
+    """Return how far a covered fraction may stray outside [0, 1] for one feature.
+
+    A clip may move vertices by up to the XY tolerance, which can change a fully
+    covered polygon's area by at most its perimeter times that tolerance.
+    """
+    snap_m2 = max(perimeter_m, 0.0) * max(xy_tolerance_m, 0.0)
+    return max(AREA_FRACTION_TOLERANCE, snap_m2 / (original_acres * SQ_METERS_PER_ACRE))
+
+
+def _summarize_problems(problems: Mapping[str, Sequence[Any]], limit: int = 5) -> str:
+    """Format ``{problem: [ids]}`` as ``'3 negative (ids 1, 2, 3); ...'``."""
+    parts = []
+    for kind, ids in problems.items():
+        shown = ", ".join(str(i) for i in list(ids)[:limit])
+        more = f" (+{len(ids) - limit} more)" if len(ids) > limit else ""
+        parts.append(f"{len(ids)} {kind} (ids {shown}{more})")
+    return "; ".join(parts)
 
 
 # =============================================================================
@@ -742,24 +833,79 @@ def detect_demog_schema(demographics_fc: str) -> DemogSchema:
     )
 
 
-def add_original_area_acres(demographics_fc: str, field_name: str = "area_ac_og") -> None:
-    """Add original area (acres) to demographic polygons (idempotent)."""
+def add_original_area_acres(demographics_fc: str, field_name: str = ORIGINAL_AREA_FIELD) -> None:
+    """Set original area (acres) on every polygon of *demographics_fc*.
+
+    Call it only on a working copy (see :func:`prepare_working_demographics`),
+    never on the source layer.
+    """
     safe_add_field(demographics_fc, field_name, "DOUBLE")
     calc_field(demographics_fc, field_name, "!shape.area@SQUAREMETERS! / 4046.86")
+
+
+def _xy_tolerance_m(fc: str) -> Tuple[float, bool]:
+    """Return *fc*'s XY tolerance in metres, and whether its SR is projected."""
+    sr = arcpy.Describe(fc).spatialReference
+    tolerance = float(getattr(sr, "XYTolerance", 0.0) or 0.0)
+    if getattr(sr, "type", "") == "Projected":
+        return tolerance * float(getattr(sr, "metersPerUnit", 1.0) or 1.0), True
+    return tolerance * 111_320.0, False  # degrees -> metres at the equator (generous)
 
 
 def add_clipped_area_and_percentage(
     clipped_fc: str,
     area_field: str = "area_ac_cl",
     pct_field: str = "area_perc",
-    original_area_field: str = "area_ac_og",
+    original_area_field: str = ORIGINAL_AREA_FIELD,
 ) -> None:
-    """Add clipped area (acres) and area percentage vs. original."""
+    """Add clipped area (acres) and the covered fraction of each original polygon.
+
+    The fraction divides by the original area carried through the clip from the
+    working copy. A missing, non-finite, or non-positive original area, or a
+    fraction outside [0, 1] by more than the clip's snapping can explain (see
+    :func:`_fraction_slack`), stops the run; only that slack is clamped.
+
+    Raises:
+        AllocationInputError: An original area or covered fraction is unusable.
+    """
     safe_add_field(clipped_fc, area_field, "DOUBLE")
     calc_field(clipped_fc, area_field, "!shape.area@SQUAREMETERS! / 4046.86")
-
     safe_add_field(clipped_fc, pct_field, "DOUBLE")
-    calc_field(clipped_fc, pct_field, f"!{area_field}! / !{original_area_field}!")
+
+    xy_tolerance_m, projected = _xy_tolerance_m(clipped_fc)
+    length_method = "PLANAR" if projected else "GEODESIC"
+    fractions: Dict[Any, float] = {}
+    problems: Dict[str, List[Any]] = {}
+    with arcpy.da.SearchCursor(
+        clipped_fc, ["OID@", original_area_field, area_field, "SHAPE@"]
+    ) as cur:
+        for oid, original, clipped, geom in cur:
+            original_v, problem = _parse_count(original)
+            if problem is None and original_v == 0:
+                problem = "zero"
+            if problem is not None or original_v is None:
+                kind = f"{problem} original area '{original_area_field}'"
+                problems.setdefault(kind, []).append(oid)
+                continue
+            clipped_v = float(clipped or 0.0)
+            perimeter = geom.getLength(length_method, "METERS") if geom is not None else 0.0
+            slack = _fraction_slack(original_v, perimeter, xy_tolerance_m)
+            fraction = clipped_v / original_v
+            if not (-slack <= fraction <= 1.0 + slack):
+                problems.setdefault("covered fraction(s) outside [0, 1]", []).append(
+                    f"{oid}={fraction:.6g}"
+                )
+                continue
+            fractions[oid] = min(max(fraction, 0.0), 1.0)
+    if problems:
+        raise AllocationInputError(
+            f"{clipped_fc}: {_summarize_problems(problems)}. The original areas do not "
+            "describe these polygons."
+        )
+    with arcpy.da.UpdateCursor(clipped_fc, ["OID@", pct_field]) as cur:
+        for row in cur:
+            row[1] = fractions[row[0]]
+            cur.updateRow(row)
 
 
 def _normalize_pct(x: float) -> float:
@@ -828,94 +974,106 @@ def add_synthetic_fields(
     for out_name in outputs:
         safe_add_field(clipped_fc, out_name, "DOUBLE")
 
-    # Determine needed inputs (resolved names from schema)
-    needed_inputs: set[str] = set()
+    # Required inputs: what each output is computed from (the count field, or the
+    # pct + total pair). Every one must hold a usable value on every clipped row.
+    required_inputs: set[str] = set()
     for mode, spec in strategies.values():
         if mode == "count":
-            needed_inputs.add(str(spec))  # spec is the count field
+            required_inputs.add(str(spec))  # spec is the count field
         else:
             pct_field, tot_field = spec  # type: ignore[misc]
-            needed_inputs.add(str(pct_field))
-            needed_inputs.add(str(tot_field))
+            required_inputs.add(str(pct_field))
+            required_inputs.add(str(tot_field))
+    pct_inputs = {str(spec[0]) for mode, spec in strategies.values() if mode != "count"}
 
-    # Also try to fetch pct/total for count-based metrics (for the legacy sanity
-    # fallback; allocated counts are used as-is)
+    # Optional helpers: pct/total for count-based metrics (the legacy sanity cap
+    # only; allocated counts are used as-is). A missing helper value just skips
+    # the cap for that row.
     derived_helpers: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    helper_inputs: set[str] = set()
     for out_name, (mode, _spec) in strategies.items():
         if mode == "count" and not schema.counts_allocated:
             # Look up matching pct/total names from _PREFS (canonical), then resolve on clipped FC
             pref = _PREFS.get(out_name)
             if pref and pref.pct and pref.total:
                 derived_helpers[out_name] = (pref.pct, pref.total)
-                needed_inputs.add(pref.pct)
-                needed_inputs.add(pref.total)
+                helper_inputs.update((pref.pct, pref.total))
 
     # Re-resolve against the *clipped* layer (it inherits prefixes from source)
-    desired_again = sorted(needed_inputs)
-    remap = _resolve_many(clipped_fc, desired_again)
+    remap = _resolve_many(clipped_fc, sorted(required_inputs | helper_inputs))
+    lost = sorted(f for f in required_inputs if remap.get(f) is None)
+    if lost:
+        raise AllocationInputError(
+            f"{clipped_fc}: required demographic field(s) {lost} did not survive the clip."
+        )
 
-    # Build final cursor field list
-    # area fraction + present inputs + outputs
-    def _f(x: Any) -> float:
-        if x in (None, "", " "):
-            return 0.0
-        try:
-            return float(x)
-        except (TypeError, ValueError):
-            return 0.0
+    present_inputs = sorted({v for v in remap.values() if v is not None})
+    input_on_clip: Dict[str, str] = {k: v for k, v in remap.items() if v is not None}
+    required_on_clip = {input_on_clip[f] for f in required_inputs}
+    pct_on_clip = {input_on_clip[f] for f in pct_inputs}
 
-    present_inputs = [v for v in remap.values() if v is not None]
+    # Validation pass: reject required values that cannot be counts (or rates).
+    problems: Dict[str, List[Any]] = {}
+    with arcpy.da.SearchCursor(clipped_fc, ["OID@", area_pct_field, *present_inputs]) as cur:
+        for row in cur:
+            oid = row[0]
+            if row[1] is None:
+                problems.setdefault(f"missing '{area_pct_field}'", []).append(oid)
+            for fname, value in zip(present_inputs, row[2:]):
+                if fname not in required_on_clip:
+                    continue
+                number, problem = _parse_count(value)
+                if problem is None and fname in pct_on_clip and number is not None:
+                    if number > 100.0:
+                        problem = "above 100%"
+                if problem is not None:
+                    problems.setdefault(f"{problem} '{fname}'", []).append(oid)
+    if problems:
+        raise AllocationInputError(
+            f"{clipped_fc}: {_summarize_problems(problems)}. Fix the demographics layer; if a "
+            "dataset was deliberately not supplied, drop its fields so the metric is "
+            "reported as unavailable instead."
+        )
+
     cursor_fields = [area_pct_field] + present_inputs + list(outputs)
     idx = {name: i for i, name in enumerate(cursor_fields)}
 
-    # Build helper maps for quick lookups
-    input_on_clip: Dict[str, str] = {k: v for k, v in remap.items() if v is not None}
-
     with arcpy.da.UpdateCursor(clipped_fc, cursor_fields) as cur:
         for row in cur:
-            a = _f(row[idx[area_pct_field]])
+            a = float(row[idx[area_pct_field]])
 
-            # Read all input values present on this row
-            vals: dict[str, float] = {}
+            # Read all input values present on this row (required ones validated
+            # above; a helper that is not a usable count reads as None).
+            vals: dict[str, Optional[float]] = {}
             for fname in present_inputs:
-                vals[fname] = _f(row[idx[fname]])
+                vals[fname] = _parse_count(row[idx[fname]])[0]
 
             for out_name in outputs:
                 mode, spec = strategies[out_name]
                 if mode == "count":
-                    src = str(spec)
-                    src_clip = input_on_clip.get(src)
-                    raw = a * (vals.get(src_clip or "", 0.0))
+                    src_clip = input_on_clip[str(spec)]
+                    raw = a * float(vals[src_clip])  # type: ignore[arg-type]
 
                     # Optional derived fallback if pct+total are available
                     dspec = derived_helpers.get(out_name)
-                    if dspec:
-                        pct_req, tot_req = dspec
-                        pct_clip = input_on_clip.get(pct_req or "")
-                        tot_clip = input_on_clip.get(tot_req or "")
-                        if pct_clip and tot_clip:
-                            pct_val = vals.get(pct_clip, 0.0)
-                            pct_val = pct_val / 100.0 if pct_val > 1.0 else pct_val
-                            tot_val = vals.get(tot_clip, 0.0)
-                            derived = a * (pct_val * tot_val)
-                            # If raw would exceed the derived-total expectation,
-                            # use the safer derived value.
-                            if derived > 0.0 and raw > derived:
-                                row[idx[out_name]] = derived
-                            else:
-                                row[idx[out_name]] = raw
-                        else:
-                            row[idx[out_name]] = raw
+                    pct_clip = input_on_clip.get(dspec[0] or "") if dspec else None
+                    tot_clip = input_on_clip.get(dspec[1] or "") if dspec else None
+                    pct_val = vals.get(pct_clip) if pct_clip else None
+                    tot_val = vals.get(tot_clip) if tot_clip else None
+                    if pct_val is not None and tot_val is not None:
+                        pct_val = pct_val / 100.0 if pct_val > 1.0 else pct_val
+                        derived = a * (pct_val * tot_val)
+                        # If raw would exceed the derived-total expectation,
+                        # use the safer derived value.
+                        row[idx[out_name]] = derived if 0.0 < derived < raw else raw
                     else:
                         row[idx[out_name]] = raw
 
                 else:
                     pct_field, tot_field = spec  # type: ignore[misc]
-                    pct_clip = input_on_clip.get(str(pct_field))
-                    tot_clip = input_on_clip.get(str(tot_field))
-                    pct_val = vals.get(pct_clip or "", 0.0)
+                    pct_val = float(vals[input_on_clip[str(pct_field)]])  # type: ignore[arg-type]
                     pct_val = pct_val / 100.0 if pct_val > 1.0 else pct_val
-                    tot_val = vals.get(tot_clip or "", 0.0)
+                    tot_val = float(vals[input_on_clip[str(tot_field)]])  # type: ignore[arg-type]
                     row[idx[out_name]] = a * (pct_val * tot_val)
 
             cur.updateRow(row)
@@ -978,22 +1136,143 @@ def _maybe_project_for_processing(in_fc: str, name_hint: str) -> str:
     return out_fc
 
 
-def buffer_stops(stops_layer: str, out_path: str, miles: float) -> str:
-    """Buffer stops by the given distance in miles (optionally after projection)."""
+def check_geometry(
+    fc: str,
+    *,
+    what: str,
+    error: type[ValueError] = ServiceAreaGeometryError,
+) -> None:
+    """Raise *error* if ArcGIS Check Geometry (OGC rules) reports any problem in *fc*.
+
+    Null geometry is reported as a problem too.
+
+    Raises:
+        ValueError: *error*, summarizing the problems by type.
+    """
+    out_table = arcpy.CreateUniqueName("geom_check", _scratch_gdb())
+    problems: Dict[str, List[Any]] = {}
+    try:
+        arcpy.management.CheckGeometry(fc, out_table, "OGC")
+        with arcpy.da.SearchCursor(out_table, ["PROBLEM", "FEATURE_ID"]) as cur:
+            for problem, feature_id in cur:
+                problems.setdefault(str(problem).lower(), []).append(feature_id)
+    finally:
+        if arcpy.Exists(out_table):
+            arcpy.management.Delete(out_table)
+    if problems:
+        raise error(
+            f"{what}: ArcGIS Check Geometry (OGC) found {_summarize_problems(problems)}. "
+            "Repair the geometry (Repair Geometry tool) and re-run."
+        )
+
+
+def check_buffers_contain_stops(stops_fc: str, buffer_fc: str, *, what: str) -> None:
+    """Check there is one valid buffer per stop and each contains the stop it was built from.
+
+    Buffers are matched to stops through the ``ORIG_FID`` field the Buffer tool
+    writes; if it is absent, every stop must at least fall inside some buffer.
+
+    Raises:
+        ServiceAreaGeometryError: Counts differ, a buffer is invalid or empty, or a
+            buffer does not contain its stop.
+    """
+    n_stops, n_buffers = _count(stops_fc), _count(buffer_fc)
+    if n_stops != n_buffers:
+        raise ServiceAreaGeometryError(
+            f"{what}: buffering {n_stops} stop(s) produced {n_buffers} buffer(s)."
+        )
+    check_geometry(buffer_fc, what=f"{what}: stop buffers")
+
+    orig_field = _resolve_field(buffer_fc, "ORIG_FID")
+    if orig_field is None:
+        lyr = "stops_buffer_check"
+        arcpy.management.MakeFeatureLayer(stops_fc, lyr)
+        try:
+            arcpy.management.SelectLayerByLocation(
+                lyr, "INTERSECT", buffer_fc, invert_spatial_relationship=True
+            )
+            outside = int(arcpy.management.GetCount(lyr).getOutput(0))
+        finally:
+            arcpy.management.Delete(lyr)
+        if outside:
+            raise ServiceAreaGeometryError(
+                f"{what}: {outside} stop(s) fall outside every buffer built from them."
+            )
+        return
+
+    stops: Dict[Any, Any] = {}
+    with arcpy.da.SearchCursor(stops_fc, ["OID@", "SHAPE@"]) as cur:
+        for oid, geom in cur:
+            stops[oid] = geom
+    misplaced: List[Any] = []
+    with arcpy.da.SearchCursor(buffer_fc, [orig_field, "SHAPE@"]) as cur:
+        for orig, geom in cur:
+            stop = stops.get(orig)
+            if geom is None or stop is None or geom.area <= 0 or not geom.contains(stop):
+                misplaced.append(orig)
+    if misplaced:
+        raise ServiceAreaGeometryError(
+            f"{what}: {len(misplaced)} buffer(s) are empty or do not contain the stop they "
+            f"were built from ({_summarize_problems({'stop OIDs': misplaced})})."
+        )
+
+
+def check_dissolve_preserves_coverage(buffer_fc: str, dissolved_fc: str, *, what: str) -> None:
+    """Check the dissolved service area is valid and every buffer lies within it.
+
+    Uses Select Layer By Location (WITHIN, which tolerates shared boundaries and
+    applies the XY tolerance), so no extra license is needed.
+
+    Raises:
+        ServiceAreaGeometryError: The dissolve is empty or invalid, or a buffer is
+            not within it.
+    """
+    if _count(dissolved_fc) < 1:
+        raise ServiceAreaGeometryError(f"{what}: dissolving produced no service area.")
+    check_geometry(dissolved_fc, what=f"{what}: dissolved service area")
+    lyr = "buffers_dissolve_check"
+    arcpy.management.MakeFeatureLayer(buffer_fc, lyr)
+    try:
+        arcpy.management.SelectLayerByLocation(
+            lyr, "WITHIN", dissolved_fc, invert_spatial_relationship=True
+        )
+        outside = int(arcpy.management.GetCount(lyr).getOutput(0))
+    finally:
+        arcpy.management.Delete(lyr)
+    if outside:
+        raise ServiceAreaGeometryError(
+            f"{what}: dissolving lost coverage: {outside} of {_count(buffer_fc)} buffer(s) "
+            "are not within the dissolved service area."
+        )
+
+
+def buffer_stops(stops_layer: str, out_path: str, miles: float, *, what: str = "Stops") -> str:
+    """Buffer stops by the given distance in miles (optionally after projection).
+
+    The buffers are checked before they are returned: one valid polygon per stop,
+    each containing its stop.
+    """
     src = _maybe_project_for_processing(stops_layer, "stops")
     distance = _as_distance_miles(miles)
-    result = arcpy.analysis.Buffer(src, out_path, distance)
-    return str(result)
+    result = str(arcpy.analysis.Buffer(src, out_path, distance))
+    check_buffers_contain_stops(src, result, what=what)
+    return result
 
 
 def dissolve_buffers(
     buffer_fc: str,
     out_path: str,
+    *,
+    what: str = "Stops",
 ) -> str:
-    """Dissolve buffered polygons (all features into one or a few multipart features)."""
+    """Dissolve buffered polygons (all features into one or a few multipart features).
+
+    The dissolved polygons are checked to be valid and to cover every buffer.
+    """
     src = _maybe_project_for_processing(buffer_fc, "buffer")
-    result = arcpy.management.Dissolve(src, out_path, dissolve_field="")
-    return str(result)
+    result = str(arcpy.management.Dissolve(src, out_path, dissolve_field=""))
+    check_dissolve_preserves_coverage(src, result, what=what)
+    return result
 
 
 def _sr_name(obj_path: str) -> str:
@@ -1212,13 +1491,15 @@ def clip_demographics_to_buffers(
     )
     if n == 0:
         logging.warning(
-            "Clip returned ZERO features. Likely causes:\n"
+            "No demographic features intersect this service area, so its totals are zero. "
+            "This is expected if it lies outside the supplied Census geography. Otherwise "
+            "check:\n"
             "  • Extent/Mask env excludes overlaps (current env logged above).\n"
             "  • No actual overlap (check buffer distance and SR).\n"
-            "  • Demographics is multipart with tiny slivers and buffer in a different CRS.\n"
             "  • Selection on inputs (layer with empty selection)."
         )
-        logging.warning("GP Messages:\n%s", arcpy.GetMessages(2))
+    else:
+        check_geometry(result_path, what=f"Clipped demographics '{result_path}'")
 
     return str(result_path)
 
@@ -1276,84 +1557,59 @@ def export_final_copy(
 # =============================================================================
 
 
-def calc_original_area_for_intersecting(
-    demographics_fc: str,
-    buffers_fc: str,
-    *,
-    insurance_distance_ft: float = 100.0,
-    field_name: str = "area_ac_og",
-) -> None:
-    """Populate original area (acres) only for demo polygons near the buffer.
+def prepare_working_demographics(source_fc: str, run_tag: str = RUN_TAG) -> str:
+    """Copy the demographics layer and give the copy authoritative original areas.
 
-    Creates/ensures the `area_ac_og` field on the source demographics feature
-    class, then calculates it *only* for features that intersect the buffer
-    expanded by `insurance_distance_ft`. Non-intersecting features are left
-    untouched, avoiding a full-table CalculateField over ~40k rows.
-
-    Call this before clipping: the clip copies `area_ac_og` from the source,
-    so values written afterwards never reach the clipped features.
+    The pipeline never writes into *source_fc*. Earlier versions wrote
+    ``area_ac_og`` into it, for only the features near that run's buffer, so a
+    later run, or the GeoPandas script, could read stale or blank areas back. The
+    copy goes to the scratch geodatabase; ``area_ac_og`` is computed there for
+    every feature from its full, unclipped polygon, replacing any value the source
+    carried. Clips copy it, so the denominators stay those of the whole polygons.
 
     Args:
-        demographics_fc: Input demographics polygon feature class to update.
-        buffers_fc: Dissolved service-area polygons.
-        insurance_distance_ft: Extra distance (feet) to expand the buffer
-            before selecting intersecting demographics.
-        field_name: Name of the target field holding original area in acres.
+        source_fc: The demographics feature class or shapefile (read only).
+        run_tag: Names the working copy.
+
+    Returns:
+        Path to the working copy, registered as prepared.
+
+    Raises:
+        AllocationInputError: The source geometry is invalid, or a polygon has no
+            usable area.
     """
-    # 1) Ensure target field exists on the *source* FC (idempotent schema change).
-    safe_add_field(demographics_fc, field_name, "DOUBLE")
-
-    # 2) Create an expanded selection buffer (temporary).
-    sel_buf = _route_scoped_temp("sel_buffer_expanded", "intersect_area")
-    try:
-        arcpy.analysis.Buffer(
-            in_features=buffers_fc,
-            out_feature_class=sel_buf,
-            buffer_distance_or_field=f"{float(insurance_distance_ft)} Feet",
-            line_side="FULL",
-            line_end_type="ROUND",
-            dissolve_option="ALL",
+    work = os.path.join(_scratch_gdb(), f"demog_work_{_sanitize_name(run_tag)}")
+    if arcpy.Exists(work):
+        arcpy.management.Delete(work)
+    logging.info("Copying demographics '%s' -> working copy '%s' …", source_fc, work)
+    arcpy.management.CopyFeatures(source_fc, work)
+    if field_exists(work, ORIGINAL_AREA_FIELD):
+        logging.warning(
+            "'%s' already carries '%s' (earlier runs of this script wrote partial areas "
+            "into their input). Its values are ignored: original areas are recomputed on "
+            "the working copy and the source is left unchanged. Delete that field from "
+            "the source so other tools do not trust it.",
+            source_fc,
+            ORIGINAL_AREA_FIELD,
         )
+    check_geometry(work, what=f"Demographics layer '{source_fc}'", error=AllocationInputError)
+    add_original_area_acres(work)
 
-        # 3) Make a selectable layer from the demographics and select by location.
-        lyr = arcpy.management.MakeFeatureLayer(demographics_fc, "demog_for_area_sel")
-        arcpy.management.SelectLayerByLocation(
-            in_layer=lyr,
-            overlap_type="INTERSECT",
-            select_features=sel_buf,
-            selection_type="NEW_SELECTION",
+    problems: Dict[str, List[Any]] = {}
+    with arcpy.da.SearchCursor(work, ["OID@", ORIGINAL_AREA_FIELD]) as cur:
+        for oid, value in cur:
+            number, problem = _parse_count(value)
+            if problem is None and number == 0:
+                problem = "zero"
+            if problem is not None:
+                problems.setdefault(f"{problem} area", []).append(oid)
+    if problems:
+        raise AllocationInputError(
+            f"Demographics layer '{source_fc}': {_summarize_problems(problems)}; these "
+            "polygons cannot carry counts."
         )
-
-        # 4) If nothing selected, bail early.
-        sel_count = int(arcpy.management.GetCount(lyr).getOutput(0))
-        logging.info(
-            "Area-prep selection: %d demographics features within %.1f ft of buffer.",
-            sel_count,
-            insurance_distance_ft,
-        )
-        if sel_count == 0:
-            # Clear selection to be tidy and return.
-            arcpy.management.SelectLayerByAttribute(lyr, "CLEAR_SELECTION")
-            return
-
-        # 5) Calculate area only for the selected rows.
-        arcpy.management.CalculateField(
-            in_table=lyr,
-            field=field_name,
-            expression="!shape.area@SQUAREMETERS! / 4046.86",
-            expression_type="PYTHON3",
-        )
-
-        # 6) Clear selection.
-        arcpy.management.SelectLayerByAttribute(lyr, "CLEAR_SELECTION")
-
-    finally:
-        # Best-effort cleanup of the temp selection buffer.
-        try:
-            if arcpy.Exists(sel_buf):
-                arcpy.management.Delete(sel_buf)
-        except arcpy.ExecuteError:
-            pass
+    _PREPARED_WORKING_FCS.add(work)
+    return work
 
 
 def _process_service_area_from_stops_layer(
@@ -1362,59 +1618,67 @@ def _process_service_area_from_stops_layer(
     *,
     export_final: bool,
     final_export_target: str,
+    demographics_fc: str,
     buffered_path: Optional[str] = None,
     dissolved_path: Optional[str] = None,
     clipped_path: Optional[str] = None,
 ) -> Tuple[Dict[str, int], Optional[str]]:
     """Run the buffer→dissolve→clip→synthetics→summaries pipeline for any stops layer.
 
-    When disk paths are provided for buffered/dissolved/clipped, they are used.
-    Otherwise, unique in_memory paths are allocated (per-route use case).
+    *demographics_fc* must be a working copy from
+    :func:`prepare_working_demographics`: only it carries verified original areas,
+    and nothing here writes to it. When disk paths are provided for
+    buffered/dissolved/clipped, they are used. Otherwise, unique in_memory paths are
+    allocated (per-route use case).
+
+    Raises:
+        ValueError: *demographics_fc* was not prepared.
+        AllocationInputError: An original area, demographic value, or covered
+            fraction is unusable.
+        ServiceAreaGeometryError: Buffering, dissolving, or clipping produced
+            invalid geometry or lost coverage.
     """
+    if demographics_fc not in _PREPARED_WORKING_FCS:
+        raise ValueError(
+            f"'{demographics_fc}' is not a prepared working copy; pass the path returned by "
+            "prepare_working_demographics() so original areas are verified and the source "
+            "is never modified."
+        )
+
     # Allocate paths if not given
     buffered_path = buffered_path or _route_scoped_temp("buffered_stops", run_tag)
     dissolved_path = dissolved_path or _route_scoped_temp("dissolved_buffers", run_tag)
     clipped_path = clipped_path or _route_scoped_temp("clipped_demog", run_tag)
 
-    # 1) Buffer
+    # 1) Buffer (checked: one valid buffer per stop, containing it)
     logging.info("Buffering stops (%s)…", run_tag)
-    buffered = buffer_stops(stops_layer, buffered_path, BUFFER_DISTANCE_MILES)
+    buffered = buffer_stops(stops_layer, buffered_path, BUFFER_DISTANCE_MILES, what=run_tag)
 
-    # 2) Dissolve
+    # 2) Dissolve (checked: valid, and covering every buffer)
     logging.info("Dissolving buffers (%s)…", run_tag)
-    dissolved = dissolve_buffers(buffered, dissolved_path)
+    dissolved = dissolve_buffers(buffered, dissolved_path, what=run_tag)
 
     # 2b) Diagnostics: compute area of dissolved
     area_m2 = _geom_area_m2(dissolved)
     if area_m2 is not None:
         logging.info("Diagnostics: dissolved geodesic area = %.2f sq.m", area_m2)
 
-    # 3) Precompute original area ONLY for demographics that matter (near the buffer).
-    # This must run BEFORE the clip: the clip copies area_ac_og from the source
-    # rows, and a later update to the source never reaches the clipped copy (it
-    # would carry a missing value on a fresh input, or a stale one from a prior run).
-    calc_original_area_for_intersecting(
-        demographics_fc=DEMOGRAPHICS_FC,
-        buffers_fc=dissolved,
-        insurance_distance_ft=100.0,
-        field_name="area_ac_og",
-    )
-
-    # 4) Clip demographics (inherits the fresh area_ac_og computed above)
+    # 3) Clip the working copy; each clipped piece inherits its polygon's
+    #    full-polygon area_ac_og, computed once in prepare_working_demographics.
     logging.info("Clipping demographics (%s)…", run_tag)
-    clipped = clip_demographics_to_buffers(DEMOGRAPHICS_FC, dissolved, clipped_path)
+    clipped = clip_demographics_to_buffers(demographics_fc, dissolved, clipped_path)
 
-    # 5) Areas and percentages on the clipped output
+    # 4) Areas and validated covered fractions on the clipped output
     add_clipped_area_and_percentage(clipped)
 
-    # 6) Synthetic metrics (auto-detected schema from original FC; resolved again on clip)
+    # 5) Synthetic metrics (auto-detected schema from original FC; resolved again on clip)
     outputs, _strategy_map = add_synthetic_fields(
         clipped,
         area_pct_field="area_perc",
         demographics_fc_for_schema=DEMOGRAPHICS_FC,
     )
 
-    # 7) Summaries
+    # 6) Summaries
     fields_for_summary = resolved_clipped_fields(DEMOGRAPHICS_FC) if outputs else []
     totals = summarize_fields(clipped, fields_for_summary)
 
@@ -1426,9 +1690,10 @@ def _process_service_area_from_stops_layer(
     return totals, exported_path
 
 
-def _run_network_total(stops_layer: str) -> None:
+def _run_network_total(stops_layer: str, *, demographics_fc: str) -> None:
     """Whole-network summary using the already-prepared stops layer.
 
+    *demographics_fc* is the working copy from :func:`prepare_working_demographics`.
     Intermediates use explicit disk outputs if provided in config; otherwise in_memory.
     """
     logging.info(
@@ -1442,6 +1707,7 @@ def _run_network_total(stops_layer: str) -> None:
         run_tag=RUN_TAG,
         export_final=True,
         final_export_target=FINAL_EXPORT_TARGET,
+        demographics_fc=demographics_fc,
         buffered_path=BUFFERED_STOPS_OUT or None,
         dissolved_path=DISSOLVED_BUFFERS_OUT or None,
         clipped_path=CLIPPED_DEMOGRAPHICS_OUT or None,
@@ -1459,13 +1725,15 @@ def _run_by_route(
     gtfs_folder: str,
     route_short_names: Sequence[str],
     service_ids: Optional[Sequence[str]] = None,
+    *,
+    demographics_fc: str,
 ) -> pd.DataFrame:
     """Per-route summaries (GTFS only). Returns a DataFrame of results.
 
     For each route_short_name, rebuilds its own stops layer from GTFS (trips on
-    *service_ids* only), runs the service-area pipeline (in_memory by default),
-    and collects totals. A route with no trips on *service_ids* is skipped with a
-    warning.
+    *service_ids* only), runs the service-area pipeline (in_memory by default) on
+    the working copy *demographics_fc*, and collects totals. A route with no trips
+    on *service_ids* is skipped with a warning.
     """
     results: List[Dict[str, int | str]] = []
     for route_sn in route_short_names:
@@ -1490,6 +1758,7 @@ def _run_by_route(
             run_tag=tag,
             export_final=BY_ROUTE_EXPORT_FEATURES,
             final_export_target=FINAL_EXPORT_TARGET,
+            demographics_fc=demographics_fc,
         )
 
         row: Dict[str, int | str] = {"route_short_name": str(route_sn)}
@@ -1531,7 +1800,8 @@ def main() -> int:
     """Run the end-to-end pipeline according to OUTPUT_MODE.
 
     Returns:
-        Process exit code: 0 on success, 1 on failure, 2 if required
+        Process exit code: 0 on success, 1 on failure (including demographic
+        values, areas, or generated geometry that fail validation), 2 if required
         CONFIGURATION values are still placeholders, a requested service_id has
         no trips in the feed, or the selected routes have none on that day.
     """
@@ -1589,23 +1859,43 @@ def main() -> int:
 
     run_by_route = mode in {"by_route", "both"}
     run_network = mode in {"network", "both"}
-
-    if run_network:
-        _run_network_total(stops_layer)
-
     if run_by_route:
         if STOPS_INPUT_MODE.lower() != "gtfs":
             raise RuntimeError(
                 "Per-route output requires STOPS_INPUT_MODE='gtfs' so that "
                 "stops can be reconstructed by route_short_name."
             )
-        route_list = list(GTFS_ROUTE_SHORT_NAMES or [])
-        if not route_list:
+        if not list(GTFS_ROUTE_SHORT_NAMES or []):
             # Guardrail: avoid accidental 'all routes' on very large feeds.
             raise ValueError(
                 "GTFS_ROUTE_SHORT_NAMES is empty; populate it to enable per-route processing."
             )
-        _ = _run_by_route(GTFS_FOLDER, route_list, SERVICE_IDS_TO_INCLUDE)
+
+    working_fc: Optional[str] = None
+    try:
+        # Analysis fields are written only to this copy, never to DEMOGRAPHICS_FC.
+        working_fc = prepare_working_demographics(DEMOGRAPHICS_FC, run_tag=RUN_TAG)
+        if run_network:
+            _run_network_total(stops_layer, demographics_fc=working_fc)
+        if run_by_route:
+            _ = _run_by_route(
+                GTFS_FOLDER,
+                list(GTFS_ROUTE_SHORT_NAMES or []),
+                SERVICE_IDS_TO_INCLUDE,
+                demographics_fc=working_fc,
+            )
+    except (AllocationInputError, ServiceAreaGeometryError) as exc:
+        # Bad input data or geometry: the message names what to fix, so no traceback.
+        logging.error("Processing stopped: %s", exc)
+        return 1
+    finally:
+        if working_fc is not None:
+            _PREPARED_WORKING_FCS.discard(working_fc)
+            try:
+                if arcpy.Exists(working_fc):
+                    arcpy.management.Delete(working_fc)
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("Could not delete working copy '%s' (%s)", working_fc, exc)
 
     logging.info("Processing completed successfully.")
     return 0

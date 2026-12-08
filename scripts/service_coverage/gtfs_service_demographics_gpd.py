@@ -30,6 +30,11 @@ distances and acreage are converted with the CRS's own unit. A CRS that is not p
 is rejected, and one that distorts distances by more than 2% at the feed's location
 (e.g. World Mercator away from the equator) triggers a warning.
 
+Original areas (``area_ac_og``) are measured once from the full projected polygons; any
+the input carries are replaced. The run stops (exit code 1), rather than report a silent
+zero or an inflated total, on a bad count, original area, or covered fraction, or on
+invalid or coverage-losing buffers. A catchment with no demographic polygons is reported.
+
 Inputs:
     - GTFS folder containing: trips.txt, stop_times.txt, routes.txt,
       stops.txt, calendar.txt (and shapes.txt for the ``route_buffer`` method).
@@ -62,7 +67,9 @@ from typing import Any, Final, List, Optional, Tuple
 import geopandas as gpd
 import matplotlib.pyplot as plt
 import networkx as nx
+import numpy as np
 import pandas as pd
+import shapely
 from pyproj import CRS, Proj
 from shapely import STRtree
 from shapely.geometry import LineString, Point
@@ -704,6 +711,424 @@ def build_pedestrian_time_network(
 
 
 # -----------------------------------------------------------------------------
+# VALIDATION: GENERATED GEOMETRY AND AREA-WEIGHTED ALLOCATION
+#
+# Every count is allocated as count * (clipped area / original area). These checks
+# stop a run whose inputs or intermediate geometry would otherwise turn into a
+# silent zero or an inflated total. Finding no demographic polygon inside a
+# service area is reported, not rejected: a route can lie outside the supplied
+# Census geography.
+# -----------------------------------------------------------------------------
+
+
+class AllocationInputError(ValueError):
+    """An input to the area-weighted allocation cannot be trusted.
+
+    Raised for a missing, non-finite, or non-positive original area; a demographic
+    count that is missing, non-numeric, non-finite, or negative; a covered fraction
+    materially outside [0, 1]; or a demographic polygon that cannot carry an area.
+    """
+
+
+class ServiceAreaGeometryError(ValueError):
+    """Generated service-area geometry is invalid or lost coverage it should hold."""
+
+
+#: Column holding each demographic polygon's ORIGINAL (unclipped) area in acres:
+#: the denominator of every covered fraction.
+ORIGINAL_AREA_FIELD: Final[str] = "area_ac_og"
+
+#: ``attrs`` key marking a layer whose ORIGINAL_AREA_FIELD was measured by
+#: :func:`prepare_source_areas`; the value is the WKT of the CRS it was measured in.
+#: pandas carries ``attrs`` through clips, filters, and copies, so the verified
+#: denominators travel with the rows; reading a layer from a file drops the mark.
+_AREA_PREPARED_ATTR: Final[str] = "area_ac_og_prepared_crs"
+
+#: Relative difference within which an input area_ac_og value counts as matching
+#: the area measured from its polygon (used only to report replaced values).
+_AREA_MATCH_RTOL: Final[float] = 1e-6
+
+#: Farthest a covered fraction may fall outside [0, 1] and still be treated as
+#: floating-point noise, and clamped. Overlay noise in GEOS is ~1e-12.
+AREA_FRACTION_TOLERANCE: Final[float] = 1e-6
+
+#: Largest share of a buffer's area the dissolved service area may leave uncovered
+#: before the dissolve counts as having lost coverage.
+COVERAGE_LOSS_TOLERANCE: Final[float] = 1e-6
+
+#: shapely geometry type ids for Polygon and MultiPolygon.
+_POLYGON_TYPE_IDS: Final[tuple[int, int]] = (3, 6)
+
+
+def _row_list(labels: Sequence[Any], limit: int = 5) -> str:
+    """Return up to *limit* row labels for an error message, noting how many more."""
+    shown = ", ".join(str(label) for label in list(labels)[:limit])
+    extra = len(labels) - limit
+    return f"{shown} (+{extra} more)" if extra > 0 else shown
+
+
+def check_polygons(
+    geoms: Any,
+    *,
+    what: str,
+    labels: Optional[Sequence[Any]] = None,
+    error: type[ValueError] = ServiceAreaGeometryError,
+) -> None:
+    """Raise *error* unless every geometry is a valid, non-empty (multi)polygon.
+
+    Args:
+        geoms: Geometries (a GeoSeries, array, or list).
+        what: What the geometries are, for the error message.
+        labels: Row labels for the message; defaults to positions.
+        error: Exception type to raise.
+
+    Raises:
+        ValueError: *error*, naming the rows that are missing or empty, invalid
+            (with the first GEOS reason), or not polygonal.
+    """
+    arr = np.asarray(geoms, dtype=object)
+    names = list(range(len(arr))) if labels is None else list(labels)
+    empty = shapely.is_missing(arr) | shapely.is_empty(arr)
+    invalid = ~empty & ~shapely.is_valid(arr)
+    not_polygonal = ~empty & ~np.isin(shapely.get_type_id(arr), _POLYGON_TYPE_IDS)
+    problems = []
+    for kind, mask in (
+        ("missing or empty", empty),
+        ("invalid", invalid),
+        ("not polygonal", not_polygonal),
+    ):
+        if mask.any():
+            rows = _row_list([names[i] for i in np.flatnonzero(mask)])
+            problems.append(f"{int(mask.sum())} {kind} (rows {rows})")
+    if problems:
+        detail = ""
+        if invalid.any():
+            detail = f"; first invalidity: {shapely.is_valid_reason(arr[invalid][0])}"
+        raise error(f"{what}: {'; '.join(problems)}{detail}.")
+
+
+def check_buffers_cover_sources(
+    buffers: Any,
+    sources: Any,
+    *,
+    what: str,
+    labels: Optional[Sequence[Any]] = None,
+) -> None:
+    """Check each buffer is a valid polygon that contains the feature it was built from.
+
+    Args:
+        buffers: Buffer polygons, position-aligned with *sources*.
+        sources: The stop points or route lines that were buffered.
+        what: What the buffers are, for the error message.
+        labels: Row labels (e.g. stop_ids) for the message.
+
+    Raises:
+        ServiceAreaGeometryError: A buffer is missing, empty, invalid, not
+            polygonal, or does not contain its source feature.
+    """
+    check_polygons(buffers, what=what, labels=labels)
+    names = list(range(len(buffers))) if labels is None else list(labels)
+    uncovered = ~shapely.covers(
+        np.asarray(buffers, dtype=object), np.asarray(sources, dtype=object)
+    )
+    if uncovered.any():
+        rows = _row_list([names[i] for i in np.flatnonzero(uncovered)])
+        raise ServiceAreaGeometryError(
+            f"{what}: {int(uncovered.sum())} buffer(s) do not contain the feature they were "
+            f"built from (rows {rows})."
+        )
+
+
+def _uncovered_area(parts: np.ndarray, dissolved: Any) -> np.ndarray:
+    """Return the area of each of *parts* that lies outside *dissolved*.
+
+    A connected part can lie inside only one piece of the dissolved polygon, so each
+    part is differenced against just the pieces it intersects rather than the whole
+    service area, which keeps network-wide checks fast.
+    """
+    pieces = np.asarray(shapely.get_parts(dissolved), dtype=object)
+    part_idx, piece_idx = STRtree(pieces).query(parts, predicate="intersects")
+    lost = shapely.area(parts).astype(float)  # a part touching no piece is wholly lost
+    hits_per_part = np.bincount(part_idx, minlength=len(parts))
+    single = hits_per_part[part_idx] == 1
+    if single.any():
+        lost[part_idx[single]] = shapely.area(
+            shapely.difference(parts[part_idx[single]], pieces[piece_idx[single]])
+        )
+    for i in np.flatnonzero(hits_per_part > 1):
+        cover = shapely.union_all(pieces[piece_idx[part_idx == i]])
+        lost[i] = shapely.area(shapely.difference(parts[i], cover))
+    return lost
+
+
+def check_dissolve_preserves_coverage(parts: Any, dissolved: Any, *, what: str) -> None:
+    """Check the dissolved service area is a valid polygon covering every part.
+
+    Args:
+        parts: The polygons that were dissolved (already checked to be valid).
+        dissolved: Their dissolved union.
+        what: What was dissolved, for the error message.
+
+    Raises:
+        ServiceAreaGeometryError: The dissolved geometry is missing, empty,
+            invalid, or not polygonal, or leaves more than
+            ``COVERAGE_LOSS_TOLERANCE`` of any part's area uncovered.
+    """
+    check_polygons([dissolved], what=f"{what} (dissolved)")
+    arr = np.asarray(parts, dtype=object)
+    part_area = shapely.area(arr).astype(float)
+    lost = _uncovered_area(arr, dissolved)
+    share = np.divide(lost, part_area, out=np.zeros_like(lost), where=part_area > 0)
+    bad = share > COVERAGE_LOSS_TOLERANCE
+    if bad.any():
+        raise ServiceAreaGeometryError(
+            f"{what}: dissolving lost coverage: {int(bad.sum())} of {len(arr)} part(s) are not "
+            f"fully inside the dissolved service area (largest uncovered share "
+            f"{float(share.max()):.4%})."
+        )
+
+
+def prepare_source_areas(demographics_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Return a copy of the *unclipped* demographics layer with authoritative original areas.
+
+    Call once per run, after the layer is projected into the analysis CRS and before
+    any clip. Every ``area_ac_og`` is measured from the full source polygon in that
+    CRS. A value the input already carries is replaced, never trusted: a layer can
+    arrive with stale ones, such as a source that an earlier
+    gtfs_service_demographics_arcpy run wrote partial areas into (blank outside that
+    run's buffer, and measured in another CRS). The copy is marked so later clips
+    keep these denominators instead of re-measuring clipped pieces.
+
+    Args:
+        demographics_gdf: Demographic polygons, unclipped, in a projected CRS.
+
+    Returns:
+        A copy with ``area_ac_og`` (acres) measured from its own geometry.
+
+    Raises:
+        AllocationInputError: The layer has no CRS, or a polygon is missing,
+            empty, invalid, not polygonal, or has no area.
+    """
+    if demographics_gdf.crs is None:
+        raise AllocationInputError("Demographics layer has no CRS; cannot measure original areas.")
+    check_polygons(
+        demographics_gdf.geometry,
+        what=(
+            "Demographics layer (repair it first, e.g. with shapely.make_valid or ArcGIS "
+            "Repair Geometry)"
+        ),
+        labels=list(demographics_gdf.index),
+        error=AllocationInputError,
+    )
+    prepared = demographics_gdf.copy()
+    computed = prepared.geometry.area * crs_acres_per_square_unit(prepared.crs)
+    no_area = ~(computed > 0)
+    if no_area.any():
+        raise AllocationInputError(
+            f"Demographics layer: {int(no_area.sum())} polygon(s) have no area "
+            f"(rows {_row_list(list(computed.index[no_area]))}); they cannot carry counts."
+        )
+    if ORIGINAL_AREA_FIELD in prepared.columns:
+        existing = pd.to_numeric(prepared[ORIGINAL_AREA_FIELD], errors="coerce").to_numpy(float)
+        stale = ~np.isclose(existing, computed.to_numpy(float), rtol=_AREA_MATCH_RTOL, atol=0.0)
+        if stale.any():
+            logging.warning(
+                "The demographics input already carries '%s'; replaced %d of %d value(s) "
+                "(%d blank) that did not match the area of their own polygon in the "
+                "analysis CRS. Input areas are never trusted: an earlier "
+                "gtfs_service_demographics_arcpy run, for one, writes partial areas into "
+                "its source layer.",
+                ORIGINAL_AREA_FIELD,
+                int(stale.sum()),
+                len(stale),
+                int(np.isnan(existing).sum()),
+            )
+        else:
+            logging.info(
+                "The demographics input's '%s' values match their polygons; recomputed anyway.",
+                ORIGINAL_AREA_FIELD,
+            )
+    prepared[ORIGINAL_AREA_FIELD] = computed
+    prepared.attrs[_AREA_PREPARED_ATTR] = prepared.crs.to_wkt()
+    return prepared
+
+
+def validated_original_areas(frame: pd.DataFrame, *, what: str) -> pd.Series:
+    """Return the original-area denominators, rejecting any that cannot divide.
+
+    Args:
+        frame: Rows carrying ``area_ac_og``.
+        what: The analysis unit, for the error message.
+
+    Returns:
+        ``area_ac_og`` as floats.
+
+    Raises:
+        AllocationInputError: The column is absent, or a value is missing,
+            non-finite, or not positive.
+    """
+    if ORIGINAL_AREA_FIELD not in frame.columns:
+        raise AllocationInputError(f"{what}: no '{ORIGINAL_AREA_FIELD}' column to divide by.")
+    area = pd.to_numeric(frame[ORIGINAL_AREA_FIELD], errors="coerce").astype(float)
+    bad = ~np.isfinite(area.to_numpy()) | (area.to_numpy() <= 0)
+    if bad.any():
+        raise AllocationInputError(
+            f"{what}: {int(bad.sum())} row(s) have a missing, non-finite, or non-positive "
+            f"original area '{ORIGINAL_AREA_FIELD}' (rows {_row_list(list(area.index[bad]))}); "
+            "their covered fractions cannot be computed."
+        )
+    return area
+
+
+def _with_original_areas(demographics_gdf: gpd.GeoDataFrame, *, what: str) -> gpd.GeoDataFrame:
+    """Return *demographics_gdf* carrying verified original areas.
+
+    A layer marked by :func:`prepare_source_areas`, or clipped or filtered from one,
+    keeps its areas: they are full-polygon denominators and must not be re-measured
+    from clipped pieces. They are still checked to be usable and to have been
+    measured in the layer's current CRS. Any other layer is taken to be the
+    unclipped source and prepared here, replacing an ``area_ac_og`` it carries.
+    """
+    marked_crs = demographics_gdf.attrs.get(_AREA_PREPARED_ATTR)
+    if marked_crs is None:
+        return prepare_source_areas(demographics_gdf)
+    if demographics_gdf.crs is None or CRS.from_wkt(marked_crs) != demographics_gdf.crs:
+        raise AllocationInputError(
+            f"{what}: original areas were measured in a different CRS from the one the "
+            "layer is now in. Project the unclipped layer first, then call "
+            "prepare_source_areas."
+        )
+    validated_original_areas(demographics_gdf, what=what)
+    return demographics_gdf
+
+
+def validated_counts(frame: pd.DataFrame, field: str, *, what: str) -> pd.Series:
+    """Return demographic count *field* as floats, rejecting values that are not counts.
+
+    A field missing from the layer altogether is an unavailable dataset and is
+    handled by the caller; a field that is present must hold a usable count on
+    every row it is allocated from.
+
+    Args:
+        frame: Rows to allocate from.
+        field: A column of *frame* holding an additive count.
+        what: The analysis unit, for the error message.
+
+    Returns:
+        The counts as floats.
+
+    Raises:
+        AllocationInputError: A value is missing or blank, non-numeric,
+            non-finite, or negative.
+    """
+    raw = frame[field]
+    numeric = pd.to_numeric(raw, errors="coerce").astype(float)
+    values = numeric.to_numpy()
+    missing = raw.isna().to_numpy()
+    if raw.dtype == object:
+        missing |= raw.astype(str).str.strip().eq("").to_numpy()
+    nonnumeric = ~missing & np.isnan(values)
+    nonfinite = np.isinf(values)
+    negative = np.isfinite(values) & (values < 0)
+    problems = []
+    for kind, mask in (
+        ("missing or blank", missing),
+        ("non-numeric", nonnumeric),
+        ("non-finite", nonfinite),
+        ("negative", negative),
+    ):
+        if mask.any():
+            rows = _row_list(list(numeric.index[mask]))
+            problems.append(f"{int(mask.sum())} {kind} (rows {rows})")
+    if problems:
+        raise AllocationInputError(
+            f"{what}: demographic count '{field}' has {'; '.join(problems)}. Fix the input "
+            "layer; if this dataset was deliberately not supplied, drop the column (or the "
+            "field from SYNTHETIC_FIELDS) so it is reported as unavailable."
+        )
+    return numeric
+
+
+def validated_fractions(fractions: pd.Series, *, what: str) -> pd.Series:
+    """Return covered fractions clamped to [0, 1], rejecting material deviations.
+
+    Only floating-point noise (within ``AREA_FRACTION_TOLERANCE``) is clamped; a
+    larger excursion means the original area does not describe the polygon.
+
+    Args:
+        fractions: Covered area / original area, one per row.
+        what: The analysis unit, for the error message.
+
+    Returns:
+        The fractions, clamped to [0, 1].
+
+    Raises:
+        AllocationInputError: A fraction is non-finite or materially outside [0, 1].
+    """
+    values = fractions.to_numpy(dtype=float)
+    bad = (
+        ~np.isfinite(values)
+        | (values < -AREA_FRACTION_TOLERANCE)
+        | (values > 1.0 + AREA_FRACTION_TOLERANCE)
+    )
+    if bad.any():
+        worst = values[bad]
+        raise AllocationInputError(
+            f"{what}: {int(bad.sum())} covered fraction(s) fall outside [0, 1] "
+            f"(range {np.nanmin(worst):.6g} to {np.nanmax(worst):.6g}; rows "
+            f"{_row_list(list(fractions.index[bad]))}). The original areas do not describe "
+            "these polygons."
+        )
+    return fractions.astype(float).clip(lower=0.0, upper=1.0)
+
+
+def available_synthetic_fields(
+    demographics_gdf: gpd.GeoDataFrame, synthetic_fields: Sequence[str]
+) -> list[str]:
+    """Return the *synthetic_fields* the layer carries, reporting the rest as unavailable.
+
+    A field absent from the layer is a dataset that was not supplied (the census
+    join adds a column only for the tables it was given). It is left out of every
+    output rather than reported as a measured zero.
+
+    Args:
+        demographics_gdf: The demographics layer.
+        synthetic_fields: Requested count fields.
+
+    Returns:
+        The requested fields present on the layer, in request order.
+
+    Raises:
+        AllocationInputError: None of the requested fields is present.
+    """
+    present = [f for f in synthetic_fields if f in demographics_gdf.columns]
+    unavailable = [f for f in synthetic_fields if f not in demographics_gdf.columns]
+    if not present:
+        raise AllocationInputError(
+            "The demographics layer has none of the requested count fields "
+            f"({', '.join(synthetic_fields)}); nothing can be allocated."
+        )
+    if unavailable:
+        logging.warning(
+            "Not in the demographics layer, so unavailable (left out of every output, "
+            "not reported as zero): %s",
+            ", ".join(unavailable),
+        )
+    return present
+
+
+def _report_no_intersection(what: str, *, loud: bool) -> None:
+    """Log that no demographic polygon intersects a service area (not an error)."""
+    logging.log(
+        logging.WARNING if loud else logging.DEBUG,
+        "%s: no demographic polygons intersect it, so its totals are zero. This is "
+        "expected if it lies outside the supplied Census geography; otherwise check the "
+        "buffer distance and that the demographics layer covers the service area.",
+        what,
+    )
+
+
+# -----------------------------------------------------------------------------
 # SERVICE-AREA GEOMETRY BUILDERS
 # -----------------------------------------------------------------------------
 
@@ -957,6 +1382,13 @@ def build_walk_isochrone(
         return None
 
     walkshed = unary_union(pieces).buffer(edge_buffer)
+    check_polygons([walkshed], what="Isochrone walkshed")
+    uncovered = ~shapely.covers(walkshed, np.asarray(pieces, dtype=object))
+    if uncovered.any():
+        raise ServiceAreaGeometryError(
+            f"Isochrone walkshed: {int(uncovered.sum())} of {len(pieces)} reachable "
+            "segment(s) lie outside the buffered walkshed built from them."
+        )
     return gpd.GeoDataFrame(geometry=[walkshed], crs=stop_points_gdf.crs)
 
 
@@ -973,6 +1405,7 @@ def build_service_area_polygon(
     walk_speed_units_per_s: float = 0.0,
     isochrone_edge_buffer_ft: Optional[float] = None,
     isochrone_max_snap_ft: Optional[float] = None,
+    label: str = "Service area",
 ) -> Optional[gpd.GeoDataFrame]:
     """Build a single dissolved service-area polygon for a set of stops.
 
@@ -983,6 +1416,10 @@ def build_service_area_polygon(
     * ``"route_buffer"``: fixed-radius buffer around *route_shapes_gdf*; falls
       back to ``"stop_buffer"`` when no route geometry is supplied.
     * ``"isochrone"``: walk-time walkshed via :func:`build_walk_isochrone`.
+
+    The generated geometry is checked before it is returned: every buffer must be
+    a valid polygon containing the stop or route line it was built from, and the
+    dissolved polygon must be valid and cover every buffer.
 
     Args:
         stop_points_gdf: Stop *point* geometry in the projected CRS.
@@ -998,10 +1435,15 @@ def build_service_area_polygon(
             ``None`` uses ``ISOCHRONE_EDGE_BUFFER_FT``.
         isochrone_max_snap_ft: Farthest a stop may sit from the network (ft);
             ``None`` uses ``ISOCHRONE_MAX_SNAP_FT``.
+        label: Names the analysis unit in geometry-check errors.
 
     Returns:
         A single-row GeoDataFrame with the dissolved service area, or ``None``
         if no geometry could be produced.
+
+    Raises:
+        ServiceAreaGeometryError: A buffer, the walkshed, or the dissolved
+            service area is invalid or lost coverage.
     """
     if method == "isochrone":
         if ped_graph is None:
@@ -1029,7 +1471,19 @@ def build_service_area_polygon(
             buffered = route_shapes_gdf.geometry.buffer(
                 buffer_distance_mi * crs_units_per_mile(route_shapes_gdf.crs)
             )
+            route_labels = (
+                list(route_shapes_gdf["route_short_name"])
+                if "route_short_name" in route_shapes_gdf.columns
+                else None
+            )
+            check_buffers_cover_sources(
+                buffered,
+                route_shapes_gdf.geometry,
+                what=f"{label}: route buffers",
+                labels=route_labels,
+            )
             area = unary_union(list(buffered.values))
+            check_dissolve_preserves_coverage(buffered, area, what=f"{label}: route buffers")
             return gpd.GeoDataFrame(geometry=[area], crs=stop_points_gdf.crs)
 
     # Default / fallback: per-stop buffers, dissolved into one polygon.
@@ -1048,7 +1502,14 @@ def build_service_area_polygon(
         )
     )
     buffered = stop_points_gdf.geometry.buffer(buffer_units)
+    check_buffers_cover_sources(
+        buffered,
+        stop_points_gdf.geometry,
+        what=f"{label}: stop buffers",
+        labels=list(stop_points_gdf["stop_id"]),
+    )
     area = unary_union(list(buffered.values))
+    check_dissolve_preserves_coverage(buffered, area, what=f"{label}: stop buffers")
     return gpd.GeoDataFrame(geometry=[area], crs=stop_points_gdf.crs)
 
 
@@ -1056,54 +1517,75 @@ def clip_and_calculate_synthetic_fields(
     demographics_gdf: gpd.GeoDataFrame,
     buffer_gdf: gpd.GeoDataFrame,
     synthetic_fields: list[str],
+    *,
+    label: Optional[str] = None,
 ) -> gpd.GeoDataFrame:
     """Clip *demographics_gdf* with *buffer_gdf* and compute synthetic totals.
 
     Steps
     -----
-    1.  Ensure an original-area column exists (acres).
-    2.  Clip polygons to the buffer.
-    3.  Compute clipped-area and area-percentage.
-    4.  For each requested field that exists, multiply by area percentage
-        to create ``synthetic_<field>`` columns.
-       * Missing fields are reported once and silently skipped.
+    1.  Take verified original areas (acres). A layer from
+        :func:`prepare_source_areas`, or clipped from one, keeps its full-polygon
+        denominators; any other input is taken to be the unclipped source and its
+        areas are measured here (replacing an ``area_ac_og`` it carries).
+    2.  Clip polygons to the buffer and check the clipped geometry is valid.
+    3.  Compute clipped area and the covered fraction; a fraction materially
+        outside [0, 1] stops the run, and only floating-point noise is clamped.
+    4.  For each requested field that exists, multiply its validated counts by the
+        covered fraction to create ``synthetic_<field>`` columns.
+       * A field absent from the layer is unavailable: reported once and skipped,
+         never filled with zeros.
+       * A present field with a missing, non-numeric, non-finite, or negative
+         count on a clipped row stops the run.
+
+    Args:
+        demographics_gdf: Demographic polygons: the prepared source layer (or
+            rows clipped from it), or an unclipped layer to prepare here.
+        buffer_gdf: Service-area polygon(s) to clip to.
+        synthetic_fields: Count fields to allocate.
+        label: Names the analysis unit in messages. When given, finding no
+            demographic polygon in the service area is logged as a warning (it is
+            not an error); when ``None``, at debug level.
+
+    Returns:
+        The clipped rows with ``area_ac_og``, ``area_ac_cl``, ``area_perc``, and
+        one ``synthetic_<field>`` per present field.
+
+    Raises:
+        AllocationInputError: An original area, count, or covered fraction is
+            unusable.
+        ServiceAreaGeometryError: The clip produced invalid geometry.
     """
-    # ---------------------------------------------------------------
-    # 1. Original area (acres) — if not already present
-    # ---------------------------------------------------------------
-    acres_per_sq_unit = crs_acres_per_square_unit(demographics_gdf.crs)
-    if "area_ac_og" not in demographics_gdf.columns:
-        demographics_gdf["area_ac_og"] = demographics_gdf.geometry.area * acres_per_sq_unit
+    what = label or "Service area"
+    source = _with_original_areas(demographics_gdf, what=what)
+    acres_per_sq_unit = crs_acres_per_square_unit(source.crs)
 
-    # ---------------------------------------------------------------
-    # 2. Clip to buffer
-    # ---------------------------------------------------------------
-    clipped_gdf = gpd.clip(demographics_gdf, buffer_gdf)
+    clipped_gdf = gpd.clip(source, buffer_gdf)
+    if clipped_gdf.empty:
+        _report_no_intersection(what, loud=label is not None)
+    invalid = ~clipped_gdf.geometry.is_valid.to_numpy() & ~clipped_gdf.geometry.is_empty.to_numpy()
+    if invalid.any():
+        raise ServiceAreaGeometryError(
+            f"{what}: clipping produced {int(invalid.sum())} invalid demographic polygon(s) "
+            f"(rows {_row_list(list(clipped_gdf.index[invalid]))})."
+        )
 
-    # ---------------------------------------------------------------
-    # 3. Clipped area + percentage
-    # ---------------------------------------------------------------
+    original = validated_original_areas(clipped_gdf, what=what)
     clipped_gdf["area_ac_cl"] = clipped_gdf.geometry.area * acres_per_sq_unit
-    clipped_gdf["area_perc"] = clipped_gdf["area_ac_cl"] / clipped_gdf["area_ac_og"]
+    clipped_gdf["area_perc"] = validated_fractions(clipped_gdf["area_ac_cl"] / original, what=what)
 
-    # Handle divide-by-zero and NaN without chained-assignment warnings
-    clipped_gdf["area_perc"] = (
-        clipped_gdf["area_perc"].replace([float("inf"), -float("inf")], 0).fillna(0)
-    )
-
-    # ---------------------------------------------------------------
-    # 4. Synthetic fields — skip any that are missing
-    # ---------------------------------------------------------------
     missing = [f for f in synthetic_fields if f not in clipped_gdf.columns]
     if missing:
-        logging.warning("Synthetic field(s) not found and will be skipped: %s", missing)
+        logging.warning(
+            "Not in the demographics layer, so unavailable (skipped, not counted as zero): %s",
+            missing,
+        )
 
     for field in synthetic_fields:
         if field not in clipped_gdf.columns:
-            continue  # silently skip after the single warning above
-
-        numeric = pd.to_numeric(clipped_gdf[field], errors="coerce").fillna(0)
-        clipped_gdf[f"synthetic_{field}"] = clipped_gdf["area_perc"] * numeric
+            continue
+        counts = validated_counts(clipped_gdf, field, what=what)
+        clipped_gdf[f"synthetic_{field}"] = clipped_gdf["area_perc"] * counts
 
     return clipped_gdf
 
@@ -1309,6 +1791,7 @@ def suggest_express_origin_stops(
             buffer_distance_mi=buffer_distance_mi,
             large_buffer_distance_mi=buffer_distance_mi,
             stop_ids_large_buffer=[],
+            label=f"Express-origin advisory, stop {key}",
         )
         if area is None or area.empty:
             jobs_by_stop[key] = 0.0
@@ -1439,6 +1922,7 @@ def do_network_analysis(
         walk_speed_units_per_s=walk_speed_units_per_s,
         isochrone_edge_buffer_ft=isochrone_edge_buffer_ft,
         isochrone_max_snap_ft=isochrone_max_snap_ft,
+        label="Network service area",
     )
     if service_area_gdf is None or service_area_gdf.empty:
         logging.info("Could not build a network service area. Aborting network analysis.")
@@ -1448,6 +1932,7 @@ def do_network_analysis(
         demographics_gdf,
         service_area_gdf,
         synthetic_fields,
+        label="Network service area",
     )
     synthetic_cols = _present_synthetic_cols(clipped_result, synthetic_fields)
     totals = clipped_result[synthetic_cols].sum().round(0)
@@ -1536,6 +2021,11 @@ def express_route_totals(
     origin_ids = {str(s) for s in origin_stop_ids}
     origin_stops = route_stops_gdf[sid.isin(origin_ids)]
     other_stops = route_stops_gdf[~sid.isin(origin_ids)]
+    route_label = (
+        f"Route {route_stops_gdf['route_short_name'].iloc[0]}"
+        if "route_short_name" in route_stops_gdf.columns and not route_stops_gdf.empty
+        else "Express route"
+    )
 
     def _buffer(stops: gpd.GeoDataFrame, radius_mi: float) -> Optional[gpd.GeoDataFrame]:
         if stops.empty:
@@ -1546,6 +2036,7 @@ def express_route_totals(
             buffer_distance_mi=radius_mi,
             large_buffer_distance_mi=radius_mi,
             stop_ids_large_buffer=[],
+            label=route_label,
         )
 
     # Population: drive-shed at the origin stops, walk buffer elsewhere. Dropping
@@ -1561,6 +2052,7 @@ def express_route_totals(
             buffer_distance_mi=walk_buffer_mi,
             large_buffer_distance_mi=origin_buffer_mi,
             stop_ids_large_buffer=sorted(origin_ids),
+            label=route_label,
         )
 
     # Employment: walk buffer only — the non-origin stops, plus the origin stops'
@@ -1584,13 +2076,21 @@ def express_route_totals(
     # catchment that field is counted in — the walk (employment) area for job
     # fields, the population area for everything else — so the exported layer and
     # the route totals are the same numbers.
-    combined_geom = unary_union(list(population_area.geometry) + list(employment_area.geometry))
+    catchment_parts = list(population_area.geometry) + list(employment_area.geometry)
+    combined_geom = unary_union(catchment_parts)
+    check_dissolve_preserves_coverage(
+        catchment_parts, combined_geom, what=f"{route_label}: population and employment catchments"
+    )
     combined_area = gpd.GeoDataFrame(geometry=[combined_geom], crs=population_area.crs)
     combined_clip = clip_and_calculate_synthetic_fields(
-        demographics_gdf, combined_area, synthetic_fields
+        demographics_gdf, combined_area, synthetic_fields, label=route_label
     )
-    combined_clip["aperc_pop"] = _catchment_area_share(combined_clip, population_area)
-    combined_clip["aperc_emp"] = _catchment_area_share(combined_clip, employment_area)
+    combined_clip["aperc_pop"] = _catchment_area_share(
+        combined_clip, population_area, what=f"{route_label} population catchment"
+    )
+    combined_clip["aperc_emp"] = _catchment_area_share(
+        combined_clip, employment_area, what=f"{route_label} employment catchment"
+    )
 
     # Iterate synthetic_fields to preserve the symmetric path's column order. Only
     # fields that materialized are emitted, matching the symmetric path (a field
@@ -1602,23 +2102,31 @@ def express_route_totals(
         if col not in combined_clip.columns:
             continue
         share = combined_clip["aperc_emp" if field in employment else "aperc_pop"]
-        numeric = pd.to_numeric(combined_clip[field], errors="coerce").fillna(0)
-        combined_clip[col] = share * numeric
+        counts = validated_counts(combined_clip, field, what=route_label)
+        combined_clip[col] = share * counts
         route_totals[field] = int(round(float(combined_clip[col].sum())))
     return route_totals, combined_clip
 
 
-def _catchment_area_share(clipped: gpd.GeoDataFrame, catchment: gpd.GeoDataFrame) -> pd.Series:
+def _catchment_area_share(
+    clipped: gpd.GeoDataFrame, catchment: gpd.GeoDataFrame, *, what: str = "Catchment"
+) -> pd.Series:
     """Share of each clipped block's ORIGINAL area (``area_ac_og``) inside *catchment*.
 
     *clipped* rows are blocks already cut to a larger area containing *catchment*,
     so intersecting each piece with *catchment* gives the block's full overlap with
-    it — the same ``area_perc`` a clip to *catchment* alone would produce.
+    it — the same ``area_perc`` a clip to *catchment* alone would produce. The
+    denominator is the area carried through the earlier clip, never the clipped
+    piece's own area.
+
+    Raises:
+        AllocationInputError: An original area is unusable, or a share is
+            materially outside [0, 1].
     """
     geom = unary_union(list(catchment.geometry))
     inside_ac = clipped.geometry.intersection(geom).area * crs_acres_per_square_unit(clipped.crs)
-    share = inside_ac / clipped["area_ac_og"]
-    return share.replace([float("inf"), -float("inf")], 0).fillna(0)
+    original = validated_original_areas(clipped, what=what)
+    return validated_fractions(inside_ac / original, what=what)
 
 
 def do_route_by_route_analysis(
@@ -1798,6 +2306,7 @@ def do_route_by_route_analysis(
                 walk_speed_units_per_s=walk_speed_units_per_s,
                 isochrone_edge_buffer_ft=isochrone_edge_buffer_ft,
                 isochrone_max_snap_ft=isochrone_max_snap_ft,
+                label=f"Route {route_name}",
             )
             if service_area_gdf is None or service_area_gdf.empty:
                 logging.info(
@@ -1806,7 +2315,7 @@ def do_route_by_route_analysis(
                 continue
 
             clipped_result = clip_and_calculate_synthetic_fields(
-                demographics_gdf, service_area_gdf, synthetic_fields
+                demographics_gdf, service_area_gdf, synthetic_fields, label=f"Route {route_name}"
             )
 
             synthetic_cols = _present_synthetic_cols(clipped_result, synthetic_fields)
@@ -1943,13 +2452,14 @@ def do_stop_by_stop_analysis(
             walk_speed_units_per_s=walk_speed_units_per_s,
             isochrone_edge_buffer_ft=isochrone_edge_buffer_ft,
             isochrone_max_snap_ft=isochrone_max_snap_ft,
+            label=f"Stop {stop_id_str}",
         )
         if service_area_gdf is None or service_area_gdf.empty:
             logging.info("Could not build a service area for stop %s - skipping.", stop_id_str)
             continue
 
         clipped_result = clip_and_calculate_synthetic_fields(
-            demographics_gdf, service_area_gdf, synthetic_fields
+            demographics_gdf, service_area_gdf, synthetic_fields, label=f"Stop {stop_id_str}"
         )
         synthetic_cols = _present_synthetic_cols(clipped_result, synthetic_fields)
         totals = clipped_result[synthetic_cols].sum().round(0)
@@ -2559,6 +3069,10 @@ def run(
         )
         demographics_gdf = apply_fips_filter(demographics_gdf, fips_filter)
         demographics_gdf = demographics_gdf.to_crs(epsg=crs_epsg_code)
+        # Original areas are measured once, here, from the full projected polygons
+        # (replacing any the input carried); every clip below keeps them.
+        demographics_gdf = prepare_source_areas(demographics_gdf)
+        synthetic_fields = available_synthetic_fields(demographics_gdf, SYNTHETIC_FIELDS)
 
         # --------------------------------------------------------------
         # 3b) EXPRESS-ORIGIN ADVISORY (optional, non-fatal)
@@ -2604,7 +3118,7 @@ def run(
             express_origin_buffer_distance,
             sorted(express_origin_stop_id_set),
             str(output_directory),
-            SYNTHETIC_FIELDS,
+            synthetic_fields,
         )
         if mode == "route":
             do_route_by_route_analysis(
@@ -2643,6 +3157,10 @@ def run(
     except ServiceSelectionError as exc:
         # A configuration problem, not a crash: report the fix without a traceback.
         logging.error("%s", exc)
+        raise
+    except (AllocationInputError, ServiceAreaGeometryError) as exc:
+        # Bad input data or geometry: the message names what to fix, so no traceback.
+        logging.error("Analysis stopped: %s", exc)
         raise
     except Exception:
         # Re-raise after logging: a swallowed error here exits 0 and looks
