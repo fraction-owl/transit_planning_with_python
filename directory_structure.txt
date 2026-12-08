@@ -106,9 +106,11 @@ transit_planning_with_python/
 │   │   ├── uscensus_tiger_join_arcpy.py
 │   │   └── uscensus_tiger_join_gpd.py
 │   ├── operations_tools/
+│   │   ├── detour_road_closure_screening.py
 │   │   ├── otp_by_route.py
 │   │   ├── otp_by_timepoint_from_avl.py
 │   │   ├── otp_runtime_from_tides.py
+│   │   ├── run_road_closure_pipeline.py
 │   │   ├── runtime_by_route.py
 │   │   └── runtime_workflow.py
 │   ├── ridership_tools/
