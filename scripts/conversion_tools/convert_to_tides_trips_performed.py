@@ -1,7 +1,7 @@
-"""Convert an AVL runtime export into TIDES-compliant trips_performed records.
+"""Convert AVL runtime exports into TIDES-compliant trips_performed records.
 
-This module reads an AVL "Event Runtime Analysis" report (CSV) and produces a
-`trips_performed.csv` file that conforms to the TIDES `trips_performed` schema.
+This module reads an AVL "Event Runtime Analysis" CSV or a folder of CSVs and produces a
+`trips_performed.csv` file using the TIDES `trips_performed` column layout.
 It normalizes common real-world export issues (inconsistent whitespace, AM/PM
 timestamps, mixed null tokens) and applies schema-aligned data quality rules so
 the output can be ingested by downstream validation and analytics pipelines.
@@ -15,8 +15,11 @@ Key behaviors:
   SERVICE_DAY_START_HOUR belongs to the previous date's service day, so
   post-midnight trips keep the operating date. Rows that cannot be dated are
   excluded.
-- Requires `vehicle_id` (as per schema). Rows with missing or unusable vehicle
-  identifiers are excluded and counted in logs.
+- Retains rows with missing vehicle identifiers, leaving vehicle_id blank and
+  reporting counts. Such rows do not satisfy TIDES' required vehicle_id field.
+  REQUIRE_VEHICLE_ID=True raises an error instead of silently dropping rows.
+  Missing actual times remain blank; scheduled times are never substituted as
+  observations, and a missing vehicle does not imply a canceled trip.
 - Extracts `route_id` from the human-readable Route field by taking the token to
   the left of "-" and trimming whitespace (e.g., "301 - Telegraph Rd" -> "301").
 - Preserves the source TripID as `trip_id_scheduled` when it matches the GTFS
@@ -24,6 +27,9 @@ Key behaviors:
   `convert_to_tides_stop_visits.py` applies, so the two outputs join: the TripID
   itself, except that a TripID run by more than one vehicle on a `service_date`
   gets a stable hash of (service_date, TripID, vehicle_id) per vehicle.
+- Accepts a folder as INPUT_CSV: matching CSVs are combined before conversion.
+  Exact rows repeated across files are dropped by default; repeats within the
+  earliest file are retained. Unusable files are skipped with warnings.
 - Reads every input column as text, so identifiers keep leading zeros
   (e.g. "00123") and never pick up a float suffix (e.g. "123.0").
 - Optionally filters to a single Trip Type (e.g., "Revenue"). When enabled, the
@@ -31,7 +37,7 @@ Key behaviors:
 - Maps source Trip Type values into the schema-constrained TIDES `trip_type`
   enumeration (e.g., "Revenue" -> "In service", "Pull-In" -> "Pullin").
 
-The conversion is designed to be deterministic: given the same input file and
+The conversion is designed to be deterministic: given the same input files and
 configuration, the output identifiers and records are stable across runs.
 
 Column names are configured via COLUMN_MAP in the CONFIGURATION section.
@@ -43,6 +49,8 @@ Outputs
 - `trips_performed.csv` (`OUTPUT_FILENAME`, written to `OUTPUT_DIR`) - one TIDES
   `trips_performed` record per retained AVL trip row, with columns in the
   schema-defined order (`TIDES_COLS`).
+- Optional combined input (`COMBINED_INPUT_FILENAME`, folder input only), with
+  source_file provenance. Input and retained row counts are logged.
 
 Typical usage
 -------------
@@ -63,7 +71,21 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 
+# A single CSV or a folder of exports. Keep this setting name for compatibility.
 INPUT_CSV: Path = Path(r"Path\To\Event Runtime Analysis.csv")
+# Folder input only (ignored for a single file).
+INPUT_GLOB: str = "*.csv"
+INPUT_RECURSIVE: bool = False
+# Remove exact rows repeated in a later file; preserve repeats within one file.
+DROP_DUPLICATE_ROWS: bool = True
+# Optional concatenated source export with a source_file column.
+COMBINED_INPUT_FILENAME: str | None = None
+
+# False preserves analytical records even when the vehicle is unknown.
+# True rejects the conversion if any retained row lacks vehicle_id; it does
+# not discard those rows or perform a complete TIDES schema validation.
+REQUIRE_VEHICLE_ID: bool = False
+
 OUTPUT_DIR: Path = Path(r"Path\To\Your\Output_Folder")
 OUTPUT_FILENAME: str = "trips_performed.csv"
 OUTPUT_CSV: Path = OUTPUT_DIR / OUTPUT_FILENAME
@@ -156,11 +178,10 @@ TIDES_COLS: list[str] = [
     "route_type_agency",
 ]
 
-# Required input columns for this converter (excluding optional operator/stops).
+# Required input columns (vehicle, operator and stop fields may be absent).
 REQ_COLS: list[str] = [
     v
     for k in (
-        "vehicle",
         "route",
         "direction",
         "block",
@@ -181,6 +202,98 @@ LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 # =============================================================================
 # HELPERS
 # =============================================================================
+
+
+# Column read_input_folder adds to name the file each row came from.
+SOURCE_FILE_COL: str = "source_file"
+
+
+def read_input_folder(
+    folder: Path,
+    *,
+    pattern: str = "*.csv",
+    recursive: bool = False,
+    drop_duplicates: bool = True,
+    exclude: tuple[Path, ...] = (),
+) -> pd.DataFrame:
+    """Read every CSV in *folder* matching *pattern* into one DataFrame.
+
+    Files are read as text in sorted path order, so the combined rows come out
+    in the same order on every run. A file that cannot be read or lacks any of
+    ``REQ_COLS`` is skipped with a warning. A file whose columns differ from
+    the first file's is kept with a warning; columns it lacks are blank for its
+    rows.
+
+    Args:
+        folder: Folder to search.
+        pattern: Glob pattern for file names, e.g. ``"*.csv"``.
+        recursive: Also search subfolders.
+        drop_duplicates: Drop rows that exactly repeat a row from an earlier
+            file, keeping the earliest file's copy. Repeats within a single
+            file are kept, as they are for single-file input.
+        exclude: Paths to leave out even when they match, such as this
+            script's own output files.
+
+    Returns:
+        The combined rows plus a ``SOURCE_FILE_COL`` column holding each row's
+        path relative to *folder*. Empty when no file was usable.
+    """
+    excluded = {p.resolve() for p in exclude}
+    matches = folder.rglob(pattern) if recursive else folder.glob(pattern)
+    paths = sorted(p for p in matches if p.is_file() and p.resolve() not in excluded)
+    if not paths:
+        logging.warning("No files matching %r in %s.", pattern, folder)
+        return pd.DataFrame()
+
+    frames: list[pd.DataFrame] = []
+    first_cols: set[str] | None = None
+    for p in paths:
+        name = p.relative_to(folder).as_posix()
+        try:
+            frame = pd.read_csv(p, dtype=str, low_memory=False).dropna(how="all")
+        except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as e:
+            logging.warning("Skipped %s: could not read it (%s).", name, e)
+            continue
+        missing = [c for c in REQ_COLS if c not in frame.columns]
+        if missing:
+            logging.warning("Skipped %s: missing required columns %s.", name, missing)
+            continue
+        cols = set(frame.columns)
+        if first_cols is None:
+            first_cols = cols
+        elif cols != first_cols:
+            logging.warning(
+                "%s columns differ from the first file's (missing %s, extra %s); "
+                "columns a file lacks are blank for its rows.",
+                name,
+                sorted(first_cols - cols),
+                sorted(cols - first_cols),
+            )
+        logging.info("Read %d rows from %s", len(frame), name)
+        frames.append(frame.assign(**{SOURCE_FILE_COL: name}))
+
+    if not frames:
+        return pd.DataFrame()
+    combined = pd.concat(frames, ignore_index=True)
+
+    if drop_duplicates and len(frames) > 1:
+        row_cols = [c for c in combined.columns if c != SOURCE_FILE_COL]
+        first_source = combined.groupby(row_cols, dropna=False, sort=False)[
+            SOURCE_FILE_COL
+        ].transform("first")
+        repeat = combined[SOURCE_FILE_COL] != first_source
+        if repeat.any():
+            logging.warning(
+                "Dropped %d rows that repeat a row from an earlier file "
+                "(overlapping exports); kept the earliest file's copy.",
+                int(repeat.sum()),
+            )
+            combined = combined.loc[~repeat].reset_index(drop=True)
+
+    logging.info(
+        "Combined %d of %d matching files: %d rows.", len(frames), len(paths), len(combined)
+    )
+    return combined
 
 
 def normalize_dt_series(series: pd.Series) -> pd.Series:
@@ -342,7 +455,7 @@ def choose_trip_id_performed(
 
 
 def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
-    """Convert an AVL runtime export to TIDES trips_performed.csv."""
+    """Convert runtime rows to the TIDES column layout, preserving unknown vehicles."""
     df = df.dropna(how="all").copy()
 
     missing = [c for c in REQ_COLS if c not in df.columns]
@@ -406,27 +519,41 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
         actual_end_dt = actual_end_dt.loc[~mask_undated]
         best_start_dt = best_start_dt.loc[~mask_undated]
 
-    # vehicle_id is required by schema
-    vehicle_id = normalize_vehicle_id(df[COLUMN_MAP["vehicle"]])
+    if df.empty:
+        logging.warning("No rows remain after dropping rows without a service date.")
+        return pd.DataFrame(columns=TIDES_COLS)
+
+    # Preserve usable observations even when no vehicle assignment is recorded.
+    vehicle_col = COLUMN_MAP["vehicle"]
+    if vehicle_col and vehicle_col in df.columns:
+        vehicle_id = normalize_vehicle_id(df[vehicle_col])
+    else:
+        vehicle_id = pd.Series(pd.NA, index=df.index, dtype="string")
+        logging.warning("Vehicle input column is absent; vehicle_id will be blank.")
     mask_no_vehicle = vehicle_id.isna()
     if mask_no_vehicle.any():
-        n_drop = int(mask_no_vehicle.sum())
-        logging.warning("Dropping %d rows: missing Vehicle / vehicle_id.", n_drop)
-        df = df.loc[~mask_no_vehicle].copy()
-        vehicle_id = vehicle_id.loc[~mask_no_vehicle]
-        sched_start_dt = sched_start_dt.loc[~mask_no_vehicle]
-        sched_end_dt = sched_end_dt.loc[~mask_no_vehicle]
-        actual_start_dt = actual_start_dt.loc[~mask_no_vehicle]
-        actual_end_dt = actual_end_dt.loc[~mask_no_vehicle]
-        best_start_dt = best_start_dt.loc[~mask_no_vehicle]
-
-    if df.empty:
-        logging.warning("No rows remain after dropping missing vehicle_id.")
-        return pd.DataFrame(columns=TIDES_COLS)
+        n_missing = int(mask_no_vehicle.sum())
+        if REQUIRE_VEHICLE_ID:
+            raise ValueError(
+                f"{n_missing} rows lack vehicle_id and REQUIRE_VEHICLE_ID=True. "
+                "Conversion stopped without dropping these rows. Set "
+                "REQUIRE_VEHICLE_ID=False to retain them with blank vehicle IDs."
+            )
+        complete_actual = actual_start_dt.notna() & actual_end_dt.notna()
+        no_actual = actual_start_dt.isna() & actual_end_dt.isna()
+        logging.warning(
+            "Retained %d rows with missing vehicle_id (blank in output): "
+            "%d have both actual timestamps, %d have one, %d have neither. "
+            "These rows do not meet the TIDES required vehicle_id constraint.",
+            n_missing,
+            int((mask_no_vehicle & complete_actual).sum()),
+            int((mask_no_vehicle & ~complete_actual & ~no_actual).sum()),
+            int((mask_no_vehicle & no_actual).sum()),
+        )
 
     out = pd.DataFrame(index=df.index)
 
-    # Required schema fields
+    # Core trip fields
     out["service_date"] = service_date_from_start(best_start_dt, SERVICE_DAY_START_HOUR)
     out["vehicle_id"] = vehicle_id
 
@@ -455,8 +582,9 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
     n_repeat = int(out.duplicated(["service_date", "trip_id_performed"], keep=False).sum())
     if n_repeat:
         logging.warning(
-            "%d rows repeat a service_date, TripID, and vehicle, so they share a "
-            "trip_id_performed (likely duplicate export rows).",
+            "%d rows share (service_date, trip_id_performed). Rows are retained; "
+            "check duplicate exports or ambiguous trip instances before joining. "
+            "An unknown vehicle must not be assumed to match a known vehicle.",
             n_repeat,
         )
 
@@ -519,8 +647,8 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
             n_missing_actual_end,
         )
 
-    # Required field checks per schema (service_date, trip_id_performed, vehicle_id)
-    for req in ("service_date", "trip_id_performed", "vehicle_id"):
+    # Core analytical keys remain mandatory. Missing vehicles are handled above.
+    for req in ("service_date", "trip_id_performed"):
         if out[req].isna().any():
             bad = out.loc[out[req].isna()].head(10)
             raise ValueError(f"Nulls found in required column '{req}'. Sample:\n{bad}")
@@ -558,15 +686,34 @@ def main() -> int:
     if not INPUT_CSV.exists():
         logging.warning(
             "INPUT_CSV path does not exist: %s — update INPUT_CSV in the CONFIGURATION "
-            "section to your actual Event Runtime Analysis export before running.",
+            "section to your actual Event Runtime Analysis export or folder before running.",
             INPUT_CSV,
         )
         logging.info("Completed (no data processed — update INPUT_CSV to proceed).")
         return 1
 
-    # Read as text: type inference would turn TripID "00123" into 123 (or "123.0"
-    # in a column with blanks) and break joins to the stop visit export.
-    df = pd.read_csv(INPUT_CSV, dtype=str, low_memory=False)
+    if INPUT_CSV.is_dir():
+        combined_csv = OUTPUT_DIR / COMBINED_INPUT_FILENAME if COMBINED_INPUT_FILENAME else None
+        combined = read_input_folder(
+            INPUT_CSV,
+            pattern=INPUT_GLOB,
+            recursive=INPUT_RECURSIVE,
+            drop_duplicates=DROP_DUPLICATE_ROWS,
+            exclude=tuple(p for p in (OUTPUT_CSV, combined_csv) if p is not None),
+        )
+        if combined.empty:
+            logging.warning("No usable runtime rows in %s; nothing written.", INPUT_CSV)
+            return 1
+        for source, count in combined.groupby(SOURCE_FILE_COL, sort=False).size().items():
+            logging.info("Rows kept from %s: %d", source, count)
+        if combined_csv is not None:
+            combined_csv.parent.mkdir(parents=True, exist_ok=True)
+            combined.to_csv(combined_csv, index=False)
+            logging.info("Wrote combined input (%d rows) -> %s", len(combined), combined_csv)
+        df = combined.drop(columns=SOURCE_FILE_COL)
+    else:
+        # Read as text to preserve leading zeros in identifiers.
+        df = pd.read_csv(INPUT_CSV, dtype=str, low_memory=False)
     logging.info("Read %d rows, %d columns", len(df), df.shape[1])
 
     out = convert_to_tides(df)
