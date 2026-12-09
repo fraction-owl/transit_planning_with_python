@@ -13,6 +13,16 @@ Inputs:
 Outputs:
     - CSV listing potential stop name typos and similarity scores. The CSV is
       rewritten on every run; a run with no findings writes a header-only CSV.
+    - Separate street_type_mismatches.csv when CHECK_STREET_TYPES is enabled.
+      A correction needs a same-base road within the candidate radius and
+      exactly one recognized type within the larger ambiguity radius. These
+      are review suggestions, not proof that the stop name is wrong.
+      Street types are those in USPS Publication 28, Appendix C1
+      (https://pe.usps.com/text/pub28/28apc_002.htm),
+      plus STREET_TYPE_ALIASES.
+    - A <output stem>_runlog.txt sidecar next to each CSV written, with the
+      run timestamp, a run summary (including the roadway column mapping
+      chosen at the prompts), and the CONFIGURATION block verbatim.
 
 Typical usage:
     Update the paths in the CONFIGURATION section and run from a shell or a
@@ -21,11 +31,14 @@ Typical usage:
 
 from __future__ import annotations
 
+import datetime as _dt  # aliased: notebooks often rebind 'datetime' to the module
 import logging
+import math
 import os
 import re
 import zipfile
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import geopandas as gpd
@@ -60,6 +73,26 @@ SIMILARITY_THRESHOLD = 80  # 0-100, higher number yields fewer results
 BUFFER_DISTANCE_VALUE = 50
 BUFFER_DISTANCE_UNIT = "feet"  # 'feet', 'meters', or 'us survey foot'
 
+# Suffix candidates must be within the candidate radius. Competing variants
+# are checked within the larger ambiguity radius. Both use BUFFER_DISTANCE_UNIT
+# and are independent of the fuzzy check's BUFFER_DISTANCE_VALUE. Suitable
+# values depend on the local road layout.
+CHECK_STREET_TYPES = True
+STREET_TYPE_CANDIDATE_DISTANCE_VALUE = 100
+STREET_TYPE_AMBIGUITY_DISTANCE_VALUE = 200
+STREET_TYPE_OUTPUT_CSV_NAME = "street_type_mismatches.csv"
+
+# Street types come from the USPS list below the CONFIGURATION section
+# (Publication 28, Appendix C1, Street Suffix Abbreviations:
+# https://pe.usps.com/text/pub28/28apc_002.htm).
+# Add local spellings here as lower-case spelling -> USPS standard
+# abbreviation; they take precedence over the USPS list. Map a spelling to ""
+# to stop recognizing it. Unrecognized types are not proposed as corrections.
+# These aliases do not change the existing fuzzy typo check's normalization.
+STREET_TYPE_ALIASES = {
+    "la": "LN",  # Local stop-name abbreviation, e.g. WILTSHIRE LA.
+}
+
 # Roadway Shapefile Column Configuration
 REQUIRED_COLUMNS_ROADWAY = [
     "RW_PREFIX",
@@ -79,7 +112,228 @@ DESCRIPTIONS_ROADWAY = {
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 
+# When True, a failed run-log write makes the script exit with code 1 so the
+# analyst is never left with an output that lacks a matching configuration
+# record. Set to False only when writing to a location where a sidecar file
+# cannot be created (e.g. a read-only share).
+REQUIRE_RUN_LOG: bool = True
+
 # === END CONFIG ===
+
+# =============================================================================
+# REFERENCE DATA
+# =============================================================================
+
+# Street suffixes from USPS Publication 28, Appendix C1, Street Suffix
+# Abbreviations: https://pe.usps.com/text/pub28/28apc_002.htm
+# Postal Service standard abbreviation -> the primary suffix name(s) and the
+# commonly used spellings the table lists. Where two primary names share a
+# standard (PARK and PARKS), their spellings are merged.
+USPS_STREET_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "ALY": ("ALLEY", "ALLEE", "ALLY", "ALY"),
+    "ANX": ("ANEX", "ANNEX", "ANNX", "ANX"),
+    "ARC": ("ARCADE", "ARC"),
+    "AVE": ("AVENUE", "AV", "AVE", "AVEN", "AVENU", "AVN", "AVNUE"),
+    "BYU": ("BAYOU", "BAYOO"),
+    "BCH": ("BEACH", "BCH"),
+    "BND": ("BEND", "BND"),
+    "BLF": ("BLUFF", "BLF", "BLUF"),
+    "BLFS": ("BLUFFS",),
+    "BTM": ("BOTTOM", "BOT", "BTM", "BOTTM"),
+    "BLVD": ("BOULEVARD", "BLVD", "BOUL", "BOULV"),
+    "BR": ("BRANCH", "BR", "BRNCH"),
+    "BRG": ("BRIDGE", "BRDGE", "BRG"),
+    "BRK": ("BROOK", "BRK"),
+    "BRKS": ("BROOKS",),
+    "BG": ("BURG",),
+    "BGS": ("BURGS",),
+    "BYP": ("BYPASS", "BYP", "BYPA", "BYPAS", "BYPS"),
+    "CP": ("CAMP", "CP", "CMP"),
+    "CYN": ("CANYON", "CANYN", "CNYN"),
+    "CPE": ("CAPE", "CPE"),
+    "CSWY": ("CAUSEWAY", "CAUSWA", "CSWY"),
+    "CTR": ("CENTER", "CEN", "CENT", "CENTR", "CENTRE", "CNTER", "CNTR", "CTR"),
+    "CTRS": ("CENTERS",),
+    "CIR": ("CIRCLE", "CIR", "CIRC", "CIRCL", "CRCL", "CRCLE"),
+    "CIRS": ("CIRCLES",),
+    "CLF": ("CLIFF", "CLF"),
+    "CLFS": ("CLIFFS", "CLFS"),
+    "CLB": ("CLUB", "CLB"),
+    "CMN": ("COMMON",),
+    "CMNS": ("COMMONS",),
+    "COR": ("CORNER", "COR"),
+    "CORS": ("CORNERS", "CORS"),
+    "CRSE": ("COURSE", "CRSE"),
+    "CT": ("COURT", "CT"),
+    "CTS": ("COURTS", "CTS"),
+    "CV": ("COVE", "CV"),
+    "CVS": ("COVES",),
+    "CRK": ("CREEK", "CRK"),
+    "CRES": ("CRESCENT", "CRES", "CRSENT", "CRSNT"),
+    "CRST": ("CREST",),
+    "XING": ("CROSSING", "CRSSNG", "XING"),
+    "XRD": ("CROSSROAD",),
+    "XRDS": ("CROSSROADS",),
+    "CURV": ("CURVE",),
+    "DL": ("DALE", "DL"),
+    "DM": ("DAM", "DM"),
+    "DV": ("DIVIDE", "DIV", "DV", "DVD"),
+    "DR": ("DRIVE", "DR", "DRIV", "DRV"),
+    "DRS": ("DRIVES",),
+    "EST": ("ESTATE", "EST"),
+    "ESTS": ("ESTATES", "ESTS"),
+    "EXPY": ("EXPRESSWAY", "EXP", "EXPR", "EXPRESS", "EXPW", "EXPY"),
+    "EXT": ("EXTENSION", "EXT", "EXTN", "EXTNSN"),
+    "EXTS": ("EXTENSIONS", "EXTS"),
+    "FALL": ("FALL",),
+    "FLS": ("FALLS", "FLS"),
+    "FRY": ("FERRY", "FRRY", "FRY"),
+    "FLD": ("FIELD", "FLD"),
+    "FLDS": ("FIELDS", "FLDS"),
+    "FLT": ("FLAT", "FLT"),
+    "FLTS": ("FLATS", "FLTS"),
+    "FRD": ("FORD", "FRD"),
+    "FRDS": ("FORDS",),
+    "FRST": ("FOREST", "FORESTS", "FRST"),
+    "FRG": ("FORGE", "FORG", "FRG"),
+    "FRGS": ("FORGES",),
+    "FRK": ("FORK", "FRK"),
+    "FRKS": ("FORKS", "FRKS"),
+    "FT": ("FORT", "FRT", "FT"),
+    "FWY": ("FREEWAY", "FREEWY", "FRWAY", "FRWY", "FWY"),
+    "GDN": ("GARDEN", "GARDN", "GRDEN", "GRDN"),
+    "GDNS": ("GARDENS", "GDNS", "GRDNS"),
+    "GTWY": ("GATEWAY", "GATEWY", "GATWAY", "GTWAY", "GTWY"),
+    "GLN": ("GLEN", "GLN"),
+    "GLNS": ("GLENS",),
+    "GRN": ("GREEN", "GRN"),
+    "GRNS": ("GREENS",),
+    "GRV": ("GROVE", "GROV", "GRV"),
+    "GRVS": ("GROVES",),
+    "HBR": ("HARBOR", "HARB", "HARBR", "HBR", "HRBOR"),
+    "HBRS": ("HARBORS",),
+    "HVN": ("HAVEN", "HVN"),
+    "HTS": ("HEIGHTS", "HT", "HTS"),
+    "HWY": ("HIGHWAY", "HIGHWY", "HIWAY", "HIWY", "HWAY", "HWY"),
+    "HL": ("HILL", "HL"),
+    "HLS": ("HILLS", "HLS"),
+    "HOLW": ("HOLLOW", "HLLW", "HOLLOWS", "HOLW", "HOLWS"),
+    "INLT": ("INLET", "INLT"),
+    "IS": ("ISLAND", "IS", "ISLND"),
+    "ISS": ("ISLANDS", "ISLNDS", "ISS"),
+    "ISLE": ("ISLE", "ISLES"),
+    "JCT": ("JUNCTION", "JCT", "JCTION", "JCTN", "JUNCTN", "JUNCTON"),
+    "JCTS": ("JUNCTIONS", "JCTNS", "JCTS"),
+    "KY": ("KEY", "KY"),
+    "KYS": ("KEYS", "KYS"),
+    "KNL": ("KNOLL", "KNL", "KNOL"),
+    "KNLS": ("KNOLLS", "KNLS"),
+    "LK": ("LAKE", "LK"),
+    "LKS": ("LAKES", "LKS"),
+    "LAND": ("LAND",),
+    "LNDG": ("LANDING", "LNDG", "LNDNG"),
+    "LN": ("LANE", "LN"),
+    "LGT": ("LIGHT", "LGT"),
+    "LGTS": ("LIGHTS",),
+    "LF": ("LOAF", "LF"),
+    "LCK": ("LOCK", "LCK"),
+    "LCKS": ("LOCKS", "LCKS"),
+    "LDG": ("LODGE", "LDG", "LDGE", "LODG"),
+    "LOOP": ("LOOP", "LOOPS"),
+    "MALL": ("MALL",),
+    "MNR": ("MANOR", "MNR"),
+    "MNRS": ("MANORS", "MNRS"),
+    "MDW": ("MEADOW",),
+    "MDWS": ("MEADOWS", "MDW", "MDWS", "MEDOWS"),
+    "MEWS": ("MEWS",),
+    "ML": ("MILL",),
+    "MLS": ("MILLS",),
+    "MSN": ("MISSION", "MISSN", "MSSN"),
+    "MTWY": ("MOTORWAY",),
+    "MT": ("MOUNT", "MNT", "MT"),
+    "MTN": ("MOUNTAIN", "MNTAIN", "MNTN", "MOUNTIN", "MTIN", "MTN"),
+    "MTNS": ("MOUNTAINS", "MNTNS"),
+    "NCK": ("NECK", "NCK"),
+    "ORCH": ("ORCHARD", "ORCH", "ORCHRD"),
+    "OVAL": ("OVAL", "OVL"),
+    "OPAS": ("OVERPASS",),
+    "PARK": ("PARK", "PRK", "PARKS"),
+    "PKWY": ("PARKWAY", "PARKWY", "PKWAY", "PKWY", "PKY", "PARKWAYS", "PKWYS"),
+    "PASS": ("PASS",),
+    "PSGE": ("PASSAGE",),
+    "PATH": ("PATH", "PATHS"),
+    "PIKE": ("PIKE", "PIKES"),
+    "PNE": ("PINE",),
+    "PNES": ("PINES", "PNES"),
+    "PL": ("PLACE", "PL"),
+    "PLN": ("PLAIN", "PLN"),
+    "PLNS": ("PLAINS", "PLNS"),
+    "PLZ": ("PLAZA", "PLZ", "PLZA"),
+    "PT": ("POINT", "PT"),
+    "PTS": ("POINTS", "PTS"),
+    "PRT": ("PORT", "PRT"),
+    "PRTS": ("PORTS", "PRTS"),
+    "PR": ("PRAIRIE", "PR", "PRR"),
+    "RADL": ("RADIAL", "RAD", "RADIEL", "RADL"),
+    "RAMP": ("RAMP",),
+    "RNCH": ("RANCH", "RANCHES", "RNCH", "RNCHS"),
+    "RPD": ("RAPID", "RPD"),
+    "RPDS": ("RAPIDS", "RPDS"),
+    "RST": ("REST", "RST"),
+    "RDG": ("RIDGE", "RDG", "RDGE"),
+    "RDGS": ("RIDGES", "RDGS"),
+    "RIV": ("RIVER", "RIV", "RVR", "RIVR"),
+    "RD": ("ROAD", "RD"),
+    "RDS": ("ROADS", "RDS"),
+    "RTE": ("ROUTE",),
+    "ROW": ("ROW",),
+    "RUE": ("RUE",),
+    "RUN": ("RUN",),
+    "SHL": ("SHOAL", "SHL"),
+    "SHLS": ("SHOALS", "SHLS"),
+    "SHR": ("SHORE", "SHOAR", "SHR"),
+    "SHRS": ("SHORES", "SHOARS", "SHRS"),
+    "SKWY": ("SKYWAY",),
+    "SPG": ("SPRING", "SPG", "SPNG", "SPRNG"),
+    "SPGS": ("SPRINGS", "SPGS", "SPNGS", "SPRNGS"),
+    "SPUR": ("SPUR", "SPURS"),
+    "SQ": ("SQUARE", "SQ", "SQR", "SQRE", "SQU"),
+    "SQS": ("SQUARES", "SQRS"),
+    "STA": ("STATION", "STA", "STATN", "STN"),
+    "STRA": ("STRAVENUE", "STRA", "STRAV", "STRAVEN", "STRAVN", "STRVN", "STRVNUE"),
+    "STRM": ("STREAM", "STREME", "STRM"),
+    "ST": ("STREET", "STRT", "ST", "STR"),
+    "STS": ("STREETS",),
+    "SMT": ("SUMMIT", "SMT", "SUMIT", "SUMITT"),
+    "TER": ("TERRACE", "TER", "TERR"),
+    "TRWY": ("THROUGHWAY",),
+    "TRCE": ("TRACE", "TRACES", "TRCE"),
+    "TRAK": ("TRACK", "TRACKS", "TRAK", "TRK", "TRKS"),
+    "TRFY": ("TRAFFICWAY",),
+    "TRL": ("TRAIL", "TRAILS", "TRL", "TRLS"),
+    "TRLR": ("TRAILER", "TRLR", "TRLRS"),
+    "TUNL": ("TUNNEL", "TUNEL", "TUNL", "TUNLS", "TUNNELS", "TUNNL"),
+    "TPKE": ("TURNPIKE", "TRNPK", "TURNPK"),
+    "UPAS": ("UNDERPASS",),
+    "UN": ("UNION", "UN"),
+    "UNS": ("UNIONS",),
+    "VLY": ("VALLEY", "VALLY", "VLLY", "VLY"),
+    "VLYS": ("VALLEYS", "VLYS"),
+    "VIA": ("VIADUCT", "VDCT", "VIA", "VIADCT"),
+    "VW": ("VIEW", "VW"),
+    "VWS": ("VIEWS", "VWS"),
+    "VLG": ("VILLAGE", "VILL", "VILLAG", "VILLG", "VILLIAGE", "VLG"),
+    "VLGS": ("VILLAGES", "VLGS"),
+    "VL": ("VILLE", "VL"),
+    "VIS": ("VISTA", "VIS", "VIST", "VST", "VSTA"),
+    "WALK": ("WALK", "WALKS"),
+    "WALL": ("WALL",),
+    "WAY": ("WAY", "WY"),
+    "WAYS": ("WAYS",),
+    "WL": ("WELL",),
+    "WLS": ("WELLS", "WLS"),
+}
+
 
 # =============================================================================
 # FUNCTIONS
@@ -472,6 +726,193 @@ def extract_street_names(stop_name: str, modifiers: Set[str]) -> List[str]:
     return [normalize_street_name(street, modifiers) for street in streets if street]
 
 
+def build_street_type_lookup(local_aliases: Mapping[str, str]) -> Dict[str, str]:
+    """Map each recognized street-type spelling to its USPS standard abbreviation.
+
+    Combines :data:`USPS_STREET_SUFFIXES` with *local_aliases*. Each standard
+    abbreviation maps to itself ahead of any other listing: Publication 28
+    lists MDW, the standard for MEADOW, as a common spelling of MEADOWS.
+    Local aliases take precedence over both; one mapped to ``""`` stops that
+    spelling from being recognized.
+
+    Args:
+        local_aliases: Lower-case spelling -> standard abbreviation, such as
+            STREET_TYPE_ALIASES.
+
+    Returns:
+        Lower-case spelling -> upper-case standard abbreviation.
+    """
+    lookup: Dict[str, str] = {}
+    for standard, spellings in USPS_STREET_SUFFIXES.items():
+        for spelling in spellings:
+            lookup.setdefault(spelling.lower(), standard)
+    lookup.update({standard.lower(): standard for standard in USPS_STREET_SUFFIXES})
+    lookup.update({k.strip().lower(): v.strip().upper() for k, v in local_aliases.items()})
+    return lookup
+
+
+def parse_street_type(
+    name: str, street_types: Optional[Mapping[str, str]] = None
+) -> tuple[str, str]:
+    """Return a normalized base (including direction) and canonical street type.
+
+    Recognize a type only at the end, optionally before a trailing direction.
+    This preserves 'St Johns' and 'Old Court Rd'. A one-word name such as
+    'Broadway' or 'Court' has no inferred type. Unknown types remain in the
+    base and return an empty type; extend STREET_TYPE_ALIASES to recognize them.
+
+    Args:
+        name: A road name or one street from a stop name.
+        street_types: Output of :func:`build_street_type_lookup`. Defaults to
+            the USPS list plus STREET_TYPE_ALIASES; pass a prebuilt lookup
+            when parsing many names.
+
+    Returns:
+        ``(base, street type)``; the type is ``""`` when none is recognized.
+    """
+    if street_types is None:
+        street_types = build_street_type_lookup(STREET_TYPE_ALIASES)
+    words = normalize_street_name(name, set()).split()
+    if not words:
+        return "", ""
+    directions = {"n", "s", "e", "w", "ne", "nw", "se", "sw", "nb", "sb", "eb", "wb"}
+    directions.update(
+        {
+            "north",
+            "south",
+            "east",
+            "west",
+            "northeast",
+            "northwest",
+            "southeast",
+            "southwest",
+            "northbound",
+            "southbound",
+            "eastbound",
+            "westbound",
+        }
+    )
+    position = len(words) - 1
+    if words[position] in directions:
+        position -= 1
+    if position < 1:
+        return " ".join(words), ""
+    street_type = street_types.get(words[position], "")
+    if street_type:
+        del words[position]
+    return " ".join(words), street_type
+
+
+def process_street_type_mismatches(
+    stops_gdf: gpd.GeoDataFrame,
+    roadways_gdf: gpd.GeoDataFrame,
+    candidate_distance: float,
+    ambiguity_distance: float,
+) -> pd.DataFrame:
+    """Flag unique nearby type conflicts using two inclusive distance limits.
+
+    Distances use the layers' common projected CRS units. Both layers must
+    have their original point/line geometry active. A candidate must lie
+    within candidate_distance. All same-base road features within the larger
+    ambiguity_distance must have one recognized type, different from the
+    stop's type. A missing type on a same-base road also suppresses a finding.
+
+    Names come from FULLNAME. Base matching is exact after punctuation/case
+    normalization, with directional words preserved. Multiple segments or
+    equivalent type spellings count as one variant. Unknown types and missing
+    stop types are skipped. This check is independent of fuzzy similarity.
+    """
+    columns = [
+        "stop_id",
+        "stop_name",
+        "street_in_stop_name",
+        "issue_type",
+        "street_base",
+        "stop_street_type",
+        "road_street_type",
+        "candidate_road_name",
+        "candidate_distance",
+        "distance_unit",
+        "candidate_radius",
+        "ambiguity_radius",
+    ]
+    if (
+        not math.isfinite(candidate_distance)
+        or not math.isfinite(ambiguity_distance)
+        or candidate_distance <= 0
+        or ambiguity_distance < candidate_distance
+    ):
+        raise ValueError("Require finite radii with 0 < candidate_distance <= ambiguity_distance.")
+    if (
+        stops_gdf.crs is None
+        or roadways_gdf.crs is None
+        or stops_gdf.crs != roadways_gdf.crs
+        or not stops_gdf.crs.is_projected
+    ):
+        raise ValueError("Street-type checks require matching projected CRSs.")
+    if not stops_gdf.geometry.geom_type.eq("Point").all():
+        raise ValueError("Street-type checks require original stop point geometries.")
+
+    street_types = build_street_type_lookup(STREET_TYPE_ALIASES)
+    parsed_roads = [parse_street_type(name, street_types) for name in roadways_gdf["FULLNAME"]]
+    road_index = roadways_gdf.sindex
+    unit = stops_gdf.crs.axis_info[0].unit_name
+    findings = []
+    for _, stop in stops_gdf.iterrows():
+        point = stop.geometry
+        if point is None or point.is_empty:
+            continue
+        radius = ambiguity_distance
+        positions = list(
+            road_index.intersection(
+                (point.x - radius, point.y - radius, point.x + radius, point.y + radius)
+            )
+        )
+        nearby = []
+        for position in positions:
+            road = roadways_gdf.iloc[position]
+            distance = point.distance(road.geometry)
+            if distance <= ambiguity_distance:
+                base, street_type = parsed_roads[position]
+                nearby.append((base, street_type, str(road["FULLNAME"]), distance))
+
+        # An empty modifier set preserves types while reusing the existing
+        # intersection-name splitting rules. Compare each named street alone.
+        for street in extract_street_names(stop["stop_name"], set()):
+            base, stop_type = parse_street_type(street, street_types)
+            if not base or not stop_type:
+                continue
+            same_base = [road for road in nearby if road[0] == base]
+            types = {road[1] for road in same_base}
+            if len(types) != 1 or "" in types or stop_type in types:
+                continue
+            candidates = [road for road in same_base if road[3] <= candidate_distance]
+            if not candidates:
+                continue
+            # One finding per named street; report the closest supporting
+            # segment, with a deterministic name tie-breaker.
+            candidate = min(candidates, key=lambda road: (road[3], road[2]))
+            findings.append(
+                {
+                    "stop_id": stop["stop_id"],
+                    "stop_name": stop["stop_name"],
+                    "street_in_stop_name": street,
+                    "issue_type": "street_type_mismatch",
+                    "street_base": base,
+                    "stop_street_type": stop_type,
+                    "road_street_type": candidate[1],
+                    "candidate_road_name": candidate[2],
+                    "candidate_distance": candidate[3],
+                    "distance_unit": unit,
+                    "candidate_radius": candidate_distance,
+                    "ambiguity_radius": ambiguity_distance,
+                }
+            )
+    return (
+        pd.DataFrame(findings, columns=pd.Index(columns)).drop_duplicates().reset_index(drop=True)
+    )
+
+
 def compare_stop_to_roads(
     stop_id: str,
     stop_name: str,
@@ -736,6 +1177,126 @@ def load_gtfs_data(
             archive.close()
 
 
+# -----------------------------------------------------------------------------
+# RUN LOG
+# -----------------------------------------------------------------------------
+
+
+def resolve_source_file() -> Path | None:
+    """Best-effort path to this script's source (``None`` in notebooks)."""
+    try:
+        return Path(__file__).resolve()
+    except NameError:
+        return None
+
+
+# Canonical version lives in utils/run_log.py — keep this copy in sync.
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def run_log_path(output_file: Path) -> Path:
+    """Return the run-log sidecar path for *output_file* (same folder and stem)."""
+    return output_file.with_name(f"{output_file.stem}_runlog.txt")
+
+
+def write_run_log(output_file: Path, summary_lines: list[str]) -> bool:
+    """Write the run-log sidecar for *output_file*.
+
+    The log records the run timestamp, the source script, *summary_lines*, and
+    the CONFIGURATION block verbatim, so it cannot drift from the settings that
+    produced the output.
+
+    Args:
+        output_file: A CSV this run wrote.
+        summary_lines: What the run read and wrote. Includes the roadway
+            column mapping, which can come from prompts rather than the
+            CONFIGURATION block.
+
+    Returns:
+        ``True`` if the log was written, ``False`` otherwise.
+    """
+    log_path = run_log_path(output_file)
+
+    source_file = resolve_source_file()
+    if source_file is None:
+        config_text = "(config block unavailable: interactive session, no __file__ on disk)"
+        source_display = "<interactive>"
+    else:
+        try:
+            config_text = extract_config_block(source_file)
+        except (OSError, ValueError) as exc:
+            logging.error("Could not extract config block for run log: %s", exc)
+            return False
+        source_display = str(source_file)
+
+    lines: list[str] = [
+        "=" * 72,
+        "STOP VS ROADNAME CHECKER RUN LOG",
+        "=" * 72,
+        f"Run timestamp: {_dt.datetime.now().isoformat(timespec='seconds')}",
+        f"Output file:   {output_file}",
+        f"Source script: {source_display}",
+        "",
+        "-" * 72,
+        "RUN SUMMARY",
+        "-" * 72,
+        *summary_lines,
+        "",
+        "-" * 72,
+        "CONFIGURATION (verbatim from source)",
+        "-" * 72,
+        config_text,
+        "=" * 72,
+    ]
+    try:
+        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as exc:
+        logging.error("Error writing run log: %s", exc)
+        return False
+    logging.info("Run log saved to '%s'.", log_path)
+    return True
+
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -815,6 +1376,35 @@ def main() -> int:
         get_crs_unit(TARGET_CRS),
     )
 
+    # For the run logs: the column mapping can come from prompts, which the
+    # CONFIGURATION block does not record.
+    outputs: List[str] = []
+    summary = [
+        f"Stops loaded: {len(stops_gdf)}",
+        "Roadway column mapping: "
+        + ", ".join(f"{expected} -> {actual}" for expected, actual in column_mapping.items()),
+    ]
+
+    # Run on original points before creating buffers for the fuzzy check.
+    # A disabled check leaves any earlier suffix report untouched.
+    if not CHECK_STREET_TYPES:
+        summary.append("Street-type check: disabled")
+    else:
+        candidate_distance = convert_buffer_distance(
+            STREET_TYPE_CANDIDATE_DISTANCE_VALUE, BUFFER_DISTANCE_UNIT, TARGET_CRS
+        )
+        ambiguity_distance = convert_buffer_distance(
+            STREET_TYPE_AMBIGUITY_DISTANCE_VALUE, BUFFER_DISTANCE_UNIT, TARGET_CRS
+        )
+        suffix_df = process_street_type_mismatches(
+            stops_gdf, roadways_gdf, candidate_distance, ambiguity_distance
+        )
+        suffix_path = os.path.join(OUTPUT_DIR, STREET_TYPE_OUTPUT_CSV_NAME)
+        suffix_df.to_csv(suffix_path, index=False)
+        logging.info("%d street-type mismatches saved to %s", len(suffix_df), suffix_path)
+        outputs.append(suffix_path)
+        summary.append(f"Street-type mismatches: {len(suffix_df)}")
+
     # 9. Buffer stops, spatial-join with roadways
     stops_buffered = create_buffered_stops(stops_gdf, buffer_distance)
     join_gdf = spatial_join_stops_roadways(stops_buffered, roadways_gdf)
@@ -846,6 +1436,20 @@ def main() -> int:
         logging.info("No potential typos found; wrote header-only CSV to %s", out_path)
     else:
         logging.info("%d potential typos saved to %s", len(typos_df), out_path)
+    outputs.append(out_path)
+    summary.append(f"Potential typos: {len(typos_df)}")
+
+    # 12. Sidecar run log next to each CSV written — required by default so
+    #     outputs are always traceable.
+    summary += ["Outputs written:", *(f"  {path}" for path in outputs)]
+    for path in outputs:
+        if not write_run_log(Path(path), summary) and REQUIRE_RUN_LOG:
+            logging.error(
+                "Run log could not be written. Set REQUIRE_RUN_LOG = False to "
+                "suppress this error when a sidecar file is genuinely impossible."
+            )
+            return 1
+
     logging.info("Script completed successfully.")
     return 0
 
