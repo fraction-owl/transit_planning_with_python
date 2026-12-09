@@ -51,10 +51,10 @@ def test_write_run_log_creates_file(tmp_path: Path) -> None:
     output_file = tmp_path / "output.xlsx"
     log_path = tmp_path / "output_runlog.txt"
 
-    fake_source = "# === BEGIN CONFIG ===\nKEY = 1\n# === END CONFIG ===\n"
+    fake_block = "KEY = 1"
     with patch(
-        "data_request_by_stop_processor._resolve_script_source",
-        return_value=(fake_source, "<test>"),
+        "data_request_by_stop_processor._resolve_config_block",
+        return_value=(fake_block, "<test>"),
     ):
         result = target.write_run_log(output_file)
 
@@ -70,11 +70,11 @@ def test_write_run_log_returns_false_on_io_error(tmp_path: Path) -> None:
     """write_run_log returns False (and logs) when the file cannot be written."""
     output_file = tmp_path / "output.xlsx"
 
-    fake_source = "# === BEGIN CONFIG ===\nK=1\n# === END CONFIG ===\n"
+    fake_block = "K=1"
     with (
         patch(
-            "data_request_by_stop_processor._resolve_script_source",
-            return_value=(fake_source, "<test>"),
+            "data_request_by_stop_processor._resolve_config_block",
+            return_value=(fake_block, "<test>"),
         ),
         patch("pathlib.Path.write_text", side_effect=OSError("disk full")),
     ):
@@ -86,10 +86,10 @@ def test_write_run_log_returns_false_on_io_error(tmp_path: Path) -> None:
 def test_write_run_log_omits_snapshot_when_no_stop_ids_file(tmp_path: Path) -> None:
     """No STOP_IDS_FILE SNAPSHOT section when stop_ids_file is not given."""
     output_file = tmp_path / "output.xlsx"
-    fake_source = "# === BEGIN CONFIG ===\nKEY = 1\n# === END CONFIG ===\n"
+    fake_block = "KEY = 1"
     with patch(
-        "data_request_by_stop_processor._resolve_script_source",
-        return_value=(fake_source, "<test>"),
+        "data_request_by_stop_processor._resolve_config_block",
+        return_value=(fake_block, "<test>"),
     ):
         target.write_run_log(output_file)
 
@@ -104,13 +104,13 @@ def test_write_run_log_includes_stop_ids_file_snapshot(tmp_path: Path) -> None:
     stop_ids_file.write_text("1001\n3003\n", encoding="utf-8")
     expected_hash = hashlib.sha256(stop_ids_file.read_bytes()).hexdigest()
 
-    fake_source = "# === BEGIN CONFIG ===\nKEY = 1\n# === END CONFIG ===\n"
+    fake_block = "KEY = 1"
     with patch(
-        "data_request_by_stop_processor._resolve_script_source",
-        return_value=(fake_source, "<test>"),
+        "data_request_by_stop_processor._resolve_config_block",
+        return_value=(fake_block, "<test>"),
     ):
         result = target.write_run_log(
-            output_file, stop_ids_file=stop_ids_file, effective_stop_ids=[1001, 3003]
+            output_file, stop_ids_file=stop_ids_file, effective_stop_ids=["1001", "3003"]
         )
 
     assert result is True
@@ -126,10 +126,10 @@ def test_write_run_log_snapshot_handles_unreadable_file(tmp_path: Path) -> None:
     output_file = tmp_path / "output.xlsx"
     missing_file = tmp_path / "does_not_exist.txt"
 
-    fake_source = "# === BEGIN CONFIG ===\nKEY = 1\n# === END CONFIG ===\n"
+    fake_block = "KEY = 1"
     with patch(
-        "data_request_by_stop_processor._resolve_script_source",
-        return_value=(fake_source, "<test>"),
+        "data_request_by_stop_processor._resolve_config_block",
+        return_value=(fake_block, "<test>"),
     ):
         result = target.write_run_log(
             output_file, stop_ids_file=missing_file, effective_stop_ids=[1001]
@@ -140,7 +140,7 @@ def test_write_run_log_snapshot_handles_unreadable_file(tmp_path: Path) -> None:
     assert "<unreadable at log time>" in content
 
 
-def test_full_processing_integration() -> None:
+def test_full_processing_integration(tmp_path: Path) -> None:
     """Verify the full processing pipeline using the CSV fixture."""
     # 1. Load the fixture data
     if not FIXTURE_PATH.exists():
@@ -155,7 +155,8 @@ def test_full_processing_integration() -> None:
         patch("data_request_by_stop_processor.write_to_excel") as mock_write,
         patch("data_request_by_stop_processor.write_run_log", return_value=True),
         patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", Path("dummy_output")),
+        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
+        patch("data_request_by_stop_processor.publish_outputs"),
         patch("data_request_by_stop_processor.ROUTES", []),
         patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
         patch("data_request_by_stop_processor.STOP_IDS", []),
@@ -208,7 +209,7 @@ def test_full_processing_integration() -> None:
         # Expected AM PEAK Board: 12.4 + 18.1 = 30.5
         # Expected AM PEAK Alight: 3.2 + 6.7 = 9.9
         am_peak_df = aggregated_peaks["AM PEAK"]
-        stop_1001_am = am_peak_df[am_peak_df["STOP_ID"] == 1001]
+        stop_1001_am = am_peak_df[am_peak_df["STOP_ID"] == "1001"]
 
         assert not stop_1001_am.empty, "Stop 1001 should be present in AM PEAK aggregation"
         # Access using iloc[0]
@@ -222,7 +223,7 @@ def test_full_processing_integration() -> None:
         # --- Test All Time Aggregation ---
         # Expected All Time Board: 12.4 (AM) + 18.1 (AM) + 30 (MIDDAY) + 22 (PM) = 82.5
         # Expected All Time Alight: 3.2 + 6.7 + 28 + 11.9 = 49.8
-        stop_1001_all = all_time_aggregated[all_time_aggregated["STOP_ID"] == 1001]
+        stop_1001_all = all_time_aggregated[all_time_aggregated["STOP_ID"] == "1001"]
 
         assert not stop_1001_all.empty, "Stop 1001 should be present in All Time aggregation"
         assert stop_1001_all.iloc[0]["BOARD_ALL_TOTAL"] == 82.5, (
@@ -281,7 +282,7 @@ def test_build_route_level_analysis_no_stop_filter() -> None:
     assert result["In Filter"].all()
 
 
-def test_main_passes_route_analysis_when_enabled() -> None:
+def test_main_passes_route_analysis_when_enabled(tmp_path: Path) -> None:
     """main() builds route analysis from route-only-filtered data when the flag is on."""
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
@@ -290,7 +291,8 @@ def test_main_passes_route_analysis_when_enabled() -> None:
         patch("data_request_by_stop_processor.write_to_excel") as mock_write,
         patch("data_request_by_stop_processor.write_run_log", return_value=True),
         patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", Path("dummy_output")),
+        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
+        patch("data_request_by_stop_processor.publish_outputs"),
         patch("data_request_by_stop_processor.ROUTES", ["30"]),
         patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
         patch("data_request_by_stop_processor.STOP_IDS", [4004]),
@@ -308,12 +310,13 @@ def test_main_passes_route_analysis_when_enabled() -> None:
 
     assert route_analysis is not None
     # Both stops on route 30 must be present even though STOP_IDS filtered to 4004.
-    assert set(route_analysis["STOP_ID"].tolist()) == {4004, 4005}
-    assert bool(route_analysis.loc[route_analysis["STOP_ID"] == 4004, "In Filter"].iloc[0]) is True
-    assert bool(route_analysis.loc[route_analysis["STOP_ID"] == 4005, "In Filter"].iloc[0]) is False
+    assert set(route_analysis["STOP_ID"].tolist()) == {"4004", "4005"}
+    in_filter = route_analysis.set_index("STOP_ID")["In Filter"]
+    assert bool(in_filter["4004"]) is True
+    assert bool(in_filter["4005"]) is False
 
 
-def test_main_scopes_route_analysis_to_routes_serving_filtered_stops() -> None:
+def test_main_scopes_route_analysis_to_routes_serving_filtered_stops(tmp_path: Path) -> None:
     """STOP_IDS without ROUTES should still limit Route Analysis to relevant routes."""
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
@@ -322,7 +325,8 @@ def test_main_scopes_route_analysis_to_routes_serving_filtered_stops() -> None:
         patch("data_request_by_stop_processor.write_to_excel") as mock_write,
         patch("data_request_by_stop_processor.write_run_log", return_value=True),
         patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", Path("dummy_output")),
+        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
+        patch("data_request_by_stop_processor.publish_outputs"),
         patch("data_request_by_stop_processor.ROUTES", []),
         patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
         # Stop 4004 belongs to route 30 only. The fixture contains many other
@@ -343,7 +347,7 @@ def test_main_scopes_route_analysis_to_routes_serving_filtered_stops() -> None:
     # Only route 30 serves stop 4004, so no other route should appear.
     assert set(route_analysis["ROUTE_NAME"].unique()) == {"30"}
     # Both stops on route 30 are still included for comparison.
-    assert set(route_analysis["STOP_ID"].tolist()) == {4004, 4005}
+    assert set(route_analysis["STOP_ID"].tolist()) == {"4004", "4005"}
 
 
 # =============================================================================
@@ -452,14 +456,15 @@ def test_log_missing_stop_ids_some_missing() -> None:
     with patch("logging.warning") as mock_warn:
         target.log_missing_stop_ids([1001, 9999], [1001])
     mock_warn.assert_called_once()
-    # The sorted missing list is passed as the last positional arg
-    assert 9999 in mock_warn.call_args[0][-1]
+    # The missing list is passed as the last positional arg
+    assert mock_warn.call_args[0][-1] == ["9999"]
 
 
-def test_log_missing_stop_ids_invalid_present_ids() -> None:
-    """Non-coercible present_ids raise TypeError."""
-    with pytest.raises(TypeError, match="Unable to evaluate present_ids"):
-        target.log_missing_stop_ids([1001], ["not-a-number"])
+def test_log_missing_stop_ids_compares_as_text() -> None:
+    """Int and string forms of one ID match; alphanumeric IDs are allowed."""
+    with patch("logging.warning") as mock_warn:
+        target.log_missing_stop_ids([1001, " S1 "], ["1001", "S1"])
+    mock_warn.assert_not_called()
 
 
 # =============================================================================
@@ -568,12 +573,19 @@ STOP_IDS_FIXTURE_PATH = Path("tests/fixtures/stop_ids.txt")
 def test_load_stop_ids_from_file_parses_fixture() -> None:
     """The bundled stop_ids.txt fixture parses to the expected unique IDs in order."""
     result = target.load_stop_ids_from_file(STOP_IDS_FIXTURE_PATH)
-    assert result == [1001, 3003, 4004, 5006, 7008]
+    assert result == ["1001", "3003", "4004", "5006", "7008"]
 
 
-def test_load_stop_ids_from_file_missing_file_exits() -> None:
-    """A nonexistent STOP_IDS_FILE path raises SystemExit."""
-    with pytest.raises(SystemExit):
+def test_load_stop_ids_from_file_keeps_leading_zeros(tmp_path: Path) -> None:
+    """IDs stay as typed, so "0042" is not collapsed into 42."""
+    stop_ids_file = tmp_path / "stop_ids.txt"
+    stop_ids_file.write_text("0042\n42\n0042\n", encoding="utf-8")
+    assert target.load_stop_ids_from_file(stop_ids_file) == ["0042", "42"]
+
+
+def test_load_stop_ids_from_file_missing_file_raises() -> None:
+    """A nonexistent STOP_IDS_FILE path raises DataRequestError."""
+    with pytest.raises(target.DataRequestError):
         target.load_stop_ids_from_file(Path("tests/fixtures/does_not_exist.txt"))
 
 
@@ -585,17 +597,17 @@ def test_load_stop_ids_from_file_skips_bad_tokens(tmp_path: Path) -> None:
     with patch("logging.warning") as mock_warn:
         result = target.load_stop_ids_from_file(stop_ids_file)
 
-    assert result == [1001, 2002]
+    assert result == ["1001", "2002"]
     mock_warn.assert_called_once()
     assert "STOP_ID" in mock_warn.call_args[0][-1]
     assert "abc" in mock_warn.call_args[0][-1]
 
 
-def test_load_stop_ids_from_file_no_valid_ids_exits(tmp_path: Path) -> None:
-    """A file with no parseable integers raises SystemExit."""
+def test_load_stop_ids_from_file_no_valid_ids_raises(tmp_path: Path) -> None:
+    """A file with no numeric IDs raises DataRequestError."""
     stop_ids_file = tmp_path / "stop_ids.txt"
     stop_ids_file.write_text("# just a comment\nnot_a_number\n", encoding="utf-8")
-    with pytest.raises(SystemExit):
+    with pytest.raises(target.DataRequestError):
         target.load_stop_ids_from_file(stop_ids_file)
 
 
@@ -603,18 +615,18 @@ def test_resolve_stop_ids_file_takes_precedence() -> None:
     """STOP_IDS_FILE wins over the inline STOP_IDS list when both are set."""
     with patch("logging.warning") as mock_warn:
         result = target.resolve_stop_ids([9999], STOP_IDS_FIXTURE_PATH)
-    assert result == [1001, 3003, 4004, 5006, 7008]
+    assert result == ["1001", "3003", "4004", "5006", "7008"]
     mock_warn.assert_called_once()
     assert "Both STOP_IDS and STOP_IDS_FILE" in mock_warn.call_args[0][0]
 
 
 def test_resolve_stop_ids_no_file_uses_inline() -> None:
-    """With no STOP_IDS_FILE, the inline STOP_IDS list passes through unchanged."""
-    result = target.resolve_stop_ids([1001, 2002], None)
-    assert result == [1001, 2002]
+    """With no STOP_IDS_FILE, the inline list is used, normalized to text."""
+    result = target.resolve_stop_ids([1001, " 2002 ", "0042", 1001, ""], None)
+    assert result == ["1001", "2002", "0042"]
 
 
-def test_main_filters_using_stop_ids_file() -> None:
+def test_main_filters_using_stop_ids_file(tmp_path: Path) -> None:
     """main() filters by STOP_IDS_FILE contents when STOP_IDS_FILE is set."""
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
@@ -623,7 +635,8 @@ def test_main_filters_using_stop_ids_file() -> None:
         patch("data_request_by_stop_processor.write_to_excel") as mock_write,
         patch("data_request_by_stop_processor.write_run_log", return_value=True),
         patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", Path("dummy_output")),
+        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
+        patch("data_request_by_stop_processor.publish_outputs"),
         patch("data_request_by_stop_processor.ROUTES", []),
         patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
         patch("data_request_by_stop_processor.STOP_IDS", []),
@@ -641,10 +654,10 @@ def test_main_filters_using_stop_ids_file() -> None:
         filtered_data = args[1]
 
     # Fixture lists stop IDs 1001, 3003, 4004, 5006, 7008 — no others should remain.
-    assert set(filtered_data["STOP_ID"].unique()) == {1001, 3003, 4004, 5006, 7008}
+    assert set(filtered_data["STOP_ID"].unique()) == {"1001", "3003", "4004", "5006", "7008"}
 
 
-def test_main_passes_stop_ids_file_snapshot_info_to_run_log() -> None:
+def test_main_passes_stop_ids_file_snapshot_info_to_run_log(tmp_path: Path) -> None:
     """main() forwards STOP_IDS_FILE and the resolved IDs to write_run_log."""
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
@@ -653,7 +666,8 @@ def test_main_passes_stop_ids_file_snapshot_info_to_run_log() -> None:
         patch("data_request_by_stop_processor.write_to_excel"),
         patch("data_request_by_stop_processor.write_run_log", return_value=True) as mock_log,
         patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", Path("dummy_output")),
+        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
+        patch("data_request_by_stop_processor.publish_outputs"),
         patch("data_request_by_stop_processor.ROUTES", []),
         patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
         patch("data_request_by_stop_processor.STOP_IDS", []),
@@ -670,7 +684,7 @@ def test_main_passes_stop_ids_file_snapshot_info_to_run_log() -> None:
         _, kwargs = mock_log.call_args
 
     assert kwargs["stop_ids_file"] == STOP_IDS_FIXTURE_PATH
-    assert kwargs["effective_stop_ids"] == [1001, 3003, 4004, 5006, 7008]
+    assert kwargs["effective_stop_ids"] == ["1001", "3003", "4004", "5006", "7008"]
 
 
 # =============================================================================
@@ -684,10 +698,10 @@ def test_verify_required_columns_all_present() -> None:
     target.verify_required_columns(df, ["A", "B"])  # should not raise
 
 
-def test_verify_required_columns_missing_raises_system_exit() -> None:
-    """SystemExit when a required column is absent."""
+def test_verify_required_columns_missing_raises() -> None:
+    """DataRequestError when a required column is absent."""
     df = pd.DataFrame(columns=["A"])
-    with pytest.raises(SystemExit):
+    with pytest.raises(target.DataRequestError):
         target.verify_required_columns(df, ["A", "MISSING"])
 
 
@@ -744,7 +758,7 @@ def test_enrich_with_gtfs_invalid_join_key() -> None:
         target.enrich_with_gtfs(ridership, gtfs, "bad_key")
 
 
-def test_main_omits_route_analysis_when_disabled() -> None:
+def test_main_omits_route_analysis_when_disabled(tmp_path: Path) -> None:
     """main() leaves route_analysis as None when the flag is off (default)."""
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
@@ -753,7 +767,8 @@ def test_main_omits_route_analysis_when_disabled() -> None:
         patch("data_request_by_stop_processor.write_to_excel") as mock_write,
         patch("data_request_by_stop_processor.write_run_log", return_value=True),
         patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", Path("dummy_output")),
+        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
+        patch("data_request_by_stop_processor.publish_outputs"),
         patch("data_request_by_stop_processor.ROUTES", []),
         patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
         patch("data_request_by_stop_processor.STOP_IDS", []),
@@ -787,9 +802,237 @@ def test_load_gtfs_stops_reads_zip_root_or_wrapper_folder(tmp_path: Path, arcnam
     assert stops["stop_lat"].tolist() == [38.9]
 
 
-def test_load_gtfs_stops_zip_without_stops_exits(tmp_path: Path) -> None:
+def test_load_gtfs_stops_zip_without_stops_raises(tmp_path: Path) -> None:
     zipped = tmp_path / "gtfs.zip"
     with zipfile.ZipFile(zipped, "w") as zf:
         zf.writestr("routes.txt", "route_id\nR1\n")
-    with pytest.raises(SystemExit):
+    with pytest.raises(target.DataRequestError):
         target.load_gtfs_stops(zipped)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end regressions on real .xlsx inputs (no mocked reader or writer)
+# ---------------------------------------------------------------------------
+
+
+def _row(route: object, stop: object, stop_id: object, board: float, alight: float) -> dict:
+    return {
+        "TIME_PERIOD": "AM PEAK",
+        "ROUTE_NAME": route,
+        "STOP": stop,
+        "STOP_ID": stop_id,
+        "BOARD_ALL": board,
+        "ALIGHT_ALL": alight,
+    }
+
+
+def _run_on_xlsx(
+    tmp_path: Path, rows: list[dict], **config: object
+) -> tuple[int, dict[str, pd.DataFrame], Path]:
+    """Write *rows* to an .xlsx, run main() on it, and read back every sheet."""
+    input_file = tmp_path / "in.xlsx"
+    pd.DataFrame(rows).to_excel(input_file, index=False)
+    out_dir = tmp_path / "out"
+    settings: dict[str, object] = {
+        "INPUT_FILE_PATH": input_file,
+        "OUTPUT_DIR": out_dir,
+        "ROUTES": [],
+        "ROUTES_EXCLUDE": [],
+        "STOP_IDS": [],
+        "STOP_IDS_FILE": None,
+        "TIME_PERIODS": ["AM PEAK"],
+        "AGGREGATE_ROUTES_TOGETHER": True,
+        "APPLY_ROUNDING": True,
+        "AGGREGATE_BIN_RANGES": False,
+        "EXPORT_ROUTE_LEVEL_ANALYSIS": False,
+        "GTFS_PATH": None,
+        "GTFS_JOIN_KEY": "stop_id",
+        "REQUIRE_RUN_LOG": True,
+    }
+    settings.update(config)
+    with patch.multiple("data_request_by_stop_processor", **settings):
+        code = target.main()
+    workbook = out_dir / "in_processed.xlsx"
+    # Read IDs back as text so the assertions see what was written.
+    sheets = pd.read_excel(workbook, sheet_name=None, dtype=str) if workbook.exists() else {}
+    return code, sheets, out_dir
+
+
+def test_numeric_route_names_match_string_filters(tmp_path: Path) -> None:
+    """Excel loads route 101 as a number; ROUTES=["101"] must still select it."""
+    rows = [_row(101, "A", 1001, 10, 1), _row(202, "B", 1002, 20, 2)]
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows, ROUTES=["101"])
+    assert code == 0
+    assert sheets["Original"]["ROUTE_NAME"].tolist() == ["101"]
+
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows, ROUTES_EXCLUDE=["101"])
+    assert code == 0
+    assert sheets["Original"]["ROUTE_NAME"].tolist() == ["202"]
+
+
+def test_route_name_whitespace_is_ignored_when_filtering(tmp_path: Path) -> None:
+    rows = [_row(" 10A ", "A", 1001, 10, 1), _row("10B", "B", 1002, 20, 2)]
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows, ROUTES=["10A"])
+    assert code == 0
+    assert sheets["Original"]["ROUTE_NAME"].tolist() == ["10A"]
+
+
+def test_blank_stop_name_keeps_ridership(tmp_path: Path) -> None:
+    """A blank STOP name must not drop rows from totals or route denominators."""
+    rows = [
+        _row("10", "Main", 1001, 10, 1),
+        _row("11", "Main", 1001, 10, 1),
+        _row("12", None, 1001, 10, 1),
+    ]
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows, EXPORT_ROUTE_LEVEL_ANALYSIS=True)
+    assert code == 0
+    all_time = sheets["All Time Periods"]
+    assert all_time["STOP_ID"].tolist() == ["1001"]
+    assert all_time["STOP"].tolist() == ["Main"]
+    assert float(all_time["BOARD_ALL_TOTAL"].iloc[0]) == pytest.approx(30)
+    route_analysis = sheets["Route Analysis"]
+    assert sorted(route_analysis["ROUTE_NAME"]) == ["10", "11", "12"]
+    assert route_analysis["STOP"].tolist() == ["Main", "Main", "Main"]
+
+
+def test_one_stop_id_with_two_names_is_one_row(tmp_path: Path) -> None:
+    """Variant spellings of one stop are reported under its most frequent name."""
+    rows = [
+        _row("10", "Main Street", 1001, 1, 1),
+        _row("11", "Main St", 1001, 2, 1),
+        _row("12", "Main St", 1001, 3, 1),
+    ]
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows, AGGREGATE_ROUTES_TOGETHER=False)
+    assert code == 0
+    assert sheets["All Time Periods"]["STOP"].tolist() == ["Main St"] * 3
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows)
+    assert sheets["All Time Periods"]["STOP"].tolist() == ["Main St"]
+    assert float(sheets["All Time Periods"]["BOARD_ALL_TOTAL"].iloc[0]) == pytest.approx(6)
+
+
+def test_blank_stop_id_is_rejected_without_output(tmp_path: Path) -> None:
+    rows = [_row("10", "Main", 1001, 10, 1), _row("10", "Elm", None, 5, 1)]
+    code, sheets, out_dir = _run_on_xlsx(tmp_path, rows)
+    assert code == 1
+    assert sheets == {}
+    assert not out_dir.exists() or not any(out_dir.iterdir())
+
+
+def test_validate_identifiers_reports_spreadsheet_rows() -> None:
+    df = target.normalize_identifiers(
+        pd.DataFrame([_row("10", "A", 1001, 1, 1), _row(None, "B", 1002, 4, 2)])
+    )
+    with pytest.raises(target.DataRequestError, match=r"rows: 3\b"):
+        target.validate_identifiers(df)
+
+
+def test_read_excel_file_keeps_ids_as_text(tmp_path: Path) -> None:
+    """A blank cell must not turn 1001 into "1001.0"; leading zeros survive."""
+    input_file = tmp_path / "in.xlsx"
+    pd.DataFrame(
+        [_row(101, "A", 1001, 1, 1), _row("10", "B", None, 1, 1), _row("10", "C", "0042", 1, 1)]
+    ).to_excel(input_file, index=False)
+    df = target.normalize_identifiers(target.read_excel_file(input_file))
+    assert df["STOP_ID"].tolist()[0] == "1001"
+    assert pd.isna(df["STOP_ID"].tolist()[1])
+    assert df["STOP_ID"].tolist()[2] == "0042"
+    assert df["ROUTE_NAME"].tolist() == ["101", "10", "10"]
+
+
+def test_gtfs_matching_with_text_ids_and_unmatched_stop(tmp_path: Path) -> None:
+    gtfs = tmp_path / "stops.txt"
+    gtfs.write_text(
+        "stop_id,stop_code,stop_name,stop_lat,stop_lon\n0042,A,Main,38.9,-77.0\n",
+        encoding="utf-8",
+    )
+    rows = [_row("10", "Main", "0042", 10, 1), _row("10", "Elm", 9999, 5, 1)]
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows, GTFS_PATH=gtfs)
+    assert code == 0
+    all_time = sheets["All Time Periods"].set_index("STOP_ID")
+    assert float(all_time.loc["0042", "LATITUDE"]) == pytest.approx(38.9)
+    clean = sheets["Stops Clean"].set_index("Ridership Stop ID")
+    assert set(clean.index) == {"0042", "9999"}  # the unmatched stop stays identifiable
+    assert pd.isna(clean.loc["9999", "Latitude"])
+
+
+def test_stops_clean_sums_before_rounding(tmp_path: Path) -> None:
+    gtfs = tmp_path / "stops.txt"
+    gtfs.write_text(
+        "stop_id,stop_code,stop_name,stop_lat,stop_lon\n1001,A,Main,38.9,-77.0\n",
+        encoding="utf-8",
+    )
+    rows = [_row("10", "Main", 1001, 0.14, 0), _row("11", "Main", 1001, 0.14, 0)]
+    code, sheets, _ = _run_on_xlsx(tmp_path, rows, GTFS_PATH=gtfs)
+    assert code == 0
+    assert float(sheets["All Time Periods"]["BOARD_ALL_TOTAL"].iloc[0]) == pytest.approx(0.3)
+    assert float(sheets["Stops Clean"]["Boardings"].iloc[0]) == pytest.approx(0.3)
+    # The "Original" sheet is still rounded row by row.
+    assert sheets["Original"]["BOARD_ALL"].astype(float).tolist() == [0.1, 0.1]
+
+
+def test_run_log_records_runtime_values(tmp_path: Path) -> None:
+    """A setting changed after the source was written is logged as run."""
+    rows = [_row("999", "Main", 1001, 1, 1), _row("10", "Elm", 1002, 1, 1)]
+    code, _, out_dir = _run_on_xlsx(tmp_path, rows, ROUTES=["999"])
+    assert code == 0
+    log = (out_dir / "in_processed_runlog.txt").read_text(encoding="utf-8")
+    assert "ROUTES: List[str] = []" in log  # verbatim source block
+    assert "ROUTES = ['999']" in log  # resolved runtime value
+    assert "Effective STOP_IDS filter (n=0)" in log
+
+
+def test_main_returns_1_for_missing_input(tmp_path: Path) -> None:
+    with patch.multiple(
+        "data_request_by_stop_processor",
+        INPUT_FILE_PATH=tmp_path / "missing.xlsx",
+        OUTPUT_DIR=tmp_path / "out",
+        STOP_IDS_FILE=None,
+    ):
+        assert target.main() == 1
+
+
+def test_failed_required_run_log_publishes_nothing(tmp_path: Path) -> None:
+    """A failed required log leaves no new workbook and the previous pair intact."""
+    rows = [_row("10", "Main", 1001, 1, 1)]
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    pd.DataFrame({"previous": [1]}).to_excel(out_dir / "in_processed.xlsx", index=False)
+    (out_dir / "in_processed_runlog.txt").write_text("previous log", encoding="utf-8")
+    with patch(
+        "data_request_by_stop_processor._resolve_config_block",
+        side_effect=RuntimeError("no source"),
+    ):
+        code, sheets, _ = _run_on_xlsx(tmp_path, rows)
+    assert code == 1
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        "in_processed.xlsx",
+        "in_processed_runlog.txt",
+    ]
+    assert list(sheets) == ["Sheet1"]  # still the previous workbook
+    assert (out_dir / "in_processed_runlog.txt").read_text(encoding="utf-8") == "previous log"
+
+
+def test_optional_run_log_failure_removes_stale_log(tmp_path: Path) -> None:
+    """With REQUIRE_RUN_LOG off, the workbook is saved and an old log is not left behind."""
+    rows = [_row("10", "Main", 1001, 1, 1)]
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "in_processed_runlog.txt").write_text("previous log", encoding="utf-8")
+    with patch(
+        "data_request_by_stop_processor._resolve_config_block",
+        side_effect=RuntimeError("no source"),
+    ):
+        code, sheets, _ = _run_on_xlsx(tmp_path, rows, REQUIRE_RUN_LOG=False)
+    assert code == 0
+    assert "Original" in sheets
+    assert sorted(p.name for p in out_dir.iterdir()) == ["in_processed.xlsx"]
+
+
+def test_successful_run_publishes_workbook_and_log_only(tmp_path: Path) -> None:
+    code, _, out_dir = _run_on_xlsx(tmp_path, [_row("10", "Main", 1001, 1, 1)])
+    assert code == 0
+    # No staging folder is left behind.
+    assert sorted(p.name for p in out_dir.iterdir()) == [
+        "in_processed.xlsx",
+        "in_processed_runlog.txt",
+    ]
