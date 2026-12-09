@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
+import re
 import zipfile
 from pathlib import Path
 
@@ -15,18 +17,27 @@ from shapely.geometry import LineString, Point, Polygon, box
 
 matplotlib.use("Agg")  # headless backend; the module imports matplotlib.pyplot
 
+from shapely.ops import unary_union
+
 from scripts.service_coverage.gtfs_service_demographics_gpd import (
     CRS_EPSG_CODE,
     METERS_PER_MILE,
+    ORIGINAL_AREA_FIELD,
     SYNTHETIC_FIELDS,
+    AllocationInputError,
+    ServiceAreaGeometryError,
     ServiceSelectionError,
+    _catchment_area_share,
     _present_synthetic_cols,
     _stops_to_points_gdf,
     apply_fips_filter,
+    available_synthetic_fields,
     build_pedestrian_time_network,
     build_route_shapes_gdf,
     build_service_area_polygon,
     build_walk_isochrone,
+    check_buffers_cover_sources,
+    check_dissolve_preserves_coverage,
     clip_and_calculate_synthetic_fields,
     crs_acres_per_square_unit,
     export_summary_to_excel,
@@ -40,10 +51,12 @@ from scripts.service_coverage.gtfs_service_demographics_gpd import (
     main,
     parse_args,
     pick_buffer_distance,
+    prepare_source_areas,
     quantize_node,
     run,
     suggest_express_origin_stops,
     validate_projected_crs,
+    validated_fractions,
     warn_if_distorted_crs,
 )
 
@@ -576,11 +589,205 @@ def test_clip_and_calculate_synthetic_fields_missing_field_skipped() -> None:
     assert "synthetic_does_not_exist" not in result.columns
 
 
-def test_clip_and_calculate_synthetic_fields_preserves_existing_area_ac_og() -> None:
+def _square_acres(side_m: float = 1000.0) -> float:
+    return side_m**2 * crs_acres_per_square_unit("EPSG:3395")
+
+
+def _quarter_buffer() -> gpd.GeoDataFrame:
+    # The left quarter of the demographics square: inside the half buffer.
+    return gpd.GeoDataFrame(geometry=[box(0, 0, 250, 1000)], crs="EPSG:3395")
+
+
+def test_unprepared_input_area_is_replaced_not_trusted(caplog: pytest.LogCaptureFixture) -> None:
+    # An arbitrary area_ac_og on a layer that was never prepared is not a verified
+    # denominator: the layer is treated as the unclipped source and re-measured.
     demo = _demographics()
-    demo["area_ac_og"] = 999.0  # pre-existing column should not be recomputed
-    result = clip_and_calculate_synthetic_fields(demo, _half_buffer(), ["total_pop"])
-    assert result["area_ac_og"].iloc[0] == 999.0
+    demo["area_ac_og"] = 999.0
+    with caplog.at_level(logging.WARNING):
+        result = clip_and_calculate_synthetic_fields(demo, _half_buffer(), ["total_pop"])
+    assert result["area_ac_og"].iloc[0] == pytest.approx(_square_acres())
+    assert result["synthetic_total_pop"].iloc[0] == pytest.approx(50.0)
+    assert "replaced 1 of 1" in caplog.text
+    assert demo["area_ac_og"].iloc[0] == 999.0  # the caller's layer is not modified
+
+
+def test_prepare_source_areas_replaces_stale_and_blank_values() -> None:
+    # What an earlier ArcPy run leaves in its source: areas for some rows only,
+    # measured on other geometry or in another CRS, blank elsewhere.
+    blocks = gpd.GeoDataFrame(
+        {"total_pop": [10, 20, 30], ORIGINAL_AREA_FIELD: [123.0, float("nan"), 0.0]},
+        geometry=[box(0, 0, 100, 100), box(100, 0, 300, 100), box(300, 0, 600, 100)],
+        crs="EPSG:3395",
+    )
+    prepared = prepare_source_areas(blocks)
+    expected = blocks.geometry.area * crs_acres_per_square_unit("EPSG:3395")
+    assert prepared[ORIGINAL_AREA_FIELD].tolist() == pytest.approx(expected.tolist())
+    assert blocks[ORIGINAL_AREA_FIELD].iloc[0] == 123.0  # input left untouched
+
+
+def test_prepared_original_areas_survive_successive_clips() -> None:
+    prepared = prepare_source_areas(_demographics())
+    half = clip_and_calculate_synthetic_fields(prepared, _half_buffer(), ["total_pop"])
+    quarter = clip_and_calculate_synthetic_fields(half, _quarter_buffer(), ["total_pop"])
+    # The second clip divides by the FULL block's area carried through the first,
+    # not by the half-block piece it was handed.
+    assert quarter["area_ac_og"].iloc[0] == pytest.approx(_square_acres())
+    assert quarter["area_perc"].iloc[0] == pytest.approx(0.25)
+    assert quarter["synthetic_total_pop"].iloc[0] == pytest.approx(25.0)
+
+
+def test_catchment_area_share_divides_by_the_carried_original_area() -> None:
+    half = clip_and_calculate_synthetic_fields(
+        prepare_source_areas(_demographics()), _half_buffer(), ["total_pop"]
+    )
+    share = _catchment_area_share(half, _quarter_buffer())
+    assert share.iloc[0] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("bad_area", [0.0, -1.0, float("nan"), float("inf")])
+def test_unusable_original_area_is_rejected_downstream(bad_area: float) -> None:
+    half = clip_and_calculate_synthetic_fields(
+        prepare_source_areas(_demographics()), _half_buffer(), ["total_pop"]
+    )
+    half[ORIGINAL_AREA_FIELD] = bad_area
+    with pytest.raises(AllocationInputError, match="original area"):
+        clip_and_calculate_synthetic_fields(half, _quarter_buffer(), ["total_pop"])
+    with pytest.raises(AllocationInputError, match="original area"):
+        _catchment_area_share(half, _quarter_buffer())
+
+
+def test_undersized_original_area_is_rejected_not_inflated() -> None:
+    # Half the true area once doubled the population (200 from 100) silently.
+    prepared = prepare_source_areas(_demographics())
+    prepared[ORIGINAL_AREA_FIELD] = _square_acres() / 2
+    full = gpd.GeoDataFrame(geometry=[box(-10, -10, 1010, 1010)], crs="EPSG:3395")
+    with pytest.raises(AllocationInputError, match=r"outside \[0, 1\]"):
+        clip_and_calculate_synthetic_fields(prepared, full, ["total_pop"])
+
+
+def test_areas_prepared_before_reprojection_are_rejected() -> None:
+    reprojected = prepare_source_areas(_demographics()).to_crs("EPSG:32618")
+    with pytest.raises(AllocationInputError, match="different CRS"):
+        clip_and_calculate_synthetic_fields(
+            reprojected, _half_buffer().to_crs("EPSG:32618"), ["total_pop"]
+        )
+
+
+def test_validated_fractions_clamps_noise_and_rejects_real_excursions() -> None:
+    noisy = pd.Series([1.0 + 1e-9, -1e-9, 0.5])
+    assert validated_fractions(noisy, what="t").tolist() == [1.0, 0.0, 0.5]
+    for bad in (1.01, -0.01, float("nan")):
+        with pytest.raises(AllocationInputError, match=r"outside \[0, 1\]"):
+            validated_fractions(pd.Series([0.5, bad]), what="t")
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [
+        ("bad", "non-numeric"),
+        (None, "missing"),
+        ("", "missing"),
+        (float("inf"), "non-finite"),
+        (-5, "negative"),
+    ],
+)
+def test_unusable_counts_are_rejected_not_zeroed(value: object, kind: str) -> None:
+    demo = _demographics()
+    demo["total_pop"] = pd.Series([value], dtype=object)
+    with pytest.raises(AllocationInputError, match=kind):
+        clip_and_calculate_synthetic_fields(demo, _half_buffer(), ["total_pop"])
+
+
+def test_unusable_count_rejected_in_express_catchment_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The separate population/employment re-weighting validates counts itself
+    # rather than trusting the earlier clip to have done so.
+    import scripts.service_coverage.gtfs_service_demographics_gpd as mod
+
+    real_clip = mod.clip_and_calculate_synthetic_fields
+
+    def clip_then_corrupt(*args: object, **kwargs: object) -> gpd.GeoDataFrame:
+        clipped = real_clip(*args, **kwargs)  # type: ignore[arg-type]
+        clipped["total_pop"] = clipped["total_pop"].astype(object)
+        clipped.loc[clipped.index[0], "total_pop"] = "bad"
+        return clipped
+
+    monkeypatch.setattr(mod, "clip_and_calculate_synthetic_fields", clip_then_corrupt)
+    with pytest.raises(AllocationInputError, match="non-numeric"):
+        express_route_totals(
+            _express_stops(), _express_demographics(), _EXP_FIELDS, **_express_kwargs()
+        )
+
+
+def test_available_synthetic_fields_reports_absent_fields_as_unavailable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        present = available_synthetic_fields(_demographics(), ["total_pop", "lep"])
+    assert present == ["total_pop"]
+    assert "unavailable" in caplog.text and "lep" in caplog.text
+    with pytest.raises(AllocationInputError, match="none of the requested"):
+        available_synthetic_fields(_demographics(), ["lep"])
+
+
+def test_no_intersecting_demographics_is_reported_not_rejected(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    far = gpd.GeoDataFrame(geometry=[box(50_000, 0, 51_000, 1000)], crs="EPSG:3395")
+    with caplog.at_level(logging.WARNING):
+        result = clip_and_calculate_synthetic_fields(
+            _demographics(), far, ["total_pop"], label="Route 99"
+        )
+    assert result.empty
+    assert float(result["synthetic_total_pop"].sum()) == 0.0
+    assert "Route 99: no demographic polygons intersect it" in caplog.text
+
+
+def test_prepare_source_areas_rejects_invalid_polygons() -> None:
+    bowtie = Polygon([(0, 0), (10, 10), (10, 0), (0, 10)])
+    demo = gpd.GeoDataFrame({"total_pop": [1]}, geometry=[bowtie], crs="EPSG:3395")
+    with pytest.raises(AllocationInputError, match="invalid"):
+        prepare_source_areas(demo)
+
+
+# ---------------------------------------------------------------------------
+# Generated-geometry checks
+# ---------------------------------------------------------------------------
+
+
+def test_check_buffers_cover_sources_rejects_misplaced_and_invalid_buffers() -> None:
+    stops = [Point(0, 0), Point(100, 0)]
+    good = [p.buffer(10) for p in stops]
+    check_buffers_cover_sources(good, stops, what="t")
+    misplaced = [good[0], Point(500, 0).buffer(10)]
+    with pytest.raises(ServiceAreaGeometryError, match="do not contain"):
+        check_buffers_cover_sources(misplaced, stops, what="t", labels=["A", "B"])
+    bowtie = Polygon([(-5, -5), (5, 5), (5, -5), (-5, 5)])
+    with pytest.raises(ServiceAreaGeometryError, match="invalid"):
+        check_buffers_cover_sources([bowtie, good[1]], stops, what="t")
+
+
+def test_check_dissolve_preserves_coverage_rejects_lost_parts() -> None:
+    parts = [Point(0, 0).buffer(10), Point(100, 0).buffer(10)]
+    check_dissolve_preserves_coverage(parts, unary_union(parts), what="t")
+    with pytest.raises(ServiceAreaGeometryError, match="lost coverage"):
+        check_dissolve_preserves_coverage(parts, parts[0], what="t")
+    clipped_away = unary_union(parts).difference(box(95, -20, 120, 20))
+    with pytest.raises(ServiceAreaGeometryError, match="lost coverage"):
+        check_dissolve_preserves_coverage(parts, clipped_away, what="t")
+
+
+def test_build_service_area_polygon_rejects_empty_buffers() -> None:
+    stops = _stop_points(["A"], [(0.0, 0.0)])
+    with pytest.raises(ServiceAreaGeometryError, match="missing or empty"):
+        build_service_area_polygon(
+            stops,
+            method="stop_buffer",
+            buffer_distance_mi=0.0,
+            large_buffer_distance_mi=0.0,
+            stop_ids_large_buffer=[],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1015,6 +1222,239 @@ def test_run_route_mode_all_local_without_express_list(
 
     summary = pd.read_csv(out_dir / "service_demographics_by_route.csv")
     assert (summary["service_type"] == "local").all()
+
+
+def _block_grid(stops_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """A 3 x 3 grid of populated blocks covering every stop, in the default CRS."""
+    minx, miny, maxx, maxy = stops_gdf.total_bounds
+    pad = 5_000.0 * _UNITS_PER_M
+    xs = [minx - pad + i * (maxx - minx + 2 * pad) / 3 for i in range(4)]
+    ys = [miny - pad + j * (maxy - miny + 2 * pad) / 3 for j in range(4)]
+    cells = [box(xs[i], ys[j], xs[i + 1], ys[j + 1]) for i in range(3) for j in range(3)]
+    return gpd.GeoDataFrame(
+        {"total_pop": [1_000 * (k + 1) for k in range(9)]},
+        geometry=cells,
+        crs=f"EPSG:{CRS_EPSG_CODE}",
+    )
+
+
+def test_run_ignores_partial_area_ac_og_left_by_an_earlier_arcpy_run(
+    tmp_path: Path,
+    dc_gtfs_dir: Path,
+    dc_gtfs: dict[str, pd.DataFrame],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # gtfs_service_demographics_arcpy used to write area_ac_og into its source layer:
+    # only for blocks near that run's buffer, measured in that layer's CRS, blank
+    # elsewhere. Read back by this script, the blanks became zero population and the
+    # foreign-CRS areas skewed every covered fraction. Results must now match a
+    # clean input exactly.
+    final_routes = get_included_routes(dc_gtfs["routes"], [], [])
+    stops_gdf = _stops_to_points_gdf(
+        dc_gtfs["trips"], dc_gtfs["stop_times"], dc_gtfs["stops"], final_routes, [], []
+    )
+    assert stops_gdf is not None
+    clean = _block_grid(stops_gdf)
+    contaminated = clean.copy()
+    foreign_ac = clean.to_crs("EPSG:3857").area / 4046.86  # Web Mercator acres
+    contaminated[ORIGINAL_AREA_FIELD] = foreign_ac.where(clean.index < 4)  # rest blank
+
+    totals = {}
+    for name, layer in (("clean", clean), ("contaminated", contaminated)):
+        layer.to_file(tmp_path / f"{name}.shp")
+        out_dir = tmp_path / f"out_{name}"
+        with caplog.at_level(logging.WARNING):
+            run(
+                analysis_mode="route",
+                service_area_method="stop_buffer",
+                gtfs_data_path=str(dc_gtfs_dir),
+                service_ids_to_include=_FIXTURE_SERVICE_IDS,
+                demographics_shp_path=str(tmp_path / f"{name}.shp"),
+                output_directory=str(out_dir),
+            )
+        totals[name] = pd.read_csv(out_dir / "service_demographics_by_route.csv")
+
+    assert "replaced 9 of 9 value(s) (5 blank)" in caplog.text
+    assert (totals["clean"]["total_pop"] > 0).all()
+    pd.testing.assert_frame_equal(totals["clean"], totals["contaminated"])
+
+
+def test_run_stops_on_an_unusable_count_without_a_traceback(
+    tmp_path: Path,
+    dc_gtfs_dir: Path,
+    dc_gtfs: dict[str, pd.DataFrame],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    final_routes = get_included_routes(dc_gtfs["routes"], [], [])
+    stops_gdf = _stops_to_points_gdf(
+        dc_gtfs["trips"], dc_gtfs["stop_times"], dc_gtfs["stops"], final_routes, [], []
+    )
+    assert stops_gdf is not None
+    blocks = _block_grid(stops_gdf)
+    blocks["total_pop"] = blocks["total_pop"].astype(float)
+    blocks.loc[:, "total_pop"] = float("nan")  # written to the shapefile as null
+    path = tmp_path / "blocks.shp"
+    blocks.to_file(path)
+
+    argv = [
+        "--gtfs-path",
+        str(dc_gtfs_dir),
+        "--demographics-shp",
+        str(path),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--analysis-mode",
+        "route",
+        "--service-ids",
+        *_FIXTURE_SERVICE_IDS,
+    ]
+    with caplog.at_level(logging.ERROR):
+        assert main(argv) == 1
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "demographic count 'total_pop' has" in errors[0].getMessage()
+    assert errors[0].exc_info is None
+
+
+# ---------------------------------------------------------------------------
+# Run log
+# ---------------------------------------------------------------------------
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _route_mode_argv(
+    tmp_path: Path, dc_gtfs_dir: Path, dc_gtfs: dict[str, pd.DataFrame]
+) -> list[str]:
+    """CLI args for a route-mode run on the mock feed and a 3 x 3 block grid."""
+    final_routes = get_included_routes(dc_gtfs["routes"], [], [])
+    stops_gdf = _stops_to_points_gdf(
+        dc_gtfs["trips"], dc_gtfs["stop_times"], dc_gtfs["stops"], final_routes, [], []
+    )
+    assert stops_gdf is not None
+    _block_grid(stops_gdf).to_file(tmp_path / "blocks.shp")
+    return [
+        "--gtfs-path",
+        str(dc_gtfs_dir),
+        "--demographics-shp",
+        str(tmp_path / "blocks.shp"),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--analysis-mode",
+        "route",
+        "--service-ids",
+        *_FIXTURE_SERVICE_IDS,
+    ]
+
+
+def test_main_writes_runlog_with_config_settings_and_fingerprints(
+    tmp_path: Path, dc_gtfs_dir: Path, dc_gtfs: dict[str, pd.DataFrame]
+) -> None:
+    express_file = tmp_path / "express.txt"
+    express_file.write_text("# no express routes in this feed\n", encoding="utf-8")
+    argv = _route_mode_argv(tmp_path, dc_gtfs_dir, dc_gtfs)
+    assert main([*argv, "--express-routes-file", str(express_file)]) == 0
+
+    runlog = (tmp_path / "out" / "gtfs_service_demographics_runlog.txt").read_text(encoding="utf-8")
+    # The config block is verbatim from source; the settings are as resolved,
+    # so the CLI's route mode wins over the block's "network".
+    assert "CONFIGURATION (verbatim from source)" in runlog
+    assert 'ANALYSIS_MODE = "network"' in runlog
+    assert re.search(r"^Analysis mode:\s+route$", runlog, re.M)
+    assert re.search(r"^Service IDs:\s+weekday$", runlog, re.M)
+    assert re.search(r"^Demographic features:\s+9 ", runlog, re.M)
+    # The layer carries only total_pop; the other configured fields are named as
+    # unavailable rather than left out silently.
+    assert re.search(r"^Fields allocated:\s+total_pop$", runlog, re.M)
+    assert re.search(r"^Fields unavailable:\s+total_hh, tot_empl, ", runlog, re.M)
+    shp = tmp_path / "blocks.shp"
+    assert f"Demographics .shp: {shp}\n  sha256: {_sha256(shp.read_bytes())}" in runlog
+    assert f"Demographics .prj: {shp.with_suffix('.prj')}" in runlog
+    assert f"GTFS stops.txt: {dc_gtfs_dir / 'stops.txt'}" in runlog
+    assert f"Express routes file: {express_file}" in runlog
+    assert "unreadable" not in runlog
+
+
+@pytest.mark.parametrize(("required", "exit_code"), [(True, 1), (False, 0)])
+def test_unwritable_runlog_fails_the_run_only_when_required(
+    tmp_path: Path,
+    dc_gtfs_dir: Path,
+    dc_gtfs: dict[str, pd.DataFrame],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    required: bool,
+    exit_code: int,
+) -> None:
+    import scripts.service_coverage.gtfs_service_demographics_gpd as mod
+
+    monkeypatch.setattr(mod, "REQUIRE_RUN_LOG", required)
+    argv = _route_mode_argv(tmp_path, dc_gtfs_dir, dc_gtfs)
+    # A directory where the log file should go makes the write itself fail.
+    (tmp_path / "out" / mod.RUN_LOG_FILENAME).mkdir(parents=True)
+    with caplog.at_level(logging.ERROR):
+        assert main(argv) == exit_code
+    assert "Error writing run log" in caplog.text
+    assert ("no configuration record" in caplog.text) is required
+
+
+def test_write_run_log_falls_back_to_a_live_snapshot_without_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.service_coverage.gtfs_service_demographics_gpd as mod
+
+    monkeypatch.setattr(mod, "SELF_PATH", None)  # as in a Jupyter kernel
+    monkeypatch.setattr(mod, "SOURCE_FILE_OVERRIDE", "")
+    assert mod.write_run_log(tmp_path / "new", ["Analysis mode: route"], ["GTFS input: x"])
+    runlog = (tmp_path / "new" / mod.RUN_LOG_FILENAME).read_text(encoding="utf-8")
+    assert "CONFIGURATION (live snapshot — source file unavailable)" in runlog
+    assert "ANALYSIS_MODE = 'network'" in runlog
+    assert "Analysis mode: route" in runlog
+
+    # Pointing SOURCE_FILE_OVERRIDE at the script restores verbatim capture.
+    monkeypatch.setattr(mod, "SOURCE_FILE_OVERRIDE", mod.__file__)
+    assert mod.write_run_log(tmp_path / "new", [], [])
+    runlog = (tmp_path / "new" / mod.RUN_LOG_FILENAME).read_text(encoding="utf-8")
+    assert "CONFIGURATION (verbatim from source)" in runlog
+
+
+def test_input_fingerprints_cover_feeds_layers_and_id_files(tmp_path: Path) -> None:
+    import scripts.service_coverage.gtfs_service_demographics_gpd as mod
+
+    feed = tmp_path / "feed"
+    feed.mkdir()
+    for name in _REQUIRED_GTFS:
+        (feed / name).write_bytes(name.encode())
+    blocks = tmp_path / "blocks.shp"
+    blocks.write_bytes(b"shp")
+    blocks.with_suffix(".dbf").write_bytes(b"dbf")  # no .prj beside it
+    network = tmp_path / "centerlines.zip"
+    network.write_bytes(b"zip")
+    ids = tmp_path / "origins.txt"
+    ids.write_bytes(b"S1\n")
+
+    lines = mod.input_fingerprints(
+        str(feed),
+        str(blocks),
+        str(network),
+        id_files=[("Express origin stops file", ids), ("Express routes file", None)],
+    )
+    expected = [(f"GTFS {n}", feed / n, n.encode()) for n in _REQUIRED_GTFS]  # no shapes.txt
+    expected += [
+        ("Demographics .shp", blocks, b"shp"),
+        ("Demographics .dbf", blocks.with_suffix(".dbf"), b"dbf"),
+        ("Pedestrian network", network, b"zip"),
+        ("Express origin stops file", ids, b"S1\n"),
+    ]
+    assert lines == [
+        line
+        for label, path, data in expected
+        for line in (f"{label}: {path}", f"  sha256: {_sha256(data)}")
+    ]
+
+    zipped = mod.input_fingerprints(str(tmp_path / "missing.zip"), str(network))
+    assert zipped[:2] == [f"GTFS input: {tmp_path / 'missing.zip'}", "  sha256: unreadable"]
 
 
 # ---------------------------------------------------------------------------
