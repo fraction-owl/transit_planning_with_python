@@ -8,9 +8,11 @@ with True; no geoprocessing runs (the clip tests record the calls instead).
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import logging
 import os
+import re
 import sys
 import types
 from collections.abc import Iterator
@@ -575,3 +577,86 @@ def test_check_geometry_reports_problems_by_type(
     with pytest.raises(mod.ServiceAreaGeometryError, match="2 self intersections"):
         mod.check_geometry("bad", what="t")
     assert tables == {}  # the problem table is cleaned up
+
+
+# ---------------------------------------------------------------------------
+# Run log
+# ---------------------------------------------------------------------------
+
+
+def test_sidecar_folder_is_the_export_folder_or_the_gdb_parent(mod: types.ModuleType) -> None:
+    assert mod._sidecar_folder(os.path.join("out", "results.gdb")) == "out"
+    assert mod._sidecar_folder(os.path.join("out", "shp")) == os.path.join("out", "shp")
+
+
+def test_input_fingerprints_list_geodatabase_layers_without_a_digest(
+    mod: types.ModuleType, tmp_path: Path
+) -> None:
+    stops = tmp_path / "stops.shp"
+    stops.write_bytes(b"shp")
+    gdb_fc = str(tmp_path / "census.gdb" / "blocks")
+    assert mod.input_fingerprints("shapefile", str(stops), "", gdb_fc) == [
+        f"Stops .shp: {stops}",
+        f"  sha256: {hashlib.sha256(b'shp').hexdigest()}",
+        f"Demographics: {gdb_fc}",
+        "  sha256: not computed (geodatabase feature class)",
+    ]
+    zipped = mod.input_fingerprints("gtfs", "", str(tmp_path / "feed.zip"), gdb_fc)
+    assert zipped[:2] == [f"GTFS input: {tmp_path / 'feed.zip'}", "  sha256: unreadable"]
+
+
+def _configure_full_run(mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, feed: Path) -> Path:
+    """Stub the geoprocessing so main() runs to the end; return the run-log path."""
+    _configure_main(mod, monkeypatch, feed, ["101", "202"], ["4"])
+    monkeypatch.setattr(mod, "DEMOGRAPHICS_FC", "allocated.shp")
+    monkeypatch.setattr(mod, "FINAL_EXPORT_TARGET", str(feed / "out" / "results.gdb"))
+    monkeypatch.setattr(mod, "RUN_TAG", "weekday")
+    monkeypatch.setattr(mod, "make_stops_layer", lambda **kwargs: "stops")
+    monkeypatch.setattr(mod, "prepare_working_demographics", lambda fc, run_tag: "work")
+    # Route 202 has no trips on service_id 4, so per-route output skips it.
+    monkeypatch.setattr(
+        mod,
+        "_run_by_route",
+        lambda *args, **kwargs: pd.DataFrame({"route_short_name": ["101"], "total_pop": [5]}),
+    )
+    monkeypatch.setattr(
+        mod.arcpy, "management", types.SimpleNamespace(Delete=lambda path: None), raising=False
+    )
+    return feed / "out" / "weekday_runlog.txt"
+
+
+def test_main_writes_runlog_beside_the_by_route_csv(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, feed: Path
+) -> None:
+    log_path = _configure_full_run(mod, monkeypatch, feed)
+    assert mod.main() == 0
+
+    runlog = log_path.read_text(encoding="utf-8")
+    assert "CONFIGURATION (verbatim from source)" in runlog
+    assert 'OUTPUT_MODE: str = "by_route"' in runlog
+    assert re.search(r"^Routes:\s+101, 202$", runlog, re.M)
+    assert re.search(r"^Service IDs:\s+4$", runlog, re.M)
+    assert re.search(r"^Routes with results:\s+1 of 2$", runlog, re.M)
+    assert re.search(r"^Routes skipped:\s+202$", runlog, re.M)
+    assert re.search(r"^Output fields:\s+.*\btotal_pop\b", runlog, re.M)
+    stops_txt = feed / "stops.txt"
+    digest = hashlib.sha256(stops_txt.read_bytes()).hexdigest()
+    assert f"GTFS stops.txt: {stops_txt}\n  sha256: {digest}" in runlog
+
+
+@pytest.mark.parametrize(("required", "exit_code"), [(True, 1), (False, 0)])
+def test_main_exit_code_when_the_runlog_cannot_be_written(
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    feed: Path,
+    caplog: pytest.LogCaptureFixture,
+    required: bool,
+    exit_code: int,
+) -> None:
+    log_path = _configure_full_run(mod, monkeypatch, feed)
+    monkeypatch.setattr(mod, "REQUIRE_RUN_LOG", required)
+    log_path.mkdir(parents=True)  # a directory where the log file should go
+    with caplog.at_level(logging.ERROR):
+        assert mod.main() == exit_code
+    assert "Error writing run log" in caplog.text
+    assert ("no configuration record" in caplog.text) is required

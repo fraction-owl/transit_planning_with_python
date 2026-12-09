@@ -48,6 +48,9 @@ Outputs:
     - Optional ``express_origin_candidates.csv`` advisory when express routes are
       set: stops ranked by nearby jobs, flagging the job-poor ones as likely
       express origins for review (it never changes any buffer).
+    - ``gtfs_service_demographics_runlog.txt``: run-log sidecar with the verbatim
+      CONFIGURATION block, the resolved settings (including the fields allocated
+      or unavailable), and SHA-256 fingerprints of the inputs.
 
 Typical usage:
     Update the paths in the CONFIGURATION section (or pass the matching CLI
@@ -55,12 +58,14 @@ Typical usage:
 """
 
 import argparse
+import hashlib
 import heapq
 import logging
 import os
 import sys
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, List, Optional, Tuple
 
@@ -74,6 +79,13 @@ from pyproj import CRS, Proj
 from shapely import STRtree
 from shapely.geometry import LineString, Point
 from shapely.ops import substring, unary_union
+
+# Path to this script's own source. Undefined in a Jupyter kernel (no __file__),
+# so fall back to None; the run log handles a missing source gracefully.
+try:
+    SELF_PATH: Optional[Path] = Path(__file__).resolve()
+except NameError:
+    SELF_PATH = None
 
 # =============================================================================
 # CONFIGURATION
@@ -308,6 +320,16 @@ METERS_PER_FOOT: Final[float] = 0.3048
 SQ_METERS_PER_ACRE: Final[float] = 4046.86
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
+
+# When True, a failed run-log write aborts the script so the analyst is never
+# left with outputs that lack a matching configuration record.
+REQUIRE_RUN_LOG: bool = True
+
+# In a Jupyter kernel __file__ is undefined, so the run log cannot read this
+# script's own source to capture the config block verbatim. Optionally point
+# this at the .py on disk to restore verbatim capture. If left empty, the run
+# log falls back to a snapshot of the live config values instead.
+SOURCE_FILE_OVERRIDE: str = r""
 
 # Shipped default for SERVICE_IDS_TO_INCLUDE, so an unedited value can be flagged.
 _DEFAULT_SERVICE_IDS: Final[list[str]] = ["4"]
@@ -2719,6 +2741,257 @@ def load_express_route_ids(
 
 
 # =============================================================================
+# RUN LOG
+# =============================================================================
+
+RUN_LOG_FILENAME: Final[str] = "gtfs_service_demographics_runlog.txt"
+
+
+def sha256_of_file(path: str) -> Optional[str]:
+    """Return the SHA-256 hex digest of *path*, or None if unreadable."""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+# Canonical version lives in utils/run_log.py — keep this copy in sync.
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def _resolve_source_path() -> Optional[Path]:
+    """Return a readable path to this script's source, or None.
+
+    Prefers SOURCE_FILE_OVERRIDE (for notebook runs), then SELF_PATH (defined
+    when running as a .py file). Returns None when neither is available.
+    """
+    override = SOURCE_FILE_OVERRIDE.strip()
+    if override:
+        p = Path(override)
+        if p.is_file():
+            return p
+        logging.warning("SOURCE_FILE_OVERRIDE set but not found: %s", p)
+    return SELF_PATH
+
+
+def _live_config_snapshot() -> str:
+    """Build a best-effort config record from live module globals.
+
+    Used when the source file is unavailable (e.g. running in a Jupyter kernel),
+    so the run log still carries a record of the configuration actually used.
+    Captures UPPER_SNAKE_CASE globals holding simple scalar/sequence values.
+    """
+    g = globals()
+    lines: list[str] = []
+    for name in sorted(g):
+        if name.startswith("_") or name != name.upper():
+            continue
+        val = g[name]
+        if isinstance(val, (str, int, float, bool, list, tuple, type(None))):
+            lines.append(f"{name} = {val!r}")
+    return "\n".join(lines)
+
+
+def _layer_files(label: str, path: str) -> list[tuple[str, str]]:
+    """Return the ``(label, path)`` files that fingerprint a vector layer.
+
+    A shapefile is fingerprinted by its .shp (geometry), .dbf (attributes), and
+    .prj (coordinate system, which the original areas are measured in); any other
+    path, such as a zipped shapefile, by the file itself.
+    """
+    root, ext = os.path.splitext(path)
+    if ext.lower() != ".shp":
+        return [(label, path)]
+    files = [(f"{label} .shp", path)]
+    for sidecar in (".dbf", ".prj"):
+        if os.path.isfile(root + sidecar):
+            files.append((f"{label} {sidecar}", root + sidecar))
+    return files
+
+
+def input_fingerprints(
+    gtfs_input: str,
+    demographics_path: str,
+    pedestrian_network_path: Optional[str] = None,
+    id_files: Sequence[tuple[str, str | Path | None]] = (),
+) -> List[str]:
+    """Return SHA-256 fingerprint lines for the inputs a run read, for provenance.
+
+    A folder GTFS input fingerprints each GTFS file the analysis reads
+    (``shapes.txt`` only when present); a zipped feed fingerprints the archive.
+    Layers are fingerprinted as :func:`_layer_files` describes.
+
+    Args:
+        gtfs_input: The GTFS feed folder or .zip actually used for this run.
+        demographics_path: The demographics layer actually used for this run.
+        pedestrian_network_path: The pedestrian network, when the isochrone
+            method read one; otherwise None.
+        id_files: ``(label, path)`` pairs for the route and stop ID text files;
+            pairs whose path is empty or None are skipped.
+
+    Returns:
+        Formatted "label: path" / "sha256: digest" line pairs for the run log.
+    """
+    targets: list[tuple[str, str]] = []
+    if os.path.isdir(gtfs_input):
+        for name in REQUIRED_GTFS_FILES:
+            targets.append((f"GTFS {name}", os.path.join(gtfs_input, name)))
+        shapes_path = os.path.join(gtfs_input, ROUTE_GEOMETRY_GTFS_FILE)
+        if os.path.isfile(shapes_path):
+            targets.append((f"GTFS {ROUTE_GEOMETRY_GTFS_FILE}", shapes_path))
+    else:
+        targets.append(("GTFS input", gtfs_input))
+    targets += _layer_files("Demographics", demographics_path)
+    if pedestrian_network_path:
+        targets += _layer_files("Pedestrian network", pedestrian_network_path)
+    targets += [(label, str(path)) for label, path in id_files if path]
+
+    lines: list[str] = []
+    for label, path in targets:
+        digest = sha256_of_file(path)
+        lines.append(f"{label}: {path}")
+        lines.append(f"  sha256: {digest if digest else 'unreadable'}")
+    return lines
+
+
+def format_settings(rows: Sequence[tuple[str, object]]) -> List[str]:
+    """Return ``(label, value)`` pairs as aligned ``label: value`` run-log lines."""
+    width = max((len(label) for label, _ in rows), default=0) + 2
+    return [f"{(label + ':').ljust(width)}{value}" for label, value in rows]
+
+
+def _id_list(ids: Iterable[object], empty: str) -> str:
+    """Return *ids* as sorted, comma-separated text, or *empty* if there are none."""
+    items = sorted(str(i) for i in ids)
+    return ", ".join(items) if items else empty
+
+
+def write_run_log(
+    output_dir: str | Path,
+    effective_settings: Sequence[str],
+    fingerprints: Sequence[str],
+) -> bool:
+    """Write a run log of the configuration into *output_dir*.
+
+    When the script's source is readable, the config block is captured
+    verbatim. Otherwise (e.g. a Jupyter kernel with no __file__) it falls back
+    to a live snapshot of the config globals so a run still produces a
+    configuration record. The effective-settings section records the values
+    actually used, which may come from CLI flags or ``run()`` arguments rather
+    than the constants, and the route and stop IDs as resolved from any ID files.
+
+    Args:
+        output_dir: Directory the run log is written into (created if needed).
+        effective_settings: Pre-formatted lines describing the resolved
+            settings for this run.
+        fingerprints: Pre-formatted input fingerprint lines (from
+            :func:`input_fingerprints`).
+
+    Returns:
+        ``True`` if the log was written successfully, ``False`` otherwise.
+    """
+    log_path = Path(output_dir) / RUN_LOG_FILENAME
+
+    source_path = _resolve_source_path()
+    if source_path is not None:
+        try:
+            config_text = extract_config_block(source_path)
+            config_heading = "CONFIGURATION (verbatim from source)"
+            source_label = str(source_path)
+        except (OSError, ValueError) as exc:
+            logging.warning(
+                "Could not extract config block from '%s' (%s); falling back to a live snapshot.",
+                source_path,
+                exc,
+            )
+            config_text = _live_config_snapshot()
+            config_heading = "CONFIGURATION (live snapshot — source unreadable)"
+            source_label = f"{source_path} (unreadable)"
+    else:
+        config_text = _live_config_snapshot()
+        config_heading = "CONFIGURATION (live snapshot — source file unavailable)"
+        source_label = "unavailable (running without __file__, e.g. Jupyter)"
+
+    lines: list[str] = [
+        "=" * 72,
+        "GTFS SERVICE DEMOGRAPHICS RUN LOG",
+        "=" * 72,
+        f"Run timestamp:    {datetime.now().isoformat(timespec='seconds')}",
+        f"Output folder:    {output_dir}",
+        f"Source script:    {source_label}",
+        "",
+        "-" * 72,
+        "EFFECTIVE SETTINGS (constants, CLI flags, or run() arguments, as resolved)",
+        "-" * 72,
+        *effective_settings,
+        "",
+        "-" * 72,
+        "INPUT FINGERPRINTS",
+        "-" * 72,
+        *fingerprints,
+        "",
+        "-" * 72,
+        config_heading,
+        "-" * 72,
+        config_text,
+        "=" * 72,
+    ]
+
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        logging.info("Run log saved to '%s'.", log_path)
+        return True
+    except OSError as exc:
+        logging.error("Error writing run log: %s", exc)
+        return False
+
+
+# =============================================================================
 # MAIN
 # =============================================================================
 
@@ -3151,6 +3424,91 @@ def run(
             )
         else:
             raise ValueError(f"Invalid ANALYSIS_MODE: {analysis_mode}")
+
+        # --------------------------------------------------------------
+        # 5) RUN LOG
+        # --------------------------------------------------------------
+        # Route and stop ID sets are recorded as resolved: the config block
+        # records only the ID-file paths, and those files could be edited later.
+        settings: list[tuple[str, object]] = [
+            ("Analysis mode", mode),
+            ("Service-area method", service_area_method),
+            ("GTFS input", gtfs_data_path),
+            ("Demographics layer", demographics_shp_path),
+            ("Output directory", output_directory),
+            ("Analysis CRS", f"EPSG:{crs_epsg_code} ({analysis_crs.name})"),
+            ("Service IDs", _id_list(service_ids_to_include, "all (every trip, all days)")),
+            ("Routes kept", _id_list(routes_to_include, "all")),
+            ("Routes dropped", _id_list(routes_to_exclude, "none")),
+            ("Stops kept", _id_list(stop_ids_to_include, "all")),
+            ("Stops dropped", _id_list(stop_ids_to_exclude, "none")),
+            ("FIPS filter", _id_list(fips_filter, "none")),
+            ("Demographic features", f"{len(demographics_gdf):,} (after the FIPS filter)"),
+            ("Fields allocated", ", ".join(synthetic_fields)),
+            (
+                "Fields unavailable",
+                ", ".join(f for f in SYNTHETIC_FIELDS if f not in synthetic_fields) or "none",
+            ),
+        ]
+        if service_area_method == "isochrone":
+            settings += [
+                ("Pedestrian network", pedestrian_network_path),
+                ("Walk time (min)", isochrone_walk_time_min),
+                ("Walk speed (mph)", walk_speed_mph),
+                ("Edge buffer (ft)", isochrone_edge_buffer_ft),
+                ("Max snap (ft)", isochrone_max_snap_ft),
+            ]
+        else:
+            settings.append(("Buffer distance (mi)", buffer_distance))
+        if service_area_method == "route_buffer":
+            settings.append(
+                (
+                    "Route geometry",
+                    f"{ROUTE_GEOMETRY_GTFS_FILE} found"
+                    if shapes_df is not None
+                    else f"{ROUTE_GEOMETRY_GTFS_FILE} not found; stop buffers used",
+                )
+            )
+        settings += [
+            ("Express routes", _id_list(express_route_id_set, "none")),
+            ("Express origin stops", _id_list(express_origin_stop_id_set, "none")),
+        ]
+        if express_route_id_set:
+            settings += [
+                ("  Unidirectional", _id_list(unidirectional_route_id_set, "none")),
+                ("  Bidirectional", _id_list(bidirectional_route_id_set, "none")),
+                ("  Origin buffer (mi)", express_origin_buffer_distance),
+                ("  Zero origin employment", express_zero_origin_employment),
+                ("  Zero destination population", express_zero_destination_population),
+                ("  Employment fields", ", ".join(express_employment_fields) or "none"),
+                (
+                    "  Origin advisory",
+                    f"{'on' if express_origin_advisory else 'off'} "
+                    f"({express_origin_jobs_field} below {express_origin_jobs_threshold} "
+                    "of the route's job-richest stop)",
+                ),
+            ]
+        log_ok = write_run_log(
+            output_directory,
+            effective_settings=format_settings(settings),
+            fingerprints=input_fingerprints(
+                str(gtfs_data_path),
+                str(demographics_shp_path),
+                str(pedestrian_network_path) if service_area_method == "isochrone" else None,
+                id_files=[
+                    ("Express routes file", express_routes_file),
+                    ("Unidirectional express routes file", express_unidirectional_routes_file),
+                    ("Bidirectional express routes file", express_bidirectional_routes_file),
+                    ("Express origin stops file", express_origin_stops_file),
+                ],
+            ),
+        )
+        if not log_ok and REQUIRE_RUN_LOG:
+            raise RuntimeError(
+                f"Run log could not be written to '{output_directory}', so this run's outputs "
+                "there have no configuration record. Set REQUIRE_RUN_LOG = False to suppress "
+                "this error when a sidecar file is genuinely impossible."
+            )
 
         logging.info("\nAnalysis completed successfully.")
 

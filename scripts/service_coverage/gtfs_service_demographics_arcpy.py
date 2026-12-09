@@ -47,6 +47,8 @@ Outputs:
   - Clipped polygons with area fields and synthetic metrics:
     loinc_hh, total_hh, minor_pop, total_pop, loinc_jobs, all_jobs (+ extras).
   - Final FC/shapefile; optional per-route CSV.
+  - ``<RUN_TAG>_runlog.txt`` beside the per-route CSV: verbatim CONFIGURATION,
+    resolved settings and output fields, and SHA-256 fingerprints of file inputs.
   - Projected copies of the service-area buffers (proj_buffers_for_clip*.shp),
     kept only when PROJECTED_BUFFERS_DIR is set; otherwise written to ArcPy's
     scratch folder and deleted after the clip.
@@ -58,6 +60,7 @@ Typical usage:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -65,11 +68,20 @@ import tempfile
 import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import arcpy
 import numpy as np
 import pandas as pd
+
+# Path to this script's own source. Undefined in a Jupyter kernel (no __file__),
+# so fall back to None; the run log handles a missing source gracefully.
+try:
+    SELF_PATH: Optional[Path] = Path(__file__).resolve()
+except NameError:
+    SELF_PATH = None
 
 # =============================================================================
 # CONFIGURATION
@@ -150,6 +162,16 @@ BY_ROUTE_WRITE_CSV: bool = True
 BY_ROUTE_EXPORT_FEATURES: bool = False
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
+
+# When True, a failed run-log write ends the run with exit code 1 so the analyst
+# is never left with outputs that lack a matching configuration record.
+REQUIRE_RUN_LOG: bool = True
+
+# In a Jupyter kernel __file__ is undefined, so the run log cannot read this
+# script's own source to capture the config block verbatim. Optionally point
+# this at the .py on disk to restore verbatim capture. If left empty, the run
+# log falls back to a snapshot of the live config values instead.
+SOURCE_FILE_OVERRIDE: str = r""
 
 # === END CONFIG ===
 
@@ -1553,6 +1575,324 @@ def export_final_copy(
 
 
 # =============================================================================
+# RUN LOG
+# =============================================================================
+
+
+def sha256_of_file(path: str) -> Optional[str]:
+    """Return the SHA-256 hex digest of *path*, or None if unreadable."""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+# Canonical version lives in utils/run_log.py — keep this copy in sync.
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def _resolve_source_path() -> Optional[Path]:
+    """Return a readable path to this script's source, or None.
+
+    Prefers SOURCE_FILE_OVERRIDE (for notebook runs), then SELF_PATH (defined
+    when running as a .py file). Returns None when neither is available.
+    """
+    override = SOURCE_FILE_OVERRIDE.strip()
+    if override:
+        p = Path(override)
+        if p.is_file():
+            return p
+        logging.warning("SOURCE_FILE_OVERRIDE set but not found: %s", p)
+    return SELF_PATH
+
+
+def _live_config_snapshot() -> str:
+    """Build a best-effort config record from live module globals.
+
+    Used when the source file is unavailable (e.g. running in a Jupyter kernel),
+    so the run log still carries a record of the configuration actually used.
+    Captures UPPER_SNAKE_CASE globals holding simple scalar/sequence values.
+    """
+    g = globals()
+    lines: list[str] = []
+    for name in sorted(g):
+        if name.startswith("_") or name != name.upper():
+            continue
+        val = g[name]
+        if isinstance(val, (str, int, float, bool, list, tuple, type(None))):
+            lines.append(f"{name} = {val!r}")
+    return "\n".join(lines)
+
+
+def _sidecar_folder(final_export_target: str) -> str:
+    """Return the folder that takes the per-route CSV and the run log.
+
+    That is *final_export_target* itself when it is a folder, or the folder
+    holding it when it is a file geodatabase.
+    """
+    if final_export_target.lower().endswith(".gdb"):
+        return os.path.dirname(final_export_target)
+    return final_export_target
+
+
+def _in_geodatabase(path: str) -> bool:
+    """Return True if *path* names a dataset inside a file geodatabase."""
+    return any(part.lower().endswith(".gdb") for part in path.replace("\\", "/").split("/"))
+
+
+def _layer_files(label: str, path: str) -> List[Tuple[str, str]]:
+    """Return the ``(label, path)`` files that fingerprint a vector layer.
+
+    A shapefile is fingerprinted by its .shp (geometry), .dbf (attributes), and
+    .prj (coordinate system, which the areas are measured in); anything else,
+    including a geodatabase feature class, is listed under its own path.
+    """
+    root, ext = os.path.splitext(path)
+    if ext.lower() != ".shp":
+        return [(label, path)]
+    files = [(f"{label} .shp", path)]
+    for sidecar in (".dbf", ".prj"):
+        if os.path.isfile(root + sidecar):
+            files.append((f"{label} {sidecar}", root + sidecar))
+    return files
+
+
+def input_fingerprints(
+    stops_input_mode: str,
+    stops_feature_class: str,
+    gtfs_folder: str,
+    demographics_fc: str,
+) -> List[str]:
+    """Return SHA-256 fingerprint lines for the inputs a run read, for provenance.
+
+    In "gtfs" mode a folder feed fingerprints each GTFS file the run reads
+    (``calendar.txt`` only when present) and a zipped feed the archive; in
+    "shapefile" mode the stops layer is fingerprinted instead. A feature class
+    inside a file geodatabase is not a single file, so it is listed without a
+    digest.
+
+    Args:
+        stops_input_mode: ``"gtfs"`` or ``"shapefile"``.
+        stops_feature_class: The stops layer read in "shapefile" mode.
+        gtfs_folder: The GTFS folder or .zip read in "gtfs" mode.
+        demographics_fc: The demographics layer the working copy was made from.
+
+    Returns:
+        Formatted "label: path" / "sha256: ..." line pairs for the run log.
+    """
+    targets: List[Tuple[str, str]] = []
+    if stops_input_mode.lower() == "gtfs":
+        if os.path.isdir(gtfs_folder):
+            for name in ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt"):
+                targets.append((f"GTFS {name}", os.path.join(gtfs_folder, name)))
+            calendar_path = os.path.join(gtfs_folder, "calendar.txt")
+            if os.path.isfile(calendar_path):
+                targets.append(("GTFS calendar.txt", calendar_path))
+        else:
+            targets.append(("GTFS input", gtfs_folder))
+    else:
+        targets += _layer_files("Stops", stops_feature_class)
+    targets += _layer_files("Demographics", demographics_fc)
+
+    lines: List[str] = []
+    for label, path in targets:
+        lines.append(f"{label}: {path}")
+        if _in_geodatabase(path):
+            lines.append("  sha256: not computed (geodatabase feature class)")
+        else:
+            digest = sha256_of_file(path)
+            lines.append(f"  sha256: {digest if digest else 'unreadable'}")
+    return lines
+
+
+def format_settings(rows: Sequence[Tuple[str, object]]) -> List[str]:
+    """Return ``(label, value)`` pairs as aligned ``label: value`` run-log lines."""
+    width = max((len(label) for label, _ in rows), default=0) + 2
+    return [f"{(label + ':').ljust(width)}{value}" for label, value in rows]
+
+
+def write_run_log(
+    output_folder: str,
+    effective_settings: Sequence[str],
+    fingerprints: Sequence[str],
+) -> bool:
+    """Write ``<RUN_TAG>_runlog.txt`` into *output_folder*.
+
+    When the script's source is readable, the config block is captured
+    verbatim. Otherwise (e.g. a Jupyter kernel with no __file__) it falls back
+    to a live snapshot of the config globals so a run still produces a
+    configuration record. The effective-settings section records the values as
+    resolved for this run, such as the output fields the demographics layer
+    supports and the routes that produced results.
+
+    Args:
+        output_folder: Directory the run log is written into (created if needed).
+        effective_settings: Pre-formatted lines describing the resolved
+            settings for this run.
+        fingerprints: Pre-formatted input fingerprint lines (from
+            :func:`input_fingerprints`).
+
+    Returns:
+        ``True`` if the log was written successfully, ``False`` otherwise.
+    """
+    log_path = Path(output_folder) / f"{RUN_TAG}_runlog.txt"
+
+    source_path = _resolve_source_path()
+    if source_path is not None:
+        try:
+            config_text = extract_config_block(source_path)
+            config_heading = "CONFIGURATION (verbatim from source)"
+            source_label = str(source_path)
+        except (OSError, ValueError) as exc:
+            logging.warning(
+                "Could not extract config block from '%s' (%s); falling back to a live snapshot.",
+                source_path,
+                exc,
+            )
+            config_text = _live_config_snapshot()
+            config_heading = "CONFIGURATION (live snapshot — source unreadable)"
+            source_label = f"{source_path} (unreadable)"
+    else:
+        config_text = _live_config_snapshot()
+        config_heading = "CONFIGURATION (live snapshot — source file unavailable)"
+        source_label = "unavailable (running without __file__, e.g. Jupyter)"
+
+    lines: List[str] = [
+        "=" * 72,
+        "GTFS SERVICE DEMOGRAPHICS (ARCPY) RUN LOG",
+        "=" * 72,
+        f"Run timestamp:    {datetime.now().isoformat(timespec='seconds')}",
+        f"Output folder:    {output_folder}",
+        f"Source script:    {source_label}",
+        "",
+        "-" * 72,
+        "EFFECTIVE SETTINGS (as resolved for this run)",
+        "-" * 72,
+        *effective_settings,
+        "",
+        "-" * 72,
+        "INPUT FINGERPRINTS",
+        "-" * 72,
+        *fingerprints,
+        "",
+        "-" * 72,
+        config_heading,
+        "-" * 72,
+        config_text,
+        "=" * 72,
+    ]
+
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        logging.info("Run log saved to '%s'.", log_path)
+        return True
+    except OSError as exc:
+        logging.error("Error writing run log: %s", exc)
+        return False
+
+
+def write_run_record(by_route: Optional[pd.DataFrame] = None) -> bool:
+    """Write this run's log beside its outputs; return whether it was written.
+
+    Args:
+        by_route: The per-route results, when per-route output ran; used to
+            record which requested routes produced results.
+
+    Returns:
+        ``True`` if the run log was written, ``False`` otherwise.
+    """
+    stops_mode = STOPS_INPUT_MODE.lower()
+    settings: List[Tuple[str, object]] = [
+        ("Run tag", RUN_TAG),
+        ("Output mode", OUTPUT_MODE),
+        ("Stops input mode", stops_mode),
+    ]
+    if stops_mode == "gtfs":
+        settings += [
+            ("GTFS input", GTFS_FOLDER),
+            ("Routes", ", ".join(str(r) for r in GTFS_ROUTE_SHORT_NAMES or []) or "all"),
+            (
+                "Service IDs",
+                ", ".join(str(s) for s in SERVICE_IDS_TO_INCLUDE) or "all (every trip, all days)",
+            ),
+        ]
+    else:
+        settings.append(("Stops layer", STOPS_FEATURE_CLASS))
+    settings += [
+        ("Demographics layer", DEMOGRAPHICS_FC),
+        ("Final export target", FINAL_EXPORT_TARGET),
+        ("Buffer distance (mi)", BUFFER_DISTANCE_MILES),
+        (
+            "Processing CRS",
+            f"WKID {PROCESS_CRS_WKID}" if PROCESS_CRS_WKID else "none (inputs' own)",
+        ),
+        ("Output fields", ", ".join(resolved_clipped_fields(DEMOGRAPHICS_FC))),
+    ]
+    if by_route is not None:
+        requested = [str(r) for r in GTFS_ROUTE_SHORT_NAMES or []]
+        done = (
+            set(by_route["route_short_name"].astype(str))
+            if "route_short_name" in by_route.columns
+            else set()
+        )
+        skipped = [r for r in requested if r not in done]
+        settings += [
+            ("Routes with results", f"{len(requested) - len(skipped)} of {len(requested)}"),
+            ("Routes skipped", ", ".join(skipped) or "none"),
+        ]
+    return write_run_log(
+        _sidecar_folder(FINAL_EXPORT_TARGET),
+        format_settings(settings),
+        input_fingerprints(STOPS_INPUT_MODE, STOPS_FEATURE_CLASS, GTFS_FOLDER, DEMOGRAPHICS_FC),
+    )
+
+
+# =============================================================================
 # CONSOLIDATED EXECUTION HELPERS
 # =============================================================================
 
@@ -1773,11 +2113,7 @@ def _run_by_route(
 
     # CSV output adjacent to the target (folder or alongside GDB)
     if BY_ROUTE_WRITE_CSV and not df.empty:
-        out_dir = (
-            FINAL_EXPORT_TARGET
-            if not FINAL_EXPORT_TARGET.lower().endswith(".gdb")
-            else os.path.dirname(FINAL_EXPORT_TARGET)
-        )
+        out_dir = _sidecar_folder(FINAL_EXPORT_TARGET)
         ensure_dir(out_dir)
         csv_path = os.path.join(out_dir, f"{RUN_TAG}_by_route_summary.csv")
         df.to_csv(csv_path, index=False)
@@ -1801,7 +2137,8 @@ def main() -> int:
 
     Returns:
         Process exit code: 0 on success, 1 on failure (including demographic
-        values, areas, or generated geometry that fail validation), 2 if required
+        values, areas, or generated geometry that fail validation, and a run log
+        that could not be written while REQUIRE_RUN_LOG is set), 2 if required
         CONFIGURATION values are still placeholders, a requested service_id has
         no trips in the feed, or the selected routes have none on that day.
     """
@@ -1872,13 +2209,14 @@ def main() -> int:
             )
 
     working_fc: Optional[str] = None
+    by_route_df: Optional[pd.DataFrame] = None
     try:
         # Analysis fields are written only to this copy, never to DEMOGRAPHICS_FC.
         working_fc = prepare_working_demographics(DEMOGRAPHICS_FC, run_tag=RUN_TAG)
         if run_network:
             _run_network_total(stops_layer, demographics_fc=working_fc)
         if run_by_route:
-            _ = _run_by_route(
+            by_route_df = _run_by_route(
                 GTFS_FOLDER,
                 list(GTFS_ROUTE_SHORT_NAMES or []),
                 SERVICE_IDS_TO_INCLUDE,
@@ -1896,6 +2234,15 @@ def main() -> int:
                     arcpy.management.Delete(working_fc)
             except Exception as exc:  # noqa: BLE001
                 logging.warning("Could not delete working copy '%s' (%s)", working_fc, exc)
+
+    if not write_run_record(by_route_df) and REQUIRE_RUN_LOG:
+        logging.error(
+            "Run log could not be written to '%s', so this run's outputs have no "
+            "configuration record. Set REQUIRE_RUN_LOG = False to suppress this error "
+            "when a sidecar file is genuinely impossible.",
+            _sidecar_folder(FINAL_EXPORT_TARGET),
+        )
+        return 1
 
     logging.info("Processing completed successfully.")
     return 0

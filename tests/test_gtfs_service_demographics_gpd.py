@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
+import re
 import zipfile
 from pathlib import Path
 
@@ -1312,6 +1314,147 @@ def test_run_stops_on_an_unusable_count_without_a_traceback(
     assert len(errors) == 1
     assert "demographic count 'total_pop' has" in errors[0].getMessage()
     assert errors[0].exc_info is None
+
+
+# ---------------------------------------------------------------------------
+# Run log
+# ---------------------------------------------------------------------------
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _route_mode_argv(
+    tmp_path: Path, dc_gtfs_dir: Path, dc_gtfs: dict[str, pd.DataFrame]
+) -> list[str]:
+    """CLI args for a route-mode run on the mock feed and a 3 x 3 block grid."""
+    final_routes = get_included_routes(dc_gtfs["routes"], [], [])
+    stops_gdf = _stops_to_points_gdf(
+        dc_gtfs["trips"], dc_gtfs["stop_times"], dc_gtfs["stops"], final_routes, [], []
+    )
+    assert stops_gdf is not None
+    _block_grid(stops_gdf).to_file(tmp_path / "blocks.shp")
+    return [
+        "--gtfs-path",
+        str(dc_gtfs_dir),
+        "--demographics-shp",
+        str(tmp_path / "blocks.shp"),
+        "--output-dir",
+        str(tmp_path / "out"),
+        "--analysis-mode",
+        "route",
+        "--service-ids",
+        *_FIXTURE_SERVICE_IDS,
+    ]
+
+
+def test_main_writes_runlog_with_config_settings_and_fingerprints(
+    tmp_path: Path, dc_gtfs_dir: Path, dc_gtfs: dict[str, pd.DataFrame]
+) -> None:
+    express_file = tmp_path / "express.txt"
+    express_file.write_text("# no express routes in this feed\n", encoding="utf-8")
+    argv = _route_mode_argv(tmp_path, dc_gtfs_dir, dc_gtfs)
+    assert main([*argv, "--express-routes-file", str(express_file)]) == 0
+
+    runlog = (tmp_path / "out" / "gtfs_service_demographics_runlog.txt").read_text(encoding="utf-8")
+    # The config block is verbatim from source; the settings are as resolved,
+    # so the CLI's route mode wins over the block's "network".
+    assert "CONFIGURATION (verbatim from source)" in runlog
+    assert 'ANALYSIS_MODE = "network"' in runlog
+    assert re.search(r"^Analysis mode:\s+route$", runlog, re.M)
+    assert re.search(r"^Service IDs:\s+weekday$", runlog, re.M)
+    assert re.search(r"^Demographic features:\s+9 ", runlog, re.M)
+    # The layer carries only total_pop; the other configured fields are named as
+    # unavailable rather than left out silently.
+    assert re.search(r"^Fields allocated:\s+total_pop$", runlog, re.M)
+    assert re.search(r"^Fields unavailable:\s+total_hh, tot_empl, ", runlog, re.M)
+    shp = tmp_path / "blocks.shp"
+    assert f"Demographics .shp: {shp}\n  sha256: {_sha256(shp.read_bytes())}" in runlog
+    assert f"Demographics .prj: {shp.with_suffix('.prj')}" in runlog
+    assert f"GTFS stops.txt: {dc_gtfs_dir / 'stops.txt'}" in runlog
+    assert f"Express routes file: {express_file}" in runlog
+    assert "unreadable" not in runlog
+
+
+@pytest.mark.parametrize(("required", "exit_code"), [(True, 1), (False, 0)])
+def test_unwritable_runlog_fails_the_run_only_when_required(
+    tmp_path: Path,
+    dc_gtfs_dir: Path,
+    dc_gtfs: dict[str, pd.DataFrame],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    required: bool,
+    exit_code: int,
+) -> None:
+    import scripts.service_coverage.gtfs_service_demographics_gpd as mod
+
+    monkeypatch.setattr(mod, "REQUIRE_RUN_LOG", required)
+    argv = _route_mode_argv(tmp_path, dc_gtfs_dir, dc_gtfs)
+    # A directory where the log file should go makes the write itself fail.
+    (tmp_path / "out" / mod.RUN_LOG_FILENAME).mkdir(parents=True)
+    with caplog.at_level(logging.ERROR):
+        assert main(argv) == exit_code
+    assert "Error writing run log" in caplog.text
+    assert ("no configuration record" in caplog.text) is required
+
+
+def test_write_run_log_falls_back_to_a_live_snapshot_without_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.service_coverage.gtfs_service_demographics_gpd as mod
+
+    monkeypatch.setattr(mod, "SELF_PATH", None)  # as in a Jupyter kernel
+    monkeypatch.setattr(mod, "SOURCE_FILE_OVERRIDE", "")
+    assert mod.write_run_log(tmp_path / "new", ["Analysis mode: route"], ["GTFS input: x"])
+    runlog = (tmp_path / "new" / mod.RUN_LOG_FILENAME).read_text(encoding="utf-8")
+    assert "CONFIGURATION (live snapshot — source file unavailable)" in runlog
+    assert "ANALYSIS_MODE = 'network'" in runlog
+    assert "Analysis mode: route" in runlog
+
+    # Pointing SOURCE_FILE_OVERRIDE at the script restores verbatim capture.
+    monkeypatch.setattr(mod, "SOURCE_FILE_OVERRIDE", mod.__file__)
+    assert mod.write_run_log(tmp_path / "new", [], [])
+    runlog = (tmp_path / "new" / mod.RUN_LOG_FILENAME).read_text(encoding="utf-8")
+    assert "CONFIGURATION (verbatim from source)" in runlog
+
+
+def test_input_fingerprints_cover_feeds_layers_and_id_files(tmp_path: Path) -> None:
+    import scripts.service_coverage.gtfs_service_demographics_gpd as mod
+
+    feed = tmp_path / "feed"
+    feed.mkdir()
+    for name in _REQUIRED_GTFS:
+        (feed / name).write_bytes(name.encode())
+    blocks = tmp_path / "blocks.shp"
+    blocks.write_bytes(b"shp")
+    blocks.with_suffix(".dbf").write_bytes(b"dbf")  # no .prj beside it
+    network = tmp_path / "centerlines.zip"
+    network.write_bytes(b"zip")
+    ids = tmp_path / "origins.txt"
+    ids.write_bytes(b"S1\n")
+
+    lines = mod.input_fingerprints(
+        str(feed),
+        str(blocks),
+        str(network),
+        id_files=[("Express origin stops file", ids), ("Express routes file", None)],
+    )
+    expected = [(f"GTFS {n}", feed / n, n.encode()) for n in _REQUIRED_GTFS]  # no shapes.txt
+    expected += [
+        ("Demographics .shp", blocks, b"shp"),
+        ("Demographics .dbf", blocks.with_suffix(".dbf"), b"dbf"),
+        ("Pedestrian network", network, b"zip"),
+        ("Express origin stops file", ids, b"S1\n"),
+    ]
+    assert lines == [
+        line
+        for label, path, data in expected
+        for line in (f"{label}: {path}", f"  sha256: {_sha256(data)}")
+    ]
+
+    zipped = mod.input_fingerprints(str(tmp_path / "missing.zip"), str(network))
+    assert zipped[:2] == [f"GTFS input: {tmp_path / 'missing.zip'}", "  sha256: unreadable"]
 
 
 # ---------------------------------------------------------------------------
