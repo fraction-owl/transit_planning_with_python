@@ -87,6 +87,34 @@ def test_county_filter_from_fips_file_replaces_inline_list(
     assert sorted(df["GEO_ID"]) == sorted(_BLOCKS)
 
 
+def test_main_exits_2_when_fips_file_is_unusable(
+    mod: types.ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The unedited sample lists no codes, so the run stops before the CSV stage and
+    # before any geoprocessing call.
+    combined = tmp_path / "out" / "combined_blocks.csv"
+    for name, value in {
+        "INPUT_CSV_DIR": str(tmp_path / "census"),
+        "INPUT_SHP_DIR": str(tmp_path / "tiger"),
+        "INTERMEDIATE_COMBINED_CSV": str(combined),
+        "INTERMEDIATE_MERGED_SHP": str(tmp_path / "out" / "merged_blocks.shp"),
+        "FINAL_JOINED_FEATURES": str(tmp_path / "out" / "blocks_with_attrs.shp"),
+        "FIPS_FILE": "sample_data/county_fips_example.txt",
+    }.items():
+        monkeypatch.setattr(mod, name, value)
+    gp_errors: list[str] = []
+    monkeypatch.setattr(mod.arcpy, "AddError", gp_errors.append, raising=False)
+    with caplog.at_level(logging.ERROR), pytest.raises(SystemExit) as exit_info:
+        mod.main()
+    assert exit_info.value.code == 2
+    assert "lists no codes" in caplog.text
+    assert any("lists no codes" in msg for msg in gp_errors)
+    assert not combined.exists()
+
+
 def test_duplicated_inputs_do_not_multiply_rows(mod: types.ModuleType, tmp_path: Path) -> None:
     # The same block and tract rows supplied twice used to fan out to 2 x 2 rows per
     # block; identical repeats now collapse before any merge.
