@@ -1865,12 +1865,6 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if str(INPUT_CSV_DIR) == _DEFAULT_INPUT_CSV_DIR or str(INPUT_SHP_DIR) == _DEFAULT_INPUT_SHP_DIR:
-        logging.warning(
-            "INPUT_CSV_DIR and/or INPUT_SHP_DIR are still set to placeholder values. "
-            "Please update them in the CONFIGURATION section before running."
-        )
-        return 2
     code = run_pipeline()
     if code == 0:
         logging.info("Script completed successfully.")

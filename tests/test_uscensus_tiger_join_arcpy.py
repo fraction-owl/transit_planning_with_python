@@ -129,17 +129,24 @@ def test_main_returns_2_when_fips_file_is_unusable(
 
 
 @pytest.mark.parametrize(
-    "setting", ["INTERMEDIATE_COMBINED_CSV", "INTERMEDIATE_MERGED_SHP", "FINAL_JOINED_FEATURES"]
+    "setting",
+    [
+        "INPUT_CSV_DIR",
+        "INPUT_SHP_DIR",
+        "INTERMEDIATE_COMBINED_CSV",
+        "INTERMEDIATE_MERGED_SHP",
+        "FINAL_JOINED_FEATURES",
+    ],
 )
-def test_main_returns_2_when_an_output_path_is_a_placeholder(
+def test_main_returns_2_when_a_path_is_a_placeholder(
     mod: types.ModuleType,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     setting: str,
 ) -> None:
-    # main() checks only the two input folders. run_pipeline() catches the output
-    # placeholders, and used to return None so main() reported success (0).
+    # run_pipeline() checks all five paths. An output placeholder used to make it
+    # return None, so main() reported success (0) after doing nothing.
     _configure_main(mod, monkeypatch, tmp_path, **{setting: getattr(mod, f"_DEFAULT_{setting}")})
     with caplog.at_level(logging.INFO):
         assert mod.main() == 2
