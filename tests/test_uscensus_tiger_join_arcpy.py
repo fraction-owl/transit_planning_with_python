@@ -20,6 +20,7 @@ MODULE = "scripts.national_data_tools.uscensus_tiger_join_arcpy"
 
 _BLOCKS = ("1000000US110010001001001", "1000000US110010001001002", "1000000US240310001001001")
 _TRACTS = ("1400000US11001000100", "1400000US24031000100")
+FIPS_FIXTURE = Path("tests/fixtures/county_fips.txt")
 
 
 @pytest.fixture()
@@ -66,6 +67,24 @@ def test_county_filter_without_tract_tables(mod: types.ModuleType, tmp_path: Pat
     _write_pop(tmp_path)
     df = mod.build_joined_table_from_folder(tmp_path, county_fips_filter=["24031"])
     assert df["GEO_ID"].tolist() == [_BLOCKS[2]]
+
+
+def test_county_filter_from_fips_file_replaces_inline_list(
+    mod: types.ModuleType, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # tests/fixtures/county_fips.txt lists 11001, 24031 and 51059. The file replaces
+    # the inline list (51013 here), so the 24033 block is dropped and the rest kept.
+    _write_csv(
+        tmp_path / "DECENNIALPL2020.P1-Data.csv",
+        "GEO_ID,NAME,P1_001N",
+        *[f"{geo},Block,100" for geo in (*_BLOCKS, "1000000US240330001001001")],
+    )
+    with caplog.at_level(logging.WARNING):
+        codes = mod.resolve_fips_filter(["51013"], FIPS_FIXTURE)
+    assert codes == ["11001", "24031", "51059"]
+    assert "ignoring the inline list" in caplog.text
+    df = mod.build_joined_table_from_folder(tmp_path, county_fips_filter=codes)
+    assert sorted(df["GEO_ID"]) == sorted(_BLOCKS)
 
 
 def test_duplicated_inputs_do_not_multiply_rows(mod: types.ModuleType, tmp_path: Path) -> None:
