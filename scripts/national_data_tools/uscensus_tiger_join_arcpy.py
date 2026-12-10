@@ -55,7 +55,6 @@ import io
 import logging
 import os
 import re
-import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -1767,8 +1766,14 @@ def join_blocks_to_attributes(
 # =============================================================================
 
 
-def run_pipeline() -> None:
-    """Run CSV merge → TIGER merge/filter → join → outputs."""
+def run_pipeline() -> int:
+    """Run CSV merge → TIGER merge/filter → join → outputs.
+
+    Returns:
+        Process exit code: 0 on success, 1 if a pipeline stage fails, 2 if
+        required CONFIGURATION values are still placeholders or FIPS_FILE cannot
+        be used.
+    """
     logging.basicConfig(
         level=LOG_LEVEL,
         format="%(asctime)s | %(levelname)s | %(message)s",
@@ -1799,14 +1804,14 @@ def run_pipeline() -> None:
         defaults_found = True
     if defaults_found:
         logging.info("No processing performed. Update the configuration paths and re-run.")
-        return
+        return 2
 
     try:
         fips_to_filter = resolve_fips_filter(FIPS_TO_FILTER, FIPS_FILE)
     except ValueError as exc:
         logging.error("%s", exc)
         _gp(str(exc), "error")
-        sys.exit(2)
+        return 2
 
     try:
         # 1) CSV stage: build combined attributes
@@ -1843,7 +1848,9 @@ def run_pipeline() -> None:
     except Exception as exc:  # noqa: BLE001
         logging.exception("Pipeline failed: %s", exc)
         _gp(f"Pipeline failed: {exc}", "error")
-        sys.exit(1)
+        return 1
+
+    return 0
 
 
 def main() -> int:
@@ -1864,9 +1871,10 @@ def main() -> int:
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
-    run_pipeline()
-    logging.info("Script completed successfully.")
-    return 0
+    code = run_pipeline()
+    if code == 0:
+        logging.info("Script completed successfully.")
+    return code
 
 
 if __name__ == "__main__":
