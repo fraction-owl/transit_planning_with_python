@@ -1130,13 +1130,13 @@ def _configure_main(
 def test_main_filters_on_county_fips_file_instead_of_inline_list(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    fips_file = tmp_path / "county_fips.txt"
-    fips_file.write_text("24031  Montgomery County\n", encoding="utf-8")
-    mod, out_csv = _configure_main(monkeypatch, tmp_path, fips_file)
+    # tests/fixtures/county_fips.txt lists 11001, 24031 and 51059; the inline list
+    # has only 11001, so the 24031 block shows the file was used.
+    mod, out_csv = _configure_main(monkeypatch, tmp_path, Path("tests/fixtures/county_fips.txt"))
     with caplog.at_level(logging.WARNING):
         assert mod.main() == 0
     out = pd.read_csv(out_csv, dtype={"FIPS": str})
-    assert out["FIPS"].tolist() == ["24031"]
+    assert out["FIPS"].tolist() == ["11001", "24031"]
     assert "ignoring the inline list" in caplog.text
 
 

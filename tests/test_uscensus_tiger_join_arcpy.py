@@ -1,8 +1,8 @@
 """Tests for the pandas (CSV) stage of scripts/national_data_tools/uscensus_tiger_join_arcpy.py.
 
 ArcPy is unavailable outside ArcGIS Pro, so a minimal stand-in module is installed
-for the import. Only the pandas-level CSV stage is exercised; no geoprocessing
-function is called.
+for the import. Only the pandas-level CSV stage and main()'s exit codes are
+exercised; no geoprocessing function is called.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import sys
 import types
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -20,6 +21,7 @@ MODULE = "scripts.national_data_tools.uscensus_tiger_join_arcpy"
 
 _BLOCKS = ("1000000US110010001001001", "1000000US110010001001002", "1000000US240310001001001")
 _TRACTS = ("1400000US11001000100", "1400000US24031000100")
+FIPS_FIXTURE = Path("tests/fixtures/county_fips.txt")
 
 
 @pytest.fixture()
@@ -66,6 +68,104 @@ def test_county_filter_without_tract_tables(mod: types.ModuleType, tmp_path: Pat
     _write_pop(tmp_path)
     df = mod.build_joined_table_from_folder(tmp_path, county_fips_filter=["24031"])
     assert df["GEO_ID"].tolist() == [_BLOCKS[2]]
+
+
+def test_county_filter_from_fips_file_replaces_inline_list(
+    mod: types.ModuleType, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # tests/fixtures/county_fips.txt lists 11001, 24031 and 51059. The file replaces
+    # the inline list (51013 here), so the 24033 block is dropped and the rest kept.
+    _write_csv(
+        tmp_path / "DECENNIALPL2020.P1-Data.csv",
+        "GEO_ID,NAME,P1_001N",
+        *[f"{geo},Block,100" for geo in (*_BLOCKS, "1000000US240330001001001")],
+    )
+    with caplog.at_level(logging.WARNING):
+        codes = mod.resolve_fips_filter(["51013"], FIPS_FIXTURE)
+    assert codes == ["11001", "24031", "51059"]
+    assert "ignoring the inline list" in caplog.text
+    df = mod.build_joined_table_from_folder(tmp_path, county_fips_filter=codes)
+    assert sorted(df["GEO_ID"]) == sorted(_BLOCKS)
+
+
+def _configure_main(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **overrides: Any
+) -> list[str]:
+    """Point the path settings under *tmp_path*, apply *overrides*, and collect AddError calls.
+
+    The census folder is never created, so a run that gets past configuration fails
+    in the CSV stage, before any geoprocessing call.
+    """
+    settings = {
+        "INPUT_CSV_DIR": str(tmp_path / "census"),
+        "INPUT_SHP_DIR": str(tmp_path / "tiger"),
+        "INTERMEDIATE_COMBINED_CSV": str(tmp_path / "out" / "combined_blocks.csv"),
+        "INTERMEDIATE_MERGED_SHP": str(tmp_path / "out" / "merged_blocks.shp"),
+        "FINAL_JOINED_FEATURES": str(tmp_path / "out" / "blocks_with_attrs.shp"),
+        **overrides,
+    }
+    for name, value in settings.items():
+        monkeypatch.setattr(mod, name, value)
+    gp_errors: list[str] = []
+    monkeypatch.setattr(mod.arcpy, "AddError", gp_errors.append, raising=False)
+    return gp_errors
+
+
+def test_main_returns_2_when_fips_file_is_unusable(
+    mod: types.ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The unedited sample lists no codes, so the run stops before the CSV stage.
+    gp_errors = _configure_main(
+        mod, monkeypatch, tmp_path, FIPS_FILE="sample_data/county_fips_example.txt"
+    )
+    with caplog.at_level(logging.ERROR):
+        assert mod.main() == 2
+    assert "lists no codes" in caplog.text
+    assert any("lists no codes" in msg for msg in gp_errors)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "INPUT_CSV_DIR",
+        "INPUT_SHP_DIR",
+        "INTERMEDIATE_COMBINED_CSV",
+        "INTERMEDIATE_MERGED_SHP",
+        "FINAL_JOINED_FEATURES",
+    ],
+)
+def test_main_returns_2_when_a_path_is_a_placeholder(
+    mod: types.ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    setting: str,
+) -> None:
+    # run_pipeline() checks all five paths. An output placeholder used to make it
+    # return None, so main() reported success (0) after doing nothing.
+    _configure_main(mod, monkeypatch, tmp_path, **{setting: getattr(mod, f"_DEFAULT_{setting}")})
+    with caplog.at_level(logging.INFO):
+        assert mod.main() == 2
+    assert f"{setting} is still the placeholder value" in caplog.text
+    assert "Script completed successfully" not in caplog.text
+
+
+def test_main_returns_1_when_a_pipeline_stage_fails(
+    mod: types.ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    gp_errors = _configure_main(mod, monkeypatch, tmp_path)
+    with caplog.at_level(logging.INFO):
+        assert mod.main() == 1
+    assert "No POP_FILES (P1) found" in caplog.text
+    assert any(msg.startswith("Pipeline failed:") for msg in gp_errors)
+    assert "Script completed successfully" not in caplog.text
 
 
 def test_duplicated_inputs_do_not_multiply_rows(mod: types.ModuleType, tmp_path: Path) -> None:
