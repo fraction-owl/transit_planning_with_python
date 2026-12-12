@@ -154,6 +154,7 @@ SERVICE_DATE: str = ""
 SUMMARY_FILENAME = "route_transfers_summary.csv"
 DETAIL_FILENAME = "route_transfers_detail.csv"
 WRITE_DETAIL = True
+REQUIRE_RUN_LOG: bool = True
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 
@@ -1582,13 +1583,87 @@ def build_output_tables(
             )
 
     summary = pd.DataFrame(summary_rows).sort_values(["agency_id", "route_short_name", "route_id"])
-    detail = pd.DataFrame(detail_rows)
+    detail = pd.DataFrame(
+        detail_rows,
+        columns=[
+            "target_agency_id",
+            "target_route_id",
+            "target_route_short_name",
+            "connector_agency_id",
+            "connector_route_id",
+            "connector_route_short_name",
+            "connector_label",
+            "cross_agency",
+            "qualifying_stop_pairs",
+            "nearest_walk_distance_m",
+            "min_transfer_wait_min",
+        ],
+    )
     return summary, detail
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
+
+
+# Copied from utils/run_log.py to keep this script standalone.
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def write_run_logs(
+    paths: list[Path], gtfs_dir: str, day: str, service_date: Optional[dt.date]
+) -> None:
+    """Record the configuration and command-line overrides beside each CSV."""
+    source = Path(__file__).resolve()
+    config = extract_config_block(source)
+    text = (
+        f"Timestamp: {dt.datetime.now().astimezone().isoformat()}\n"
+        f"Source: {source}\nGTFS: {gtfs_dir}\nDay: {day}\nService date: {service_date}\n"
+        f"# === BEGIN CONFIG ===\n{config}\n# === END CONFIG ===\n"
+    )
+    for path in paths:
+        path.with_name(f"{path.stem}_runlog.txt").write_text(text, encoding="utf-8")
 
 
 def notebook_safe_argv(argv: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -1746,11 +1821,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     os.makedirs(output_dir, exist_ok=True)
     summary_path = output_dir / SUMMARY_FILENAME
+    detail_path = output_dir / DETAIL_FILENAME
+    paths = [summary_path, detail_path] if WRITE_DETAIL else [summary_path]
+    try:
+        write_run_logs(paths, gtfs_dir, day_token, service_date)
+    except (OSError, ValueError) as exc:
+        if REQUIRE_RUN_LOG:
+            logging.error("Cannot write required run log: %s", exc)
+            return 1
+        logging.warning("Run log unavailable: %s", exc)
+
     summary.to_csv(summary_path, index=False)
     logging.info("Wrote summary for %d target route(s) -> %s", len(summary), summary_path)
 
     if WRITE_DETAIL:
-        detail_path = output_dir / DETAIL_FILENAME
         detail.to_csv(detail_path, index=False)
         logging.info("Wrote %d transfer pair(s) -> %s", len(detail), detail_path)
 
