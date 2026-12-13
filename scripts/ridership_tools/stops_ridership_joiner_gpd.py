@@ -10,7 +10,9 @@ Outputs:
     starting with the run log, which is written before anything is exported.
 
     - Stops with ridership attributes (one file, or split by route)
-    - CSV summaries (per-stop and optional per-polygon aggregation)
+    - CSV summaries (per-stop and optional per-polygon aggregation). A stop on a
+      polygon's edge counts as in it; a stop touching several polygons gets the
+      lowest POLYGON_JOIN_FIELD.
     - ridership_reconciliation.csv (matched vs. unmatched vs. blank-STOP_ID totals;
       in-polygon, on-boundary, and outside-polygon totals when polygons are used;
       and the sum of negative values included) and unmatched_ridership.csv (the
@@ -140,8 +142,9 @@ EXCEL_ALIGHT_FIELD = "XALIGHTINGS"
 OUT_BOARD = "XBOARD"
 OUT_ALIGHT = "XALIGHT"
 OUT_TOTAL = "XTOTAL"
-# 1 = stop lies on a polygon boundary and inside no polygon (polygon joins use
-# "within", so such stops get no polygon); 0 otherwise. Only when POLYGON_LAYER is set.
+# 1 = stop lies on a polygon boundary and inside no polygon; it still counts toward
+# the polygon it was assigned to (the lowest POLYGON_JOIN_FIELD among those it
+# touches). 0 otherwise. Only when POLYGON_LAYER is set.
 OUT_ON_EDGE = "POLY_EDGE"
 
 # RIDERSHIP VALUES ----------------------------------------------------------
@@ -398,6 +401,28 @@ def _require_unique_polygon_ids(polygons: gpd.GeoDataFrame) -> None:
         )
 
 
+def _one_polygon_per_stop(joined: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Keep one polygon per stop: the lowest POLYGON_JOIN_FIELD among its matches.
+
+    *joined* is a left ``sjoin`` of stops to polygons, indexed by stop. A stop
+    on a shared edge or vertex, or inside overlapping polygons, has one row per
+    polygon; keeping one stops its ridership being counted in each. Blank IDs
+    sort last. The ArcPy twin applies the same rule, so both pick the same polygon.
+    """
+    multi = joined.index.duplicated(keep=False)
+    if not multi.any():
+        return joined
+    logging.info(
+        "%d stop(s) touch more than one polygon; each is assigned to the lowest %s.",
+        joined.index[multi].nunique(),
+        POLYGON_JOIN_FIELD,
+    )
+    ids = joined[POLYGON_JOIN_FIELD]
+    ordered = joined.assign(_blank_id=ids.isna() | ids.astype(str).str.strip().eq(""))
+    ordered = ordered.sort_values(["_blank_id", POLYGON_JOIN_FIELD], na_position="last")
+    return ordered[~ordered.index.duplicated(keep="first")].drop(columns="_blank_id")
+
+
 def output_path(run_dir: Path, base: str, route: Optional[str] = None) -> Path:
     """Build an output file path (under run_dir/VECTOR_SUBDIR) for the chosen output format."""
     suffix = ".gpkg" if OUT_FORMAT.lower() == "gpkg" else ".shp"
@@ -594,8 +619,12 @@ def spatial_join_to_polygons(
 ) -> tuple[gpd.GeoDataFrame, Optional[gpd.GeoDataFrame]]:
     """Optionally spatial-join stops to polygons; returns (stops_joined, polygons_or_none).
 
-    Adds OUT_ON_EDGE (1/0) flagging stops that lie on a polygon boundary but
-    inside no polygon, so the reconciliation can report them separately.
+    A stop on a polygon's boundary counts as in that polygon, as in the ArcPy
+    twin. A stop that touches more than one polygon (a shared edge or vertex,
+    or overlapping polygons) is assigned to the one with the lowest
+    POLYGON_JOIN_FIELD, so it is counted once. Adds OUT_ON_EDGE (1/0) flagging
+    stops that lie on a polygon boundary but inside no polygon, so the
+    reconciliation can report them separately.
     """
     if not POLYGON_LAYER:
         logging.info("POLYGON_LAYER is None; skipping spatial join.")
@@ -615,13 +644,14 @@ def spatial_join_to_polygons(
 
     stops, polygons = _to_common_crs(stops, polygons)
 
-    # "within" = point must lie inside polygon. Use "intersects" if you want boundary hits.
-    # Stops exactly on a boundary therefore get no polygon; they are flagged in
-    # OUT_ON_EDGE and reported as matched_on_polygon_boundary in the reconciliation.
-    joined = gpd.sjoin(stops, polygons, how="left", predicate="within")
-    not_within = stops.loc[joined.index[joined["index_right"].isna()].unique()]
-    on_edge = gpd.sjoin(not_within, polygons, how="inner", predicate="touches").index
-    joined[OUT_ON_EDGE] = joined.index.isin(on_edge).astype(int)
+    # "intersects" = a stop exactly on a boundary counts as in the polygon, matching the
+    # ArcPy twin's INTERSECT. Such stops are flagged in OUT_ON_EDGE and reported as
+    # matched_on_polygon_boundary in the reconciliation.
+    joined = gpd.sjoin(stops, polygons, how="left", predicate="intersects")
+    joined = _one_polygon_per_stop(joined).loc[stops.index]
+    inside = gpd.sjoin(stops, polygons[["geometry"]], how="inner", predicate="within").index
+    on_edge = joined["index_right"].notna() & ~joined.index.isin(inside)
+    joined[OUT_ON_EDGE] = on_edge.astype(int)
     joined = joined.drop(
         columns=[c for c in joined.columns if c.startswith("index_")], errors="ignore"
     )
@@ -892,7 +922,8 @@ def build_reconciliation(
         (reconciliation, unmatched_rows). reconciliation has one row per
         category with boardings/alightings/TOTAL sums: matched_to_stops
         (split into matched_in_polygon / matched_on_polygon_boundary /
-        matched_outside_polygons when polygons were joined), no_stop_match,
+        matched_outside_polygons when polygons were joined; the polygon totals
+        carry the first two), no_stop_match,
         blank_stop_id, and grand_total (the filtered input). A last row,
         of_which_negative_values, sums only the negative boardings and
         alightings already included above; it is not a separate category.
@@ -907,11 +938,11 @@ def build_reconciliation(
     rows = [{"category": "matched_to_stops", **matched[metrics].sum().to_dict()}]
     if polygons_joined:
         in_polygon = matched[POLYGON_JOIN_FIELD].notna()
-        on_edge = ~in_polygon & (matched[OUT_ON_EDGE] == 1)
+        on_edge = in_polygon & (matched[OUT_ON_EDGE] == 1)
         for category, mask in (
-            ("matched_in_polygon", in_polygon),
+            ("matched_in_polygon", in_polygon & ~on_edge),
             ("matched_on_polygon_boundary", on_edge),
-            ("matched_outside_polygons", ~in_polygon & ~on_edge),
+            ("matched_outside_polygons", ~in_polygon),
         ):
             rows.append({"category": category, **matched.loc[mask, metrics].sum().to_dict()})
     rows.append({"category": "no_stop_match", **df_excel.loc[no_match, metrics].sum().to_dict()})

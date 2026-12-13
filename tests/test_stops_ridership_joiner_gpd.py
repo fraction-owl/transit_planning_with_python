@@ -976,8 +976,52 @@ def test_build_reconciliation_reports_boundary_stop_separately() -> None:
     assert totals["matched_on_polygon_boundary"] == pytest.approx(5.0)
     assert totals["matched_outside_polygons"] == pytest.approx(0.0)
     assert joined.set_index("stop_code")["POLY_EDGE"].to_dict() == {"1001": 0, "2002": 1}
+    assert joined.set_index("stop_code")["GEOID"].to_dict() == {"1001": "P1", "2002": "P1"}
+    # A boundary stop counts toward its polygon, as in the ArcPy twin.
     poly_out = target.aggregate_by_polygon(matched, polys)
-    assert poly_out["XBOARD_SUM"].sum() == pytest.approx(totals["matched_in_polygon"])
+    assert poly_out["XBOARD_SUM"].sum() == pytest.approx(
+        totals["matched_in_polygon"] + totals["matched_on_polygon_boundary"]
+    )
+
+
+def test_spatial_join_assigns_shared_edge_stop_to_lowest_polygon_id_once() -> None:
+    stops = gpd.GeoDataFrame(
+        {"stop_code": ["1001", "2002", "3003", "4004"]},
+        geometry=[
+            Point(1.5, 0.5),  # inside B
+            Point(1.0, 0.5),  # on the edge B and A share
+            Point(1.0, 1.0),  # on the vertex B and A share
+            Point(5.0, 5.0),  # outside both
+        ],
+        crs="EPSG:4326",
+    )
+    # B is listed first so file order alone would pick it.
+    polygons = gpd.GeoDataFrame(
+        {"GEOID": ["B", "A"]},
+        geometry=[
+            Polygon([(1, 0), (2, 0), (2, 1), (1, 1)]),
+            Polygon([(0, 0), (1, 0), (1, 1), (0, 1)]),
+        ],
+        crs="EPSG:4326",
+    )
+    with patch("stops_ridership_joiner_gpd.POLYGON_LAYER", Path("polys.shp")):
+        with patch("geopandas.read_file", return_value=polygons):
+            joined, _ = target.spatial_join_to_polygons(stops)
+    assert joined["stop_code"].tolist() == ["1001", "2002", "3003", "4004"]
+    assert joined["GEOID"].iloc[:3].tolist() == ["B", "A", "A"]
+    assert pd.isna(joined["GEOID"].iloc[3])
+    assert joined["POLY_EDGE"].tolist() == [0, 1, 1, 0]
+
+
+def test_one_polygon_per_stop_sorts_blank_ids_last() -> None:
+    joined = gpd.GeoDataFrame(
+        {"stop_code": ["1001", "1001", "1001"], "GEOID": [" ", None, "Z"]},
+        geometry=[Point(0, 0)] * 3,
+        index=[0, 0, 0],
+        crs="EPSG:4326",
+    )
+    kept = target._one_polygon_per_stop(joined)
+    assert kept["GEOID"].tolist() == ["Z"]
 
 
 # ---------------------------------------------------------------------------

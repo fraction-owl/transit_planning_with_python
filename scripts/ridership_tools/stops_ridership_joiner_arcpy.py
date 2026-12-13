@@ -12,7 +12,8 @@ Outputs:
     - bus_stops_generated.shp: stops feature class built from GTFS stops.txt
       (when BUS_STOPS_INPUT is a GTFS feed rather than a shapefile).
     - BusStops_JoinedPolygon.shp: stops spatially joined to the polygon layer
-      (when POLYGON_LAYER is set).
+      (when POLYGON_LAYER is set). A stop on a polygon's edge counts as in it; a
+      stop touching several polygons gets the lowest POLYGON_JOIN_FIELD.
     - bus_stops_with_polygon.csv: stop attributes (plus polygon fields) exported
       from the joined feature class.
     - BusStops_Matched_JoinedPolygon.shp: matched stops carrying ridership fields
@@ -43,10 +44,10 @@ import shutil
 import sys
 import time
 import zipfile
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import IO, Callable, List, Optional, Tuple
+from typing import IO, Any, Callable, List, Optional, Tuple
 
 import arcpy
 import pandas as pd
@@ -418,18 +419,91 @@ def create_bus_stops_feature_class() -> Tuple[str, List[str]]:
     return bus_stops_fc, fields_to_export
 
 
+def _polygon_rows_to_drop(rows: Iterable[Tuple[int, int, Any]]) -> set[int]:
+    """Pick the joined rows to delete so each stop keeps only its lowest-ID polygon.
+
+    Blank IDs sort last; equal IDs fall back to the lowest OID. The GeoPandas
+    twin applies the same rule, so both pick the same polygon.
+
+    Args:
+        rows: (OID, TARGET_FID, POLYGON_JOIN_FIELD value) for every row of a
+            one-to-many spatial join.
+
+    Returns:
+        The OIDs of every row other than each stop's kept row.
+    """
+
+    def sort_key(row: Tuple[int, int, Any]) -> Tuple[bool, Any, int]:
+        oid, _, value = row
+        blank = value is None or str(value).strip() == ""
+        return (blank, "" if blank else value, oid)
+
+    keep: dict[int, Tuple[int, int, Any]] = {}
+    all_oids: set[int] = set()
+    for row in rows:
+        all_oids.add(row[0])
+        best = keep.get(row[1])
+        if best is None or sort_key(row) < sort_key(best):
+            keep[row[1]] = row
+    return all_oids - {row[0] for row in keep.values()}
+
+
+def _keep_lowest_polygon_per_stop(joined_fc: str) -> None:
+    """Delete rows of a one-to-many join so each stop keeps one polygon.
+
+    A stop on a shared edge or vertex, or inside overlapping polygons, has one
+    row per polygon; keeping one stops its ridership being counted in each.
+    """
+    names = {f.name.upper(): f.name for f in arcpy.ListFields(joined_fc)}
+    missing = [n for n in ("TARGET_FID", POLYGON_JOIN_FIELD) if n.upper() not in names]
+    if missing:
+        logging.error(
+            "Spatial join output %s lacks field(s) %s. Check that POLYGON_JOIN_FIELD ('%s') "
+            "exists in the polygon layer and that the stops layer has no field of the same name.",
+            joined_fc,
+            missing,
+            POLYGON_JOIN_FIELD,
+        )
+        sys.exit(1)
+    fields = ["OID@", names["TARGET_FID"], names[POLYGON_JOIN_FIELD.upper()]]
+    with arcpy.da.SearchCursor(joined_fc, fields) as cursor:
+        rows = [tuple(r) for r in cursor]
+    drop = _polygon_rows_to_drop(rows)
+    if not drop:
+        return
+    multi = {r[1] for r in rows if r[0] in drop}
+    logging.info(
+        "%d stop(s) touch more than one polygon; each is assigned to the lowest %s.",
+        len(multi),
+        POLYGON_JOIN_FIELD,
+    )
+    with arcpy.da.UpdateCursor(joined_fc, ["OID@"]) as cursor:
+        for (oid,) in cursor:
+            if oid in drop:
+                cursor.deleteRow()
+
+
 def spatial_join_bus_stops_to_polygons(bus_stops_fc: str, fields_to_export: List[str]) -> str:
-    """Perform a spatial join of bus stops to polygon features (if provided)."""
+    """Perform a spatial join of bus stops to polygon features (if provided).
+
+    A stop on a polygon's boundary counts as in that polygon (INTERSECT). A
+    stop that touches more than one polygon (a shared edge or vertex, or
+    overlapping polygons) is assigned to the one with the lowest
+    POLYGON_JOIN_FIELD, so it is counted once, as in the GeoPandas twin.
+    """
     polygon_layer_str = POLYGON_LAYER.strip()
     if polygon_layer_str:
+        # One-to-many keeps every polygon a stop touches, so the tie-break below
+        # can choose among them; one-to-one would keep whichever ArcGIS met first.
         arcpy.SpatialJoin_analysis(
             target_features=bus_stops_fc,
             join_features=polygon_layer_str,
             out_feature_class=JOINED_FC,
-            join_operation="JOIN_ONE_TO_ONE",
+            join_operation="JOIN_ONE_TO_MANY",
             join_type="KEEP_ALL",
             match_option="INTERSECT",
         )
+        _keep_lowest_polygon_per_stop(JOINED_FC)
         logging.info(
             "Spatial join completed. Joined feature class created at: %s",
             JOINED_FC,
