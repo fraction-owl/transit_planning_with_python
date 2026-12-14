@@ -45,6 +45,7 @@ DEFAULTS = {
         "timezone": "America/New_York",
         "projected_epsg": "2248",
         "stop_key": "stop_code",
+        "route_key": "auto",
     },
     "service_standards": {
         "otp_target_pct": "85",
@@ -97,7 +98,9 @@ GUIDE = {
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
 """,
-    "agency_settings": "# stop_key = stop_code or stop_id. Use a projected EPSG in feet.\n",
+    "agency_settings": """# stop_key = stop_code or stop_id. Use a projected EPSG in feet.
+# route_key = auto, route_id or route_short_name sets how route lists are read.
+""",
     "service_standards": "# Short and long spacing are separate tests. OTP is a percent.\n",
 }
 
@@ -112,26 +115,56 @@ class Job:
     needs: str = ""
 
 
+# A problem recorded under any key in a job's needs blocks that job alone. Keys name
+# inputs (tides, tods, shapes, ...), route lists (exclusions, express), holidays.txt
+# and settings that only some jobs read (period, gis, otp_target, ...).
 JOBS = {
-    "calendar": Job("qa", "gtfs_data_quality/gtfs_calendar_inspector"),
-    "headways": Job("scheduled", "gtfs_exports/headway_span_exporter"),
-    "route_stops": Job("scheduled", "gtfs_exports/route_stops_exporter"),
-    "interlining": Job("scheduled", "gtfs_exports/interlined_routes_exporter", needs="blocks"),
-    "hours": Job("scheduled", "gtfs_exports/scheduled_service_hours", "pandas openpyxl", "tods"),
+    "calendar": Job("qa", "gtfs_data_quality/gtfs_calendar_inspector", needs="exclusions"),
+    "headways": Job("scheduled", "gtfs_exports/headway_span_exporter", needs="exclusions"),
+    "route_stops": Job("scheduled", "gtfs_exports/route_stops_exporter", needs="exclusions"),
+    "interlining": Job(
+        "scheduled", "gtfs_exports/interlined_routes_exporter", needs="blocks exclusions"
+    ),
+    "hours": Job(
+        "scheduled",
+        "gtfs_exports/scheduled_service_hours",
+        "pandas openpyxl",
+        "tods holidays exclusions period tods_flag",
+    ),
     "otp": Job(
-        "operations", "operations_tools/otp_runtime_from_tides", "pandas matplotlib", "tides times"
+        "operations",
+        "operations_tools/otp_runtime_from_tides",
+        "pandas matplotlib",
+        "tides times holidays exclusions period otp_target",
     ),
     "ridership": Job(
-        "ridership", "ridership_tools/ridership_from_tides", "pandas matplotlib", "tides apc"
+        "ridership",
+        "ridership_tools/ridership_from_tides",
+        "pandas matplotlib",
+        "tides apc holidays exclusions period",
     ),
-    "spacing": Job("spatial", "stop_analysis/stop_spacing_flagger_{gis}", needs="shapes"),
+    "spacing": Job(
+        "spatial", "stop_analysis/stop_spacing_flagger_{gis}", needs="shapes exclusions gis spacing"
+    ),
     "coverage": Job(
-        "coverage", "service_coverage/gtfs_service_demographics_{gis}", needs="demographics"
+        "coverage",
+        "service_coverage/gtfs_service_demographics_{gis}",
+        needs="demographics exclusions express gis coverage_miles",
     ),
     "route_diff": Job("changes", "stop_analysis/gtfs_route_diff", needs="proposed"),
-    "stop_diff": Job("changes", "stop_analysis/gtfs_stop_diff", needs="proposed stop_key"),
+    "stop_diff": Job(
+        "changes", "stop_analysis/gtfs_stop_diff", needs="proposed stop_key stop_scope"
+    ),
 }
 SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
+# Settings files written before a key existed fall back to its default.
+OPTIONAL_SETTINGS = {"route_key"}
+ROUTE_KEYS = {
+    "auto": "route_id or route_short_name",
+    "route_id": "route_id",
+    "route_short_name": "route_short_name",
+}
+ROUTE_LIST_COLUMNS = ["list", "entry", "status", "route_ids", "route_short_names"]
 PROFILES = {j.profile for j in JOBS.values()}
 ERRORS = (OSError, ValueError, csv.Error, zipfile.BadZipFile, RuntimeError, EOFError)
 
@@ -151,7 +184,7 @@ def templates(folder: Path, sample: bool = False) -> None:
             )
         files[name] = GUIDE[name] + "".join(f"{k} = {v}\n" for k, v in settings.items())
     for name in LISTS:
-        files[name] = "# One route_id or unique route_short_name per line.\n"
+        files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
     files["holidays"] = "# Optional additional Holiday dates, one YYYY-MM-DD per line.\n"
     files["time_periods"] = PERIODS
     if sample:
@@ -176,7 +209,7 @@ def split(text: str) -> list[str]:
 
 
 def settings_from(folder: Path) -> dict[str, str]:
-    """Validate the four key/value files before dispatching any analysis."""
+    """Read the four key/value files and check the settings every job shares."""
     cfg: dict[str, str] = {}
     for section, defaults in DEFAULTS.items():
         path = folder / f"{section}.txt"
@@ -186,6 +219,8 @@ def settings_from(folder: Path) -> dict[str, str]:
             if not sep or key not in defaults or key in cfg:
                 raise ValueError(f"{path.name}: duplicate or unknown setting {key!r}")
             cfg[key] = value.strip().strip('"')
+        for key in OPTIONAL_SETTINGS & defaults.keys():
+            cfg.setdefault(key, defaults[key])
         missing = defaults.keys() - cfg.keys()
         if missing:
             raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
@@ -199,26 +234,84 @@ def settings_from(folder: Path) -> dict[str, str]:
         raise ValueError("Set gtfs in input_paths.txt to a GTFS directory or ZIP.")
     options = {
         "stop_key": {"stop_code", "stop_id"},
-        "stop_scope": {"all_stops", "after_routes"},
-        "gis_backend": {"auto", "arcpy", "gpd"},
+        "route_key": set(ROUTE_KEYS),
         "exclude_events": {"true", "false"},
-        "tods_movements_complete": {"true", "false"},
     }
     for key, allowed in options.items():
         if cfg[key] not in allowed:
             raise ValueError(f"{key} must be one of {sorted(allowed)}")
-    for key in DEFAULTS["service_standards"]:
-        value = float(cfg[key])
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError(f"{key} must be a positive number.")
-    if float(cfg["otp_target_pct"]) > 100 or int(cfg["projected_epsg"]) <= 0:
-        raise ValueError("Check OTP percent (0 to 100) and projected EPSG code.")
-    if float(cfg["min_spacing_ft"]) >= float(cfg["long_spacing_ft"]):
-        raise ValueError("min_spacing_ft must be below long_spacing_ft.")
-    if cfg["period_start"] or cfg["period_end"]:
-        if dt.date.fromisoformat(cfg["period_start"]) > dt.date.fromisoformat(cfg["period_end"]):
-            raise ValueError("period_start follows period_end.")
     return cfg
+
+
+def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
+    """Check settings that only some jobs read, keyed by the need that blocks those jobs."""
+
+    def positive(key: str, limit: float = math.inf) -> float:
+        try:
+            value = float(cfg[key])
+        except ValueError:
+            value = math.nan
+        if not (math.isfinite(value) and 0 < value <= limit):
+            upper = "" if limit == math.inf else f" up to {limit:g}"
+            raise ValueError(f"{key} must be a positive number{upper}, not {cfg[key]!r}.")
+        return value
+
+    def choice(key: str, allowed: set[str]) -> None:
+        if cfg[key] not in allowed:
+            raise ValueError(f"{key} must be one of {sorted(allowed)}, not {cfg[key]!r}.")
+
+    def period() -> None:
+        start, end = cfg["period_start"], cfg["period_end"]
+        if not start and not end:
+            return
+        try:
+            first = dt.datetime.strptime(start, "%Y-%m-%d").date()
+            last = dt.datetime.strptime(end, "%Y-%m-%d").date()
+            # strptime accepts 2026-1-11, which reads as another date once hyphens go.
+            ok = first.isoformat() == start and last.isoformat() == end and first <= last
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(
+                "Set period_start and period_end as YYYY-MM-DD, start first, or leave both blank."
+            )
+
+    def gis() -> None:
+        if not cfg["projected_epsg"].isdigit() or int(cfg["projected_epsg"]) <= 0:
+            raise ValueError(f"projected_epsg must be an EPSG code, not {cfg['projected_epsg']!r}.")
+        choice("gis_backend", {"auto", "arcpy", "gpd"})
+
+    def spacing() -> None:
+        if positive("min_spacing_ft") >= positive("long_spacing_ft"):
+            raise ValueError("min_spacing_ft must be below long_spacing_ft.")
+
+    checks = {
+        "period": period,
+        "gis": gis,
+        "spacing": spacing,
+        "otp_target": lambda: positive("otp_target_pct", 100),
+        "coverage_miles": lambda: positive("coverage_miles"),
+        "tods_flag": lambda: choice("tods_movements_complete", {"true", "false"}),
+        "stop_scope": lambda: choice("stop_scope", {"all_stops", "after_routes"}),
+    }
+    problems = {}
+    for need, check in checks.items():
+        try:
+            check()
+        except ValueError as exc:
+            problems[need] = str(exc)
+    return problems
+
+
+def route_matches(entry: str, routes: dict[str, str], key: str) -> set[str]:
+    """Return the route_ids a route-list entry names under the route_key setting."""
+    by_id = {entry} & routes.keys()
+    by_name = {r for r, s in routes.items() if s == entry}
+    if key == "route_id":
+        return by_id
+    if key == "route_short_name":
+        return by_name
+    return by_id | by_name
 
 
 def selection(cfg: dict[str, str], only: str = "") -> list[str]:
@@ -427,6 +520,11 @@ class Inventory:
     omit_blocks: set[str] = field(default_factory=set)
     holidays: list[str] = field(default_factory=list)
     period: tuple[str, str] = ("", "")
+    route_entries: list[dict[str, str]] = field(default_factory=list)
+
+    def block(self, need: str, message: str) -> None:
+        """Record a problem that blocks every job needing *need*."""
+        self.blocked[need] = " | ".join(filter(None, (self.blocked.get(need), message)))
 
 
 def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
@@ -538,9 +636,10 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
     gtfs = Path(cfg["gtfs"])
     feed = inspect_feed(gtfs, cfg["stop_key"])
     inv = Inventory(feed)
+    inv.blocked.update(setting_problems(cfg))
     needed = {key for name in jobs for key in JOBS[name].needs.split()}
     inv.period = feed.span
-    if cfg["period_start"]:
+    if cfg["period_start"] and "period" not in inv.blocked:
         inv.period = cfg["period_start"].replace("-", ""), cfg["period_end"].replace("-", "")
         if inv.period[0] < feed.span[0] or inv.period[1] > feed.span[1]:
             inv.blocked["tods"] = f"Reporting period exceeds GTFS range {feed.span}."
@@ -570,21 +669,62 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
                     raise ValueError("Empty shapes.txt")
         except ERRORS as exc:
             inv.blocked["shapes"] = str(exc)
+    key = cfg["route_key"]
     for name in LISTS:
         path = folder / f"{name}.txt"
         if name == "holidays":
-            if path.exists():
-                inv.holidays = sorted({dt.date.fromisoformat(v).isoformat() for v in lines(path)})
+            try:
+                if path.exists():
+                    inv.holidays = sorted(
+                        {dt.date.fromisoformat(v).isoformat() for v in lines(path)}
+                    )
+            except ERRORS as exc:
+                inv.block("holidays", f"holidays.txt: {exc}")
             continue
+        # Express routes feed coverage only. Event routes matter only when excluded.
+        need = "express" if name == "express_routes" else "exclusions"
+        if name == "event_routes" and cfg["exclude_events"] != "true":
+            need = ""
+        problems = []
         resolved = set()
-        for line in lines(path):
-            label = line.split("#", 1)[0].strip()
-            matches = {r for r, s in feed.routes.items() if r == label or s == label}
-            if len(matches) > 1:
-                raise ValueError(f"{name}.txt: ambiguous route {label!r}. Use a unique route_id.")
+        try:
+            entries = [line.split("#", 1)[0].strip() for line in lines(path)]
+        except ERRORS as exc:
+            entries = []
+            problems.append(f"{name}.txt: {exc}")
+        for entry in entries:
+            matches = route_matches(entry, feed.routes, key)
             if not matches:
-                feed.notes.append(f"{name}: no match for {label}")
-            resolved.update(matches)
+                status = "no match"
+                feed.notes.append(f"{name}: no {ROUTE_KEYS[key]} matches {entry}")
+            elif key == "auto" and len(matches) > 1:
+                status = "ambiguous"
+                problems.append(
+                    f"{name}.txt: {entry!r} matches routes {sorted(matches)}. "
+                    "List a route_id or set route_key."
+                )
+            else:
+                status = "matched"
+                resolved.update(matches)
+            inv.route_entries.append(
+                dict(
+                    zip(
+                        ROUTE_LIST_COLUMNS,
+                        (
+                            name,
+                            entry,
+                            status,
+                            " ".join(sorted(matches)),
+                            " ".join(sorted({feed.routes[r] for r in matches})),
+                        ),
+                    )
+                )
+            )
+        for problem in problems:
+            if need:
+                inv.block(need, problem)
+            else:
+                feed.notes.append(problem + " Not used: exclude_events is false.")
         inv.routes[name] = sorted(resolved)
     excluded = set(inv.routes["non_revenue_routes"])
     if cfg["exclude_events"] == "true":
@@ -610,7 +750,7 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             inv.blocked["blocks"] = "No populated block_id values after exclusions."
 
     if not feed.routes.keys() - excluded:
-        raise ValueError("Route filters remove every route.")
+        inv.block("exclusions", "Route filters remove every route.")
     if "tides" in needed:
         try:
             check_periods(folder / "time_periods.txt")
@@ -730,7 +870,7 @@ def arguments(
     if inv.excluded and name in SCHEDULE_JOBS:
         gtfs = str(dest.parent / "schedule_tables.zip")
     eligible = sorted(inv.feed.routes.keys() - set(inv.excluded))
-    epsg = int(cfg["projected_epsg"])
+    epsg = int(cfg["projected_epsg"]) if name in ("spacing", "coverage") else 0
     opts: dict[str, Any] = {}
     args: list[str] = []
     if name == "calendar":
@@ -1044,6 +1184,10 @@ def run_batch(
         )
         for note in feed.notes:
             LOG.warning("%s", note)
+        with (run / "route_lists.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=ROUTE_LIST_COLUMNS)
+            writer.writeheader()
+            writer.writerows(inv.route_entries)
         for name in selected:
             needs = JOBS[name].needs.split()
             if name in ("headways", "hours", "interlining"):
@@ -1078,6 +1222,8 @@ def run_batch(
             + json.dumps(audit, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        if (run / "route_lists.csv").exists():
+            (run / "route_lists_runlog.txt").write_bytes(sidecar.read_bytes())
     except OSError:
         if REQUIRE_RUN_LOG:
             raise

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import importlib
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -235,3 +236,125 @@ def test_python_paths_keep_symlinks(tmp_path: Path) -> None:
     )
     cfg = runner.settings_from(settings)
     assert cfg["python_exe"] == cfg["gis_python_exe"] == str(link)
+
+
+def edit(folder: Path, name: str, key: str, value: str) -> None:
+    path = folder / f"{name}.txt"
+    path.write_text(re.sub(rf"(?m)^{key} = .*$", f"{key} = {value}", path.read_text()))
+
+
+def tiny_feed(folder: Path) -> Path:
+    """Write a feed where two routes share short name 10 and route R3's short name is R1."""
+    tables = {
+        "routes.txt": "route_id,route_short_name\nR1,10\nR2,10\nR3,R1\nR4,40\n",
+        "trips.txt": "route_id,service_id,trip_id,block_id\n"
+        + "".join(f"R{n},WK,t{n},b{n}\n" for n in range(1, 5)),
+        "stops.txt": "stop_id,stop_name,stop_code\ns1,One,1\n",
+        "stop_times.txt": "trip_id,stop_id,stop_sequence,arrival_time,departure_time\n"
+        "t1,s1,1,08:00:00,08:00:00\n",
+        "calendar.txt": "service_id,start_date,end_date,monday,tuesday,wednesday,thursday,"
+        "friday,saturday,sunday\nWK,20260101,20261231,1,1,1,1,1,0,0\n",
+    }
+    feed = folder / "feed"
+    feed.mkdir()
+    for name, body in tables.items():
+        (feed / name).write_text(body)
+    return feed
+
+
+def summary_rows(folder: Path) -> dict[str, dict[str, str]]:
+    with next(folder.rglob("run_summary.csv")).open(encoding="utf-8-sig") as f:
+        return {r["job"]: r for r in csv.DictReader(f)}
+
+
+def test_example_settings_match_init(tmp_path: Path) -> None:
+    runner.templates(tmp_path)
+    example = ROOT / "planning_settings_example"
+    assert sorted(p.name for p in example.iterdir()) == sorted(p.name for p in tmp_path.iterdir())
+    for path in example.iterdir():
+        assert path.read_text(encoding="utf-8") == (tmp_path / path.name).read_text(
+            encoding="utf-8"
+        )
+
+
+def test_settings_without_route_key_use_auto(tmp_path: Path) -> None:
+    config(tmp_path)
+    path = tmp_path / "agency_settings.txt"
+    path.write_text(re.sub(r"(?m)^route_key = .*\n", "", path.read_text()))
+    assert runner.settings_from(tmp_path)["route_key"] == "auto"
+    edit(tmp_path, "agency_settings", "stop_key", "stop_code\nroute_key = route_long_name")
+    with pytest.raises(ValueError, match="route_key"):
+        runner.settings_from(tmp_path)
+
+
+def test_route_key_modes(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg["gtfs"] = str(tiny_feed(tmp_path))
+    (tmp_path / "non_revenue_routes.txt").write_text("10\nR1\n")
+    expected = {
+        "auto": (["ambiguous", "ambiguous"], []),
+        "route_id": (["no match", "matched"], ["R1"]),
+        "route_short_name": (["matched", "matched"], ["R1", "R2", "R3"]),
+    }
+    for key, (statuses, excluded) in expected.items():
+        cfg["route_key"] = key
+        inv = runner.inventory(cfg, tmp_path, ["headways"])
+        assert [e["status"] for e in inv.route_entries] == statuses
+        assert inv.excluded == excluded
+        assert ("exclusions" in inv.blocked) == (key == "auto")
+    assert inv.route_entries[0]["route_ids"] == "R1 R2"
+    assert inv.route_entries[0]["route_short_names"] == "10"
+
+
+def test_route_lists_record(tmp_path: Path) -> None:
+    config(tmp_path)
+    (tmp_path / "non_revenue_routes.txt").write_text("20\nDC_R99\n")
+    args = ["--settings-dir", str(tmp_path), "--only", "headways", "--validate-only"]
+    assert runner.main([*args, "--output-dir", str(tmp_path / "runs")]) == 0
+    record = next(tmp_path.rglob("route_lists.csv"))
+    with record.open(encoding="utf-8-sig") as f:
+        assert [list(r.values()) for r in csv.DictReader(f)] == [
+            ["non_revenue_routes", "20", "matched", "DC_R20", "20"],
+            ["non_revenue_routes", "DC_R99", "no match", "", ""],
+        ]
+    assert record.with_name("route_lists_runlog.txt").exists()
+
+
+def test_list_problems_block_only_jobs_that_use_them(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg["gtfs"] = str(tiny_feed(tmp_path))
+    (tmp_path / "express_routes.txt").write_text("10\n")
+    (tmp_path / "event_routes.txt").write_text("10\n")
+    inv = runner.inventory(cfg, tmp_path, ["headways", "coverage"])
+    assert "express" in inv.blocked
+    assert "exclusions" not in inv.blocked
+    assert any("Not used" in note for note in inv.feed.notes)
+    cfg["exclude_events"] = "true"
+    assert "exclusions" in runner.inventory(cfg, tmp_path, ["headways"]).blocked
+
+
+def test_bad_values_block_only_jobs_that_read_them(tmp_path: Path) -> None:
+    config(tmp_path)
+    (tmp_path / "holidays.txt").write_text("2026-13-01\n")
+    edit(tmp_path, "service_standards", "otp_target_pct", "150")
+    edit(tmp_path, "agency_settings", "projected_epsg", "EPSG:2248")
+    edit(tmp_path, "run_settings", "period_start", "2026-02-30")
+    args = ["--settings-dir", str(tmp_path), "--only", "calendar,headways,hours,otp,spacing"]
+    assert runner.main([*args, "--validate-only", "--output-dir", str(tmp_path / "runs")]) == 2
+    rows = summary_rows(tmp_path)
+    assert rows["calendar"]["status"] == rows["headways"]["status"] == "READY"
+    assert "holidays.txt" in rows["hours"]["detail"]
+    assert "period_start" in rows["hours"]["detail"]
+    assert "otp_target_pct" in rows["otp"]["detail"]
+    assert "projected_epsg" in rows["spacing"]["detail"]
+
+
+def test_period_needs_zero_padded_dates(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg.update(period_start="2026-01-11", period_end="2026-01-21")
+    assert runner.inventory(cfg, tmp_path, ["hours"]).period == ("20260111", "20260121")
+    # Without leading zeroes, the hyphen-free period read as 1 November to 1 December.
+    cfg.update(period_start="2026-1-11", period_end="2026-1-21")
+    inv = runner.inventory(cfg, tmp_path, ["hours"])
+    assert "period_start" in inv.blocked["period"]
+    assert inv.period == inv.feed.span
