@@ -1,0 +1,12 @@
+# GTFS and TODS accept a folder or ZIP. TIDES inputs are individual CSVs.
+# Paths are relative to this settings directory unless absolute. Leave optional paths blank.
+# python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
+gtfs = 
+tods = 
+stop_visits = 
+trips_performed = 
+proposed_gtfs = 
+demographics = 
+output_dir = 
+python_exe = 
+gis_python_exe = 

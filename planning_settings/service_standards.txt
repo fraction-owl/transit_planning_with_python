@@ -1,0 +1,5 @@
+# Short and long spacing are separate tests. OTP is a percent.
+otp_target_pct = 85
+min_spacing_ft = 1000
+long_spacing_ft = 1500
+coverage_miles = 0.25

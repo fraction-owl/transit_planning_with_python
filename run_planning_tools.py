@@ -1,0 +1,1201 @@
+"""Batch routine transit reports from a transit_planning_with_python checkout.
+
+Place this file beside scripts/. Run with --init to write a settings folder,
+then --validate-only to check it. Run --sample to try the repository fixtures.
+Only registered scripts are started, each in a separate Python process.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import datetime as dt
+import io
+import json
+import logging
+import math
+import os
+import subprocess
+import sys
+import time
+import zipfile
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Generator, Iterator, List, Optional, Sequence
+
+# =============================================================================
+# CONFIGURATION
+# =============================================================================
+# === BEGIN CONFIG ===
+REPO_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+SETTINGS_DIR = Path("planning_settings")  # Relative to REPO_DIR or absolute.
+OUTPUT_DIR = Path("planning_runs")  # Fallback when output_dir is blank.
+VALIDATE_ONLY = False
+REQUIRE_RUN_LOG = True
+SUMMARY_FILENAME = "run_summary.csv"
+# === END CONFIG ===
+
+LOG = logging.getLogger("planning")
+DEFAULTS = {
+    "agency_settings": {
+        "agency": "Mock DC Transit",
+        "timezone": "America/New_York",
+        "projected_epsg": "2248",
+        "stop_key": "stop_code",
+    },
+    "service_standards": {
+        "otp_target_pct": "85",
+        "min_spacing_ft": "1000",
+        "long_spacing_ft": "1500",
+        "coverage_miles": "0.25",
+    },
+    "input_paths": {
+        "gtfs": "",
+        "tods": "",
+        "stop_visits": "",
+        "trips_performed": "",
+        "proposed_gtfs": "",
+        "demographics": "",
+        "output_dir": "",
+        "python_exe": "",
+        "gis_python_exe": "",
+    },
+    "run_settings": {
+        "profiles": "auto",
+        "include": "",
+        "exclude": "",
+        "gis_backend": "auto",
+        "period_start": "",
+        "period_end": "",
+        "tods_movements_complete": "false",
+        "exclude_events": "false",
+        "coverage_service_ids": "",
+        "stop_scope": "all_stops",
+    },
+}
+LISTS = ("express_routes", "non_revenue_routes", "event_routes", "holidays")
+PERIODS = """Early AM = 04:00 - 06:00
+AM Peak = 06:00 - 09:00
+Midday = 09:00 - 15:00
+PM Peak = 15:00 - 18:00
+Late PM = 18:00 - 22:00
+Night = 22:00 - 04:00
+"""
+GUIDE = {
+    "input_paths": """# GTFS and TODS accept a folder or ZIP. TIDES inputs are individual CSVs.
+# Paths are relative to this settings directory unless absolute. Leave optional paths blank.
+# python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
+""",
+    "run_settings": """# profiles = auto, all, or a comma-separated selection of
+# qa, scheduled, operations, ridership, spatial, coverage, changes
+# include and exclude take comma-separated job names. Use --list to see them.
+# gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
+# Optional inclusive period in YYYY-MM-DD for hours and TIDES. Supply both dates.
+# Only confirm complete TODS when all non-revenue movements are supplied.
+# coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
+""",
+    "agency_settings": "# stop_key = stop_code or stop_id. Use a projected EPSG in feet.\n",
+    "service_standards": "# Short and long spacing are separate tests. OTP is a percent.\n",
+}
+
+
+@dataclass(frozen=True)
+class Job:
+    """One trusted repository entry point and its input requirements."""
+
+    profile: str
+    script: str
+    modules: str = "pandas"
+    needs: str = ""
+
+
+JOBS = {
+    "calendar": Job("qa", "gtfs_data_quality/gtfs_calendar_inspector"),
+    "headways": Job("scheduled", "gtfs_exports/headway_span_exporter"),
+    "route_stops": Job("scheduled", "gtfs_exports/route_stops_exporter"),
+    "interlining": Job("scheduled", "gtfs_exports/interlined_routes_exporter", needs="blocks"),
+    "hours": Job("scheduled", "gtfs_exports/scheduled_service_hours", "pandas openpyxl", "tods"),
+    "otp": Job(
+        "operations", "operations_tools/otp_runtime_from_tides", "pandas matplotlib", "tides times"
+    ),
+    "ridership": Job(
+        "ridership", "ridership_tools/ridership_from_tides", "pandas matplotlib", "tides apc"
+    ),
+    "spacing": Job("spatial", "stop_analysis/stop_spacing_flagger_{gis}", needs="shapes"),
+    "coverage": Job(
+        "coverage", "service_coverage/gtfs_service_demographics_{gis}", needs="demographics"
+    ),
+    "route_diff": Job("changes", "stop_analysis/gtfs_route_diff", needs="proposed"),
+    "stop_diff": Job("changes", "stop_analysis/gtfs_stop_diff", needs="proposed stop_key"),
+}
+SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
+PROFILES = {j.profile for j in JOBS.values()}
+ERRORS = (OSError, ValueError, csv.Error, zipfile.BadZipFile, RuntimeError, EOFError)
+
+
+def templates(folder: Path, sample: bool = False) -> None:
+    """Create missing files only, keeping all existing planner edits."""
+    folder.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for name, values in DEFAULTS.items():
+        settings = values.copy()
+        if sample and name == "input_paths":
+            settings.update(
+                gtfs="../sample_data/gtfs_current.zip",
+                tods="../sample_data/tods_current.zip",
+                stop_visits="../sample_data/tides/stop_visits.csv",
+                trips_performed="../sample_data/tides/trips_performed.csv",
+            )
+        files[name] = GUIDE[name] + "".join(f"{k} = {v}\n" for k, v in settings.items())
+    for name in LISTS:
+        files[name] = "# One route_id or unique route_short_name per line.\n"
+    files["holidays"] = "# Optional additional Holiday dates, one YYYY-MM-DD per line.\n"
+    files["time_periods"] = PERIODS
+    if sample:
+        files["express_routes"] = "DC_R20\n"
+    for name, body in files.items():
+        path = folder / f"{name}.txt"
+        if not path.exists():
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(body)
+    LOG.info("Settings in %s", folder)
+
+
+def lines(path: Path) -> list[str]:
+    """Read a UTF-8 text file, allowing a BOM and full-line comments."""
+    rows = path.read_text(encoding="utf-8-sig").splitlines()
+    return [s.strip() for s in rows if s.strip() and not s.lstrip().startswith("#")]
+
+
+def split(text: str) -> list[str]:
+    """Read a comma-separated list without converting identifiers to numbers."""
+    return [x.strip() for x in text.split(",") if x.strip()]
+
+
+def settings_from(folder: Path) -> dict[str, str]:
+    """Validate the four key/value files before dispatching any analysis."""
+    cfg: dict[str, str] = {}
+    for section, defaults in DEFAULTS.items():
+        path = folder / f"{section}.txt"
+        for line in lines(path):
+            key, sep, value = line.partition("=")
+            key = key.strip().lower()
+            if not sep or key not in defaults or key in cfg:
+                raise ValueError(f"{path.name}: duplicate or unknown setting {key!r}")
+            cfg[key] = value.strip().strip('"')
+        missing = defaults.keys() - cfg.keys()
+        if missing:
+            raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
+    for key in DEFAULTS["input_paths"]:
+        if cfg[key]:
+            cfg[key] = str((folder / Path(cfg[key]).expanduser()).resolve())
+    if not cfg["gtfs"]:
+        raise ValueError("Set gtfs in input_paths.txt to a GTFS directory or ZIP.")
+    options = {
+        "stop_key": {"stop_code", "stop_id"},
+        "stop_scope": {"all_stops", "after_routes"},
+        "gis_backend": {"auto", "arcpy", "gpd"},
+        "exclude_events": {"true", "false"},
+        "tods_movements_complete": {"true", "false"},
+    }
+    for key, allowed in options.items():
+        if cfg[key] not in allowed:
+            raise ValueError(f"{key} must be one of {sorted(allowed)}")
+    for key in DEFAULTS["service_standards"]:
+        value = float(cfg[key])
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{key} must be a positive number.")
+    if float(cfg["otp_target_pct"]) > 100 or int(cfg["projected_epsg"]) <= 0:
+        raise ValueError("Check OTP percent (0 to 100) and projected EPSG code.")
+    if float(cfg["min_spacing_ft"]) >= float(cfg["long_spacing_ft"]):
+        raise ValueError("min_spacing_ft must be below long_spacing_ft.")
+    if cfg["period_start"] or cfg["period_end"]:
+        if dt.date.fromisoformat(cfg["period_start"]) > dt.date.fromisoformat(cfg["period_end"]):
+            raise ValueError("period_start follows period_end.")
+    return cfg
+
+
+def selection(cfg: dict[str, str], only: str = "") -> list[str]:
+    """Select explicitly registered jobs in stable order."""
+    profiles = set(split(cfg["profiles"]))
+    if not profiles or profiles - PROFILES - {"auto", "all"}:
+        raise ValueError(f"Unknown or empty profiles: {profiles}. See --list.")
+    if "auto" in profiles:
+        profiles.update(("qa", "scheduled"))
+        if cfg["stop_visits"] or cfg["trips_performed"]:
+            profiles.update(("operations", "ridership"))
+        if cfg["demographics"]:
+            profiles.add("coverage")
+        if cfg["proposed_gtfs"]:
+            profiles.add("changes")
+    if "all" in profiles:
+        profiles.update(PROFILES)
+    include, exclude = set(split(cfg["include"])), set(split(cfg["exclude"]))
+    unknown = (include | exclude | set(split(only))) - JOBS.keys()
+    if unknown:
+        raise ValueError(f"Unknown job(s): {sorted(unknown)}. See --list.")
+    wanted = {name for name, job in JOBS.items() if job.profile in profiles}
+    wanted = set(split(only)) if only else (wanted | include) - exclude
+    if not wanted:
+        raise ValueError("No analyses selected.")
+    return [name for name in JOBS if name in wanted]
+
+
+@contextmanager
+def table(path: Path, name: str, required: str = "") -> Generator[csv.DictReader, None, None]:
+    """Stream one unambiguous CSV table, including wrapper-folder ZIP members."""
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        if path.is_dir():
+            stream = stack.enter_context((path / name).open(encoding="utf-8-sig", newline=""))
+        elif path.suffix.lower() == ".zip":
+            archive = stack.enter_context(zipfile.ZipFile(path))
+            members = [
+                m for m in archive.namelist() if m.split("/")[-1] == name and "__MACOSX/" not in m
+            ]
+            if len(members) != 1:
+                raise ValueError(f"{path}: expected one {name}, found {len(members)}")
+            stream = stack.enter_context(
+                io.TextIOWrapper(archive.open(members[0]), encoding="utf-8-sig", newline="")
+            )
+        else:
+            raise ValueError(f"Expected a folder or ZIP: {path}")
+        reader = csv.DictReader(stream, strict=True)
+        missing = set(required.split()) - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"{name} lacks {sorted(missing)}")
+        yield reader
+
+
+def names(path: Path) -> set[str]:
+    """List feed tables without extracting them."""
+    if path.is_dir():
+        return {p.name for p in path.iterdir() if p.is_file()}
+    with zipfile.ZipFile(path) as archive:
+        return {m.split("/")[-1] for m in archive.namelist() if "__MACOSX/" not in m}
+
+
+def rows(path: Path, name: str, required: str) -> Iterator[dict[str, str]]:
+    """Check nonempty tables and yield normalized rows."""
+    with table(path, name, required) as reader:
+        count = 0
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"{name}: wrong column count at line {reader.line_num}")
+            count += 1
+            yield {k: v.strip() for k, v in row.items()}
+        if not count:
+            raise ValueError(f"{name} is empty.")
+
+
+@dataclass
+class Feed:
+    """Small inventory shared across jobs. Do not load all shapes or stop times."""
+
+    routes: dict[str, str] = field(default_factory=dict)
+    blocks: set[str] = field(default_factory=set)
+    services: set[str] = field(default_factory=set)
+    trips: set[str] = field(default_factory=set)
+    notes: list[str] = field(default_factory=list)
+    key_error: str = ""
+    span: tuple[str, str] = ("", "")
+    has_shapes: bool = False
+    frequencies: bool = False
+
+
+def inspect_feed(path: Path, key: str) -> Feed:
+    """Check core GTFS tables, service range, blocks and the chosen stop key."""
+    files = names(path)
+    feed = Feed()
+    for row in rows(path, "routes.txt", "route_id"):
+        rid = row["route_id"]
+        if not rid or rid in feed.routes:
+            raise ValueError(f"Missing or duplicate route_id {rid!r}")
+        feed.routes[rid] = row.get("route_short_name", "")
+    blanks = 0
+    for row in rows(path, "trips.txt", "route_id service_id trip_id"):
+        tid = row["trip_id"]
+        if not row["service_id"]:
+            raise ValueError(f"Missing service_id for trip {tid!r}")
+        if not tid or tid in feed.trips or row["route_id"] not in feed.routes:
+            raise ValueError(f"Check duplicate/empty trip_id or unknown route for {tid!r}")
+        feed.trips.add(tid)
+        feed.services.add(row["service_id"])
+        if row.get("block_id"):
+            feed.blocks.add(row["block_id"])
+        else:
+            blanks += 1
+        feed.has_shapes |= bool(row.get("shape_id"))
+    if blanks:
+        feed.notes.append(f"{blanks} trips lack block_id")
+    keys = Counter(r.get(key, "") for r in rows(path, "stops.txt", "stop_id stop_name"))
+    duplicates = [k for k, n in keys.items() if k and n > 1]
+    if keys[""] or duplicates:
+        feed.key_error = (
+            f"{key}: {keys['']} blanks, {len(duplicates)} duplicate keys {duplicates[:5]}"
+        )
+        feed.notes.append(feed.key_error)
+    with table(
+        path, "stop_times.txt", "trip_id stop_id stop_sequence arrival_time departure_time"
+    ) as t:
+        if not next(t, None):
+            raise ValueError("Empty stop_times.txt")
+    if "frequencies.txt" in files:
+        with table(path, "frequencies.txt") as t:
+            feed.frequencies = bool(next(t, None))
+    dates = []
+    if "calendar.txt" in files:
+        with table(
+            path,
+            "calendar.txt",
+            "service_id start_date end_date monday tuesday wednesday "
+            "thursday friday saturday sunday",
+        ) as t:
+            for r in t:
+                if r["service_id"] in feed.services:
+                    dates.extend([r["start_date"], r["end_date"]])
+    if "calendar_dates.txt" in files:
+        with table(path, "calendar_dates.txt", "service_id date exception_type") as t:
+            dates.extend(
+                r["date"]
+                for r in t
+                if r["exception_type"] == "1" and r["service_id"] in feed.services
+            )
+    if not dates:
+        raise ValueError("No calendar dates for any trip service_id.")
+    for d in set(dates):
+        if not d or len(d) != 8:
+            raise ValueError(f"Invalid GTFS calendar date {d!r}")
+        dt.datetime.strptime(d, "%Y%m%d")
+    feed.span = min(dates), max(dates)
+    feed.has_shapes &= "shapes.txt" in files
+    return feed
+
+
+def check_periods(path: Path) -> None:
+    """Require nonoverlapping time periods covering 24 hours."""
+    labels: set[str] = set()
+    minutes = [0] * 1440
+    for line in lines(path):
+        label, interval = line.split("#", 1)[0].split("=", 1)
+        label = label.strip().casefold()
+        if not label or label in labels:
+            raise ValueError(f"Duplicate or empty period {label!r}")
+        labels.add(label)
+        start, end = (s.strip() for s in interval.split("-"))
+        first = dt.datetime.strptime(start, "%H:%M")
+        a = first.hour * 60 + first.minute
+        b = 1440
+        if end != "24:00":
+            last = dt.datetime.strptime(end, "%H:%M")
+            b = last.hour * 60 + last.minute
+        for i in range(a, b + 1440 if b < a else b):
+            minutes[i % 1440] += 1
+    for i, count in enumerate(minutes):
+        if count != 1:
+            raise ValueError(f"time_periods.txt: gap or overlap at {i // 60:02}:{i % 60:02}")
+
+
+@lru_cache(maxsize=4096)
+def service_day(value: str) -> str:
+    """Normalize common TIDES date formats for the visit-to-trip check."""
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y%m%d"):
+        try:
+            return dt.datetime.strptime(value, fmt).strftime("%Y%m%d")
+        except ValueError:
+            continue
+    raise ValueError(f"Invalid TIDES service_date {value!r}")
+
+
+@dataclass
+class Inventory:
+    """Findings isolated by input so independent reports may still run."""
+
+    feed: Feed
+    blocked: dict[str, str] = field(default_factory=dict)
+    notes: dict[str, str] = field(default_factory=dict)
+    routes: dict[str, list[str]] = field(default_factory=dict)
+    excluded: list[str] = field(default_factory=list)
+    omit_trips: set[str] = field(default_factory=set)
+    omit_blocks: set[str] = field(default_factory=set)
+    holidays: list[str] = field(default_factory=list)
+    period: tuple[str, str] = ("", "")
+
+
+def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
+    """Check same-day revenue joins, GTFS compatibility, timepoints and APC counts."""
+    if not cfg["stop_visits"] or not cfg["trips_performed"]:
+        raise ValueError("Supply both stop_visits and trips_performed CSV files.")
+    visits, trips = Path(cfg["stop_visits"]), Path(cfg["trips_performed"])
+    keys = "service_date trip_id_performed"
+    revenue = set()
+    unknown = set()
+    dates = set()
+    for row in rows(trips.parent, trips.name, keys + " route_id"):
+        if row.get("schedule_relationship", "").lower() == "canceled":
+            continue
+        if (row.get("trip_type") or "In service").lower() != "in service":
+            continue
+        day = service_day(row["service_date"])
+        if cfg["period_start"] and not inv.period[0] <= day <= inv.period[1]:
+            continue
+        if row["route_id"] in inv.excluded or not row["trip_id_performed"]:
+            continue
+        dates.add(day)
+        revenue.add((day, row["trip_id_performed"]))
+        if row["route_id"] not in inv.feed.routes:
+            unknown.add(row["route_id"])
+    if not revenue:
+        raise ValueError("No eligible revenue trips in the selected period.")
+    outside = sum(not inv.feed.span[0] <= d <= inv.feed.span[1] for d in dates)
+    if outside == len(dates):
+        raise ValueError("TIDES dates fall entirely outside the GTFS range.")
+    notes = []
+    if outside:
+        notes.append(f"{outside} observed dates outside GTFS range")
+    if unknown:
+        notes.append(f"TIDES route_ids absent from GTFS: {sorted(unknown)[:8]}")
+    joined = 0
+    times = apc = False
+    for row in rows(visits.parent, visits.name, keys):
+        day = service_day(row["service_date"])
+        if (day, row["trip_id_performed"]) not in revenue:
+            continue
+        joined += 1
+        if not times and row.get("timepoint", "1").lower() in ("1", "1.0", "true", "yes", "t"):
+            times = any(
+                row.get("schedule_" + t + "_time") and row.get("actual_" + t + "_time")
+                for t in ("arrival", "departure")
+            )
+        if not apc:
+            apc = all(
+                any(row.get(f"{metric}_{n}", "").replace(".", "", 1).isdigit() for n in (1, 2))
+                for metric in ("boarding", "alighting")
+            )
+    if not joined:
+        raise ValueError("No matching (service_date, trip_id_performed) revenue visits.")
+    if not times:
+        inv.blocked["times"] = "No matched timepoints with scheduled and actual times."
+    if not apc:
+        inv.blocked["apc"] = "No matched visits with numeric boarding and alighting counts."
+    inv.notes["tides"] = " | ".join([f"{joined:,} matched visits", *notes])
+
+
+def inspect_tods(cfg: dict[str, str], inv: Inventory) -> None:
+    """Screen TODS movement supplements without assuming complete block coverage."""
+    complete = cfg["tods_movements_complete"] == "true"
+    if not cfg["tods"]:
+        if complete:
+            raise ValueError("Complete movements selected without TODS.")
+        inv.notes["tods"] = "GTFS only. No total vehicle or deadhead hours."
+        return
+    path = Path(cfg["tods"])
+    files = names(path)
+    if files & {"deadheads.txt", "deadhead_times.txt"}:
+        raise ValueError("Legacy TODS v1 tables detected. Supply 2.1 supplements.")
+    blocks, known, movements = set(), set(), set()
+    for r in rows(path, "trips_supplement.txt", "trip_id"):
+        if r.get("block_id"):
+            blocks.add(r["block_id"])
+        if (
+            r["trip_id"] in inv.omit_trips
+            or r.get("block_id") in inv.omit_blocks
+            or r.get("route_id") in inv.excluded
+        ):
+            raise ValueError("TODS references excluded trips, routes or blocks. Reconcile inputs.")
+        known.add(r["trip_id"])
+        if r.get("TODS_trip_type"):
+            movements.add(r["trip_id"])
+    if complete and (inv.feed.blocks - inv.omit_blocks) - blocks:
+        raise ValueError("TODS marked complete but scheduled blocks lack supplements.")
+    if not (blocks & inv.feed.blocks or known & inv.feed.trips):
+        raise ValueError("TODS has no common block or trip IDs with GTFS.")
+    if movements:
+        timed = {
+            r["trip_id"]
+            for r in rows(path, "stop_times_supplement.txt", "trip_id stop_sequence stop_id")
+        }
+        if movements - timed - inv.feed.trips:
+            raise ValueError("TODS movement trips lack matching stop times.")
+    if complete and not movements:
+        raise ValueError("Cannot confirm complete TODS without movement records.")
+    inv.notes["tods"] = f"{len(blocks & inv.feed.blocks)} shared blocks. " + (
+        "Completeness asserted by planner."
+        if complete
+        else "TODS completeness unconfirmed. Total vehicle hours withheld."
+    )
+
+
+def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
+    """Resolve route names, dates and optional inputs once for all selected jobs."""
+    gtfs = Path(cfg["gtfs"])
+    feed = inspect_feed(gtfs, cfg["stop_key"])
+    inv = Inventory(feed)
+    needed = {key for name in jobs for key in JOBS[name].needs.split()}
+    inv.period = feed.span
+    if cfg["period_start"]:
+        inv.period = cfg["period_start"].replace("-", ""), cfg["period_end"].replace("-", "")
+        if inv.period[0] < feed.span[0] or inv.period[1] > feed.span[1]:
+            inv.blocked["tods"] = f"Reporting period exceeds GTFS range {feed.span}."
+    if (
+        not cfg["period_start"]
+        and (
+            dt.datetime.strptime(feed.span[1], "%Y%m%d")
+            - dt.datetime.strptime(feed.span[0], "%Y%m%d")
+        ).days
+        > 1830
+    ):
+        inv.blocked["tods"] = "GTFS spans over five years. Set period_start and period_end."
+    if not feed.blocks:
+        inv.blocked["blocks"] = "No populated block_id values."
+    if feed.key_error:
+        inv.blocked["stop_key"] = feed.key_error
+    if feed.frequencies:
+        inv.blocked["fixed"] = "Frequency trips require expansion before schedule analysis."
+    if not feed.has_shapes:
+        inv.blocked["shapes"] = "Missing shapes.txt or populated shape_id."
+    elif "shapes" in needed:
+        try:
+            with table(
+                gtfs, "shapes.txt", "shape_id shape_pt_lat shape_pt_lon shape_pt_sequence"
+            ) as t:
+                if not next(t, None):
+                    raise ValueError("Empty shapes.txt")
+        except ERRORS as exc:
+            inv.blocked["shapes"] = str(exc)
+    for name in LISTS:
+        path = folder / f"{name}.txt"
+        if name == "holidays":
+            if path.exists():
+                inv.holidays = sorted({dt.date.fromisoformat(v).isoformat() for v in lines(path)})
+            continue
+        resolved = set()
+        for line in lines(path):
+            label = line.split("#", 1)[0].strip()
+            matches = {r for r, s in feed.routes.items() if r == label or s == label}
+            if len(matches) > 1:
+                raise ValueError(f"{name}.txt: ambiguous route {label!r}. Use a unique route_id.")
+            if not matches:
+                feed.notes.append(f"{name}: no match for {label}")
+            resolved.update(matches)
+        inv.routes[name] = sorted(resolved)
+    excluded = set(inv.routes["non_revenue_routes"])
+    if cfg["exclude_events"] == "true":
+        excluded.update(inv.routes["event_routes"])
+    inv.excluded = sorted(excluded)
+    if excluded and SCHEDULE_JOBS.intersection(jobs):
+        kept, removed = set(), set()
+        for r in rows(gtfs, "trips.txt", "trip_id route_id"):
+            if r["route_id"] in excluded:
+                inv.omit_trips.add(r["trip_id"])
+                if r.get("block_id"):
+                    removed.add(r["block_id"])
+            elif r.get("block_id"):
+                kept.add(r["block_id"])
+        inv.omit_blocks = removed - kept
+        if removed & kept:
+            inv.blocked["tods"] = (
+                "Excluded and retained trips share blocks. "
+                "Review exclusions before calculating hours to avoid false layovers."
+            )
+            inv.blocked["blocks"] = "Exclusions would create false interlining handoffs."
+        elif not kept:
+            inv.blocked["blocks"] = "No populated block_id values after exclusions."
+
+    if not feed.routes.keys() - excluded:
+        raise ValueError("Route filters remove every route.")
+    if "tides" in needed:
+        try:
+            check_periods(folder / "time_periods.txt")
+            inspect_tides(cfg, inv)
+        except ERRORS as exc:
+            inv.blocked["tides"] = str(exc)
+    if "tods" in needed and "tods" not in inv.blocked:
+        try:
+            inspect_tods(cfg, inv)
+        except ERRORS as exc:
+            inv.blocked["tods"] = str(exc)
+    if "proposed" in needed:
+        try:
+            if not cfg["proposed_gtfs"]:
+                raise ValueError("Set proposed_gtfs in input_paths.txt.")
+            after = Path(cfg["proposed_gtfs"])
+            if after == gtfs:
+                raise ValueError("The proposed and current feed paths are identical.")
+            proposed = inspect_feed(after, cfg["stop_key"])
+            if proposed.key_error:
+                inv.blocked["stop_key"] = "Proposed feed: " + proposed.key_error
+            inv.notes["proposed"] = f"Proposed GTFS range {proposed.span}"
+        except ERRORS as exc:
+            inv.blocked["proposed"] = str(exc)
+    if "demographics" in needed:
+        shp = Path(cfg["demographics"])
+        if shp.suffix.lower() != ".shp" or not all(
+            shp.with_suffix(ext).is_file() for ext in (".shp", ".shx", ".dbf", ".prj")
+        ):
+            inv.blocked["demographics"] = "Provide a demographics shapefile with SHX, DBF and PRJ."
+        missing = set(split(cfg["coverage_service_ids"])) - feed.services
+        if missing:
+            inv.blocked["demographics"] = f"Unknown coverage service_ids: {sorted(missing)}"
+        if not cfg["coverage_service_ids"]:
+            inv.notes["demographics"] = "All GTFS service days combined."
+    return inv
+
+
+def schedule_tables(path: Path, inv: Inventory, destination: Path) -> None:
+    """Stage the filtered schedule tables without modifying the feed."""
+    files = names(path)
+    with zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in (
+            "calendar.txt",
+            "calendar_dates.txt",
+            "routes.txt",
+            "trips.txt",
+            "stops.txt",
+            "stop_times.txt",
+        ):
+            if name not in files:
+                continue
+            with table(path, name) as reader, archive.open(name, "w") as raw:
+                with io.TextIOWrapper(raw, encoding="utf-8", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=list(reader.fieldnames or []))
+                    writer.writeheader()
+                    for row in reader:
+                        if row.get("route_id") in inv.excluded:
+                            continue
+                        if row.get("trip_id") in inv.omit_trips:
+                            continue
+                        writer.writerow(row)
+
+
+# These scripts have settings without CLI flags. Import only in the child process.
+# Settings are JSON data, never Python expressions. No repository file is edited.
+ADAPTER = """
+import importlib.util, json, logging, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("planning_report", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+options = json.loads(sys.argv[2])
+if Path(sys.argv[1]).stem == "scheduled_service_hours":
+    logging.basicConfig(level=logging.INFO)
+    for key in ("gtfs_path","tods_path","output_dir"):
+        options[key] = Path(options[key]) if options[key] else None
+    module.run(module.Config(**options))
+else:
+    for key, value in options.items():
+        if not hasattr(module, key):
+            raise ValueError("Script no longer defines " + key)
+        setattr(module, key, value)
+    raise SystemExit(module.main())
+"""
+
+
+@lru_cache(maxsize=8)
+def packages(python: str) -> set[str]:
+    """Probe the actual child interpreter without importing ArcPy or starting tools."""
+    code = (
+        "import importlib.util as u,sys; print(' '.join(n for n in sys.argv[1:] if u.find_spec(n)))"
+    )
+    modules = "pandas openpyxl matplotlib arcpy geopandas shapely pyproj networkx".split()
+    result = subprocess.run(
+        [python, "-c", code, *modules], capture_output=True, text=True, timeout=30, check=True
+    )
+    return set(result.stdout.split())
+
+
+def arguments(
+    name: str, cfg: dict[str, str], inv: Inventory, folder: Path, dest: Path, gis: str
+) -> tuple[list[str], dict[str, Any]]:
+    """Translate shared settings to the selected script's interface."""
+    gtfs, out = cfg["gtfs"], str(dest)
+    output = ["--output-dir", out]
+    if inv.excluded and name in SCHEDULE_JOBS:
+        gtfs = str(dest.parent / "schedule_tables.zip")
+    eligible = sorted(inv.feed.routes.keys() - set(inv.excluded))
+    epsg = int(cfg["projected_epsg"])
+    opts: dict[str, Any] = {}
+    args: list[str] = []
+    if name == "calendar":
+        args = ["--gtfs", gtfs, *output]
+    elif name == "headways":
+        args = [
+            "--gtfs-folder",
+            gtfs,
+            "--output",
+            str(dest / "weekday_headways.csv"),
+            "--service-day",
+            "weekday",
+        ]
+        if inv.excluded:
+            labels = [inv.feed.routes[r] for r in inv.excluded]
+            if "" in labels or set(labels) & {inv.feed.routes[r] for r in eligible}:
+                raise ValueError("Cannot exclude ambiguous or blank route short names.")
+            args += ["--filter-out", *labels]
+    elif name == "route_stops":
+        args = ["--gtfs-dir", gtfs, *output, "--routes", *eligible]
+    elif name == "interlining":
+        args = ["--gtfs-path", gtfs, *output]
+    elif name == "hours":
+        opts = dict(
+            gtfs_path=gtfs,
+            output_dir=out,
+            tods_path=cfg["tods"] or None,
+            periods=[("Reporting period", *inv.period)],
+            period_calendar="gtfs",
+            use_federal_holidays=False,
+            holiday_dates=[d.replace("-", "") for d in inv.holidays],
+            tods_movements_complete=cfg["tods_movements_complete"] == "true",
+        )
+    elif name in {"otp", "ridership"}:
+        args = [
+            "--gtfs",
+            gtfs,
+            "--stop-visits",
+            cfg["stop_visits"],
+            "--trips-performed",
+            cfg["trips_performed"],
+            *output,
+            "--time-periods-file",
+            str(folder / "time_periods.txt"),
+            "--no-charts",
+            "--time-cuts",
+            "all_day",
+            "time_period",
+        ]
+        if cfg["period_start"]:
+            args += ["--start-date", cfg["period_start"], "--end-date", cfg["period_end"]]
+        for d in inv.holidays:
+            args += ["--holiday", d]
+        if inv.excluded:
+            args += ["--routes-exclude", *inv.excluded]
+    elif name in {"stop_diff", "route_diff"}:
+        args = ["--before", gtfs, "--after", cfg["proposed_gtfs"], "--out", out]
+        if name == "stop_diff":
+            args += ["--primary-stop-key", cfg["stop_key"], "--scope", cfg["stop_scope"]]
+    elif name == "spacing":
+        opts = dict(
+            GTFS_PATH=gtfs,
+            OUTPUT_FOLDER=out,
+            FILTER_OUT_LIST=inv.excluded,
+            MIN_SPACING_FT=float(cfg["min_spacing_ft"]),
+            LONG_SPACING_FT=float(cfg["long_spacing_ft"]),
+        )
+        if gis == "arcpy":
+            opts["PROJECTED_WKID"] = epsg
+        else:
+            opts["PROJECTED_CRS"] = f"EPSG:{epsg}"
+    elif name == "coverage":
+        services = split(cfg["coverage_service_ids"])
+        if gis == "arcpy":
+            selected = [inv.feed.routes[r] for r in eligible] if inv.excluded else []
+            if "" in selected or set(selected) & {inv.feed.routes[r] for r in inv.excluded}:
+                raise ValueError("ArcPy coverage needs unambiguous route short names.")
+            opts = dict(
+                GTFS_FOLDER=gtfs,
+                GTFS_ROUTE_SHORT_NAMES=selected,
+                SERVICE_IDS_TO_INCLUDE=services,
+                DEMOGRAPHICS_FC=cfg["demographics"],
+                FINAL_EXPORT_TARGET=out,
+                OUTPUT_MODE="network",
+                PROCESS_CRS_WKID=epsg,
+                BUFFER_DISTANCE_MILES=float(cfg["coverage_miles"]),
+            )
+        else:
+            args = [
+                "--gtfs-path",
+                gtfs,
+                *output,
+                "--demographics-shp",
+                cfg["demographics"],
+                "--analysis-mode",
+                "network",
+                "--service-area-method",
+                "stop_buffer",
+                "--crs-epsg",
+                str(epsg),
+                "--buffer-distance",
+                cfg["coverage_miles"],
+                "--express-origin-buffer-distance",
+                cfg["coverage_miles"],
+                "--service-ids",
+                *services,
+                "--routes-exclude",
+                *inv.excluded,
+                "--express-routes",
+                *inv.routes["express_routes"],
+            ]
+    else:
+        raise ValueError(f"No adapter for {name}")
+    return args, opts
+
+
+def command(
+    name: str, cfg: dict[str, str], inv: Inventory, root: Path, folder: Path, dest: Path
+) -> list[str]:
+    """Check environment and registered script before building an argument vector."""
+    job = JOBS[name]
+    spatial = "{gis}" in job.script
+    python = (cfg["gis_python_exe"] if spatial else "") or cfg["python_exe"] or sys.executable
+    available = packages(python)
+    gis = cfg["gis_backend"]
+    if gis == "auto":
+        gis = "arcpy" if "arcpy" in available else "gpd"
+    required = set(job.modules.split())
+    if spatial:
+        required.update(["arcpy"] if gis == "arcpy" else ["geopandas", "pyproj", "shapely"])
+        if name == "coverage" and gis == "gpd":
+            required.update(["networkx", "matplotlib", "openpyxl"])
+    if required - available:
+        raise ValueError(f"{python} lacks {sorted(required - available)}")
+    script = root / "scripts" / (job.script.format(gis=gis) + ".py")
+    if not script.is_file():
+        raise ValueError(f"Missing {script}")
+    args, opts = arguments(name, cfg, inv, folder, dest, gis)
+    if opts:
+        return [python, "-c", ADAPTER, str(script), json.dumps(opts)]
+    return [python, str(script), *args]
+
+
+def scorecard(dest: Path, target: float) -> None:
+    """Use actual counts to compare each day type to the agency target before rounding."""
+    columns = [
+        "level",
+        "day_type",
+        "route_id",
+        "on_time",
+        "evaluated",
+        "otp_pct",
+        "target_pct",
+        "result",
+    ]
+    scores = []
+    for level in ("system", "route"):
+        path = dest / "otp" / f"otp_by_{level}.csv"
+        for row in rows(path.parent, path.name, "day_type on_time evaluated"):
+            total, on = int(row["evaluated"]), int(row["on_time"])
+            pct = 100 * on / total if total else None
+            result = "NO DATA" if pct is None else ("MET" if pct >= target else "BELOW")
+            scores.append(
+                [
+                    level,
+                    row["day_type"],
+                    row.get("route_id", ""),
+                    on,
+                    total,
+                    round(pct, 4) if pct is not None else "",
+                    target,
+                    result,
+                ]
+            )
+    if not any(r[4] for r in scores):
+        raise ValueError("No evaluated visits in OTP results.")
+    with (dest / "otp_target.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(columns)
+        writer.writerows(scores)
+
+
+@dataclass
+class Report:
+    """A row in the run summary."""
+
+    job: str
+    status: str
+    detail: str
+    seconds: float = 0.0
+    exit_code: str = ""
+    warnings: int = 0
+    folder: str = ""
+
+
+def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> None:
+    """Run with closed stdin, capture diagnostics and verify a fresh output exists."""
+    start = time.monotonic()
+    report.status = "FAILED"
+    report.folder = dest.name
+    try:
+        dest.mkdir()
+        log = dest / "console.log"
+        with log.open("wb") as handle:
+            result = subprocess.run(
+                cmd,
+                cwd=dest,
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                check=False,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8", "MPLBACKEND": "Agg"},
+            )
+        report.exit_code = str(result.returncode)
+        with log.open(encoding="utf-8", errors="replace") as handle:
+            report.warnings = sum("warning" in line.lower() for line in handle)
+        if result.returncode:
+            raise RuntimeError(f"Child exit {result.returncode}. See {report.job}/console.log")
+        if not any(
+            p.is_file()
+            and p.suffix.lower() in (".csv", ".xlsx", ".shp", ".gpkg", ".geojson")
+            and p.stat().st_size
+            for p in dest.rglob("*")
+        ):
+            raise RuntimeError("No data output found. Check console.log.")
+        if report.job == "otp":
+            scorecard(dest, float(cfg["otp_target_pct"]))
+        extra = {"otp": "otp_target", "headways": "weekday_headways"}
+        if report.job in extra:
+            source = dest.parent / (Path(SUMMARY_FILENAME).stem + "_runlog.txt")
+            if source.exists() or REQUIRE_RUN_LOG:
+                (dest / (extra[report.job] + "_runlog.txt")).write_bytes(source.read_bytes())
+        report.status = "SUCCESS"
+    except ERRORS as exc:
+        report.detail = f"{exc} | {report.detail}".rstrip(" |")
+    finally:
+        report.seconds = round(time.monotonic() - start, 2)
+
+
+def save_summary(path: Path, reports: list[Report]) -> None:
+    """Update the batch results after preflight and after each completed job."""
+    temp = path.with_suffix(".tmp")
+    with temp.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(Report.__annotations__))
+        writer.writeheader()
+        writer.writerows(vars(r) for r in reports)
+    temp.replace(path)
+
+
+def run_batch(
+    root: Path, folder: Path, cfg: dict[str, str], selected: list[str], output: Path, validate: bool
+) -> int:
+    """Plan first, then run only eligible tools. Preserve all independent successes."""
+    now = dt.datetime.now().astimezone()
+    run = output / now.strftime("run_%Y%m%d_%H%M%S_%f")
+    run.mkdir(parents=True)
+    LOG.info("Run folder: %s", run)
+    summary = run / SUMMARY_FILENAME
+    sidecar = summary.with_name(summary.stem + "_runlog.txt")
+    snapshot = run / "settings"
+    snapshot.mkdir()
+    for item in (*DEFAULTS, *LISTS, "time_periods"):
+        src = folder / (item + ".txt")
+        if src.is_file():
+            (snapshot / src.name).write_bytes(src.read_bytes())
+    # Make runner paths reusable even if the original settings used relative paths.
+    (snapshot / "input_paths.txt").write_text(
+        "".join(f"{k} = {cfg[k]}\n" for k in DEFAULTS["input_paths"]), encoding="utf-8"
+    )
+    reports: list[Report] = []
+    commands: dict[str, list[str]] = {}
+    audit: dict[str, Any] = dict(
+        timestamp=now.isoformat(),
+        repo=str(root),
+        settings=cfg,
+        source=str(globals().get("__file__", "notebook")),
+        jobs=selected,
+        validate_only=validate,
+        commands=commands,
+    )
+    inv = Inventory(Feed())
+    try:
+        inv = inventory(cfg, snapshot, selected)
+    except ERRORS as exc:
+        reports = [Report(name, "BLOCKED", str(exc)) for name in selected]
+        audit["error"] = str(exc)
+    else:
+        feed = inv.feed
+        audit.update(
+            routes=inv.routes,
+            excluded=inv.excluded,
+            holidays=inv.holidays,
+            gtfs_span=feed.span,
+            period=inv.period,
+            notes=feed.notes,
+            inputs=inv.notes,
+            routes_count=len(feed.routes),
+            trips=len(feed.trips),
+            blocks=len(feed.blocks),
+        )
+        LOG.info(
+            "%s | %s routes, %s trips | %s to %s",
+            cfg["agency"],
+            len(feed.routes),
+            len(feed.trips),
+            *feed.span,
+        )
+        for note in feed.notes:
+            LOG.warning("%s", note)
+        for name in selected:
+            needs = JOBS[name].needs.split()
+            if name in ("headways", "hours", "interlining"):
+                needs.append("fixed")
+            issues = [inv.blocked[n] for n in needs if n in inv.blocked]
+            notes = [inv.notes[n] for n in needs if n in inv.notes]
+            if inv.excluded and name in (
+                "route_diff",
+                "stop_diff",
+            ):
+                notes.append("Full feed. No route exclusions applied.")
+            if name == "hours" and not cfg["period_start"]:
+                notes.append(f"Entire GTFS range {feed.span[0]} to {feed.span[1]}.")
+            if inv.excluded and name in SCHEDULE_JOBS:
+                notes.append(f"{len(inv.omit_trips)} trips excluded from schedule tables.")
+            if not issues:
+                try:
+                    commands[name] = command(name, cfg, inv, root, snapshot, run / name)
+                except (*ERRORS, subprocess.SubprocessError) as exc:
+                    issues.append(str(exc))
+            reports.append(
+                Report(name, "BLOCKED" if issues else "READY", " | ".join(issues + notes))
+            )
+    try:
+        src = Path(__file__) if "__file__" in globals() else root / "run_planning_tools.py"
+        source = src.read_text(encoding="utf-8") if src.is_file() else ""
+        block = source.partition("# === BEGIN CONFIG ===")[2].partition("# === END CONFIG ===")[0]
+        sidecar.write_text(
+            "# === BEGIN CONFIG ==="
+            + block
+            + "# === END CONFIG ===\n"
+            + json.dumps(audit, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        if REQUIRE_RUN_LOG:
+            raise
+        LOG.warning("Unable to write %s", sidecar)
+    save_summary(summary, reports)
+    for report in reports:
+        LOG.info("%s | %s | %s", report.job, report.status, report.detail)
+    if not validate:
+        if SCHEDULE_JOBS & commands.keys() and inv.excluded:
+            try:
+                schedule_tables(Path(cfg["gtfs"]), inv, run / "schedule_tables.zip")
+            except ERRORS as exc:
+                for report in reports:
+                    if report.status == "READY" and report.job in SCHEDULE_JOBS:
+                        report.status = "FAILED"
+                        report.detail = f"Schedule input preparation failed: {exc}"
+                save_summary(summary, reports)
+        for report in reports:
+            if report.status == "READY":
+                LOG.info("Running %s", report.job)
+                execute(report, commands[report.job], run / report.job, cfg)
+                LOG.info(
+                    "%s | %s | %s warnings | %.2fs",
+                    report.job,
+                    report.status,
+                    report.warnings,
+                    report.seconds,
+                )
+                save_summary(summary, reports)
+    LOG.info("Summary: %s", summary)
+    states = {r.status for r in reports}
+    return 1 if "FAILED" in states else 2 if "BLOCKED" in states else 0
+
+
+def notebook_safe_argv(argv: Optional[Sequence[str]]) -> Optional[List[str]]:
+    """Return the argv to parse, shielding notebook kernels from stray flags.
+
+    When a script's ``main()`` runs with no explicit ``argv`` inside a
+    Jupyter/IPython kernel, ``sys.argv`` holds kernel plumbing (for example
+    ``-f /path/kernel.json``) rather than flags meant for the script, and
+    strict ``argparse.parse_args`` would reject it and abort.  This helper
+    detects the notebook case and substitutes an empty argument list so the
+    CONFIGURATION constants stay in charge, while shell runs keep strict
+    parsing (a typo in a flag fails loudly instead of being silently ignored).
+
+    Canonical implementation: ``utils/cli_helpers.py``.
+
+    Args:
+        argv: Explicit argument list passed to ``main()``, or ``None`` to
+            fall back to ``sys.argv``.
+
+    Returns:
+        ``list(argv)`` when *argv* was provided; ``[]`` when running inside a
+        notebook kernel; otherwise ``None`` so argparse reads ``sys.argv[1:]``.
+    """
+    if argv is not None:
+        return list(argv)
+    if "ipykernel" in sys.modules:
+        return []
+    return None
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Expose setup, selection and preflight to shell and notebook callers."""
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument("--repo-dir", type=Path, default=REPO_DIR, help="Repository root")
+    parser.add_argument("--settings-dir", type=Path, default=SETTINGS_DIR, help="Settings folder")
+    parser.add_argument("--output-dir", type=Path, help="Override the output folder")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", action="store_true", help="Create missing settings files only")
+    mode.add_argument("--sample", action="store_true", help="Use built-in Mock DC settings")
+    mode.add_argument("--list", action="store_true", help="List registered reports")
+    parser.add_argument(
+        "--only", default="", help="Override selection with comma-separated job names"
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        default=VALIDATE_ONLY,
+        help="Write a plan without running the analyses",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Return 0 for success, 1 for runtime failure and 2 for blocked inputs."""
+    import tempfile
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    args = build_arg_parser().parse_args(notebook_safe_argv(argv))
+    if args.list:
+        for name, job in JOBS.items():
+            LOG.info("%-12s %-14s %s.py", job.profile, name, job.script)
+        return 0
+    root = args.repo_dir.expanduser().resolve()
+    folder = (root / args.settings_dir.expanduser()).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            if args.init:
+                templates(folder)
+                return 0
+            if args.sample:
+                folder = Path(tmp)
+                templates(folder, True)
+                paths = folder / "input_paths.txt"
+                paths.write_text(
+                    paths.read_text(encoding="utf-8").replace(
+                        "../sample_data/", str(root / "sample_data") + os.sep
+                    ),
+                    encoding="utf-8",
+                )
+            cfg = settings_from(folder)
+            selected = selection(cfg, args.only)
+            output = args.output_dir or (
+                Path(cfg["output_dir"]) if cfg["output_dir"] else root / OUTPUT_DIR
+            )
+            output = output.expanduser().resolve()
+            cfg["output_dir"] = str(output)
+        except ERRORS as exc:
+            LOG.error("Settings: %s. Use --init for missing files.", exc)
+            return 2
+        try:
+            return run_batch(root, folder, cfg, selected, output, args.validate_only)
+        except ERRORS as exc:
+            LOG.error("Run failed: %s", exc)
+            return 1
+        except KeyboardInterrupt:
+            LOG.warning("Stopped by user.")
+            return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

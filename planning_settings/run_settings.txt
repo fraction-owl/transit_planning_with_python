@@ -1,0 +1,17 @@
+# profiles = auto, all, or a comma-separated selection of
+# qa, scheduled, operations, ridership, spatial, coverage, changes
+# include and exclude take comma-separated job names. Use --list to see them.
+# gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
+# Optional inclusive period in YYYY-MM-DD for hours and TIDES. Supply both dates.
+# Only confirm complete TODS when all non-revenue movements are supplied.
+# coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
+profiles = auto
+include = 
+exclude = 
+gis_backend = auto
+period_start = 
+period_end = 
+tods_movements_complete = false
+exclude_events = false
+coverage_service_ids = 
+stop_scope = all_stops
