@@ -191,7 +191,10 @@ def settings_from(folder: Path) -> dict[str, str]:
             raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
     for key in DEFAULTS["input_paths"]:
         if cfg[key]:
-            cfg[key] = str((folder / Path(cfg[key]).expanduser()).resolve())
+            path = folder / Path(cfg[key]).expanduser()
+            # Resolving a virtual environment's python follows its symlink to the
+            # base install, which lacks the environment's packages.
+            cfg[key] = str(os.path.abspath(path) if key.endswith("python_exe") else path.resolve())
     if not cfg["gtfs"]:
         raise ValueError("Set gtfs in input_paths.txt to a GTFS directory or ZIP.")
     options = {
@@ -709,6 +712,15 @@ def packages(python: str) -> set[str]:
     return set(result.stdout.split())
 
 
+def excluded_short_names(inv: Inventory) -> list[str]:
+    """Return excluded routes' short names for scripts that filter by route_short_name."""
+    labels = [inv.feed.routes[r] for r in inv.excluded]
+    kept = {s for r, s in inv.feed.routes.items() if r not in inv.excluded}
+    if "" in labels or set(labels) & kept:
+        raise ValueError("Cannot exclude ambiguous or blank route short names.")
+    return labels
+
+
 def arguments(
     name: str, cfg: dict[str, str], inv: Inventory, folder: Path, dest: Path, gis: str
 ) -> tuple[list[str], dict[str, Any]]:
@@ -733,11 +745,15 @@ def arguments(
             "weekday",
         ]
         if inv.excluded:
-            labels = [inv.feed.routes[r] for r in inv.excluded]
-            if "" in labels or set(labels) & {inv.feed.routes[r] for r in eligible}:
-                raise ValueError("Cannot exclude ambiguous or blank route short names.")
-            args += ["--filter-out", *labels]
+            args += ["--filter-out", *excluded_short_names(inv)]
     elif name == "route_stops":
+        # The exporter matches each name against route_short_name and route_id.
+        clash = sorted({inv.feed.routes[r] for r in inv.excluded} & set(eligible))
+        if clash:
+            raise ValueError(
+                f"Excluded route short names {clash} equal retained route_ids, "
+                "so route_stops would select the excluded routes too."
+            )
         args = ["--gtfs-dir", gtfs, *output, "--routes", *eligible]
     elif name == "interlining":
         args = ["--gtfs-path", gtfs, *output]
@@ -826,7 +842,7 @@ def arguments(
                 "--service-ids",
                 *services,
                 "--routes-exclude",
-                *inv.excluded,
+                *excluded_short_names(inv),
                 "--express-routes",
                 *inv.routes["express_routes"],
             ]

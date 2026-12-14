@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import importlib
 import sys
 import zipfile
 from pathlib import Path
@@ -175,3 +176,62 @@ def test_failure_does_not_cancel_next_job(tmp_path: Path) -> None:
 def test_sample_calendar(tmp_path: Path) -> None:
     assert runner.main(["--sample", "--only", "calendar", "--output-dir", str(tmp_path)]) == 0
     assert next(tmp_path.rglob("calendar_service_summary.csv")).stat().st_size > 0
+
+
+def test_coverage_excludes_routes_by_short_name(tmp_path: Path) -> None:
+    pytest.importorskip("geopandas")
+    coverage = importlib.import_module("scripts.service_coverage.gtfs_service_demographics_gpd")
+    cfg = config(tmp_path)
+    (tmp_path / "non_revenue_routes.txt").write_text("DC_R20\n")
+    inv = runner.inventory(cfg, tmp_path, ["coverage"])
+    args, _ = runner.arguments("coverage", cfg, inv, tmp_path, tmp_path, "gpd")
+    parsed = coverage.parse_args(args)
+    routes = coverage.pd.DataFrame(runner.rows(Path(cfg["gtfs"]), "routes.txt", "route_id"))
+    kept = coverage.get_included_routes(routes, parsed.routes_include, parsed.routes_exclude)
+    assert sorted(kept["route_id"]) == sorted(set(routes["route_id"]) - {"DC_R20"})
+
+
+def test_short_name_exclusions_must_be_unambiguous(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    feed = runner.Feed(routes={"A": "1", "B": "1", "C": "2"})
+    inv = runner.Inventory(feed, routes={"express_routes": []}, excluded=["A"])
+    for name in ("headways", "coverage"):
+        with pytest.raises(ValueError, match="ambiguous"):
+            runner.arguments(name, cfg, inv, tmp_path, tmp_path, "gpd")
+
+
+def test_route_stops_never_selects_excluded_routes(tmp_path: Path) -> None:
+    exporter = importlib.import_module("scripts.gtfs_exports.route_stops_exporter")
+    cfg = config(tmp_path)
+    routes = exporter.pd.DataFrame(
+        {"route_id": ["A", "B", "C"], "route_short_name": ["C", "1", "2"]}
+    )
+    # The exporter matches names against short names too, so "C" also selects route A.
+    assert exporter.identify_target_route_ids(routes, {"B", "C"})[0] == {"A", "B", "C"}
+    inv = runner.Inventory(runner.Feed(routes={"A": "C", "B": "1", "C": "2"}), excluded=["A"])
+    with pytest.raises(ValueError, match="equal retained route_ids"):
+        runner.arguments("route_stops", cfg, inv, tmp_path, tmp_path, "gpd")
+    routes.loc[0, "route_short_name"] = inv.feed.routes["A"] = "9"
+    args, _ = runner.arguments("route_stops", cfg, inv, tmp_path, tmp_path, "gpd")
+    names = set(args[args.index("--routes") + 1 :])
+    assert exporter.identify_target_route_ids(routes, names)[0] == {"B", "C"}
+
+
+def test_python_paths_keep_symlinks(tmp_path: Path) -> None:
+    settings = tmp_path / "settings"
+    runner.templates(settings)
+    link = tmp_path / "venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(sys.executable)
+    except OSError:
+        pytest.skip("Symlinks are unavailable.")
+    p = settings / "input_paths.txt"
+    p.write_text(
+        p.read_text()
+        .replace("gtfs = ", f"gtfs = {SAMPLE / 'gtfs_current.zip'}", 1)
+        .replace("python_exe = ", "python_exe = ../venv/bin/python", 1)
+        .replace("gis_python_exe = ", f"gis_python_exe = {link}", 1)
+    )
+    cfg = runner.settings_from(settings)
+    assert cfg["python_exe"] == cfg["gis_python_exe"] == str(link)
