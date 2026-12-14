@@ -265,7 +265,10 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         if not start and not end:
             return
         try:
-            ok = dt.datetime.strptime(start, "%Y-%m-%d") <= dt.datetime.strptime(end, "%Y-%m-%d")
+            first = dt.datetime.strptime(start, "%Y-%m-%d").date()
+            last = dt.datetime.strptime(end, "%Y-%m-%d").date()
+            # strptime accepts 2026-1-11, which reads as another date once hyphens go.
+            ok = first.isoformat() == start and last.isoformat() == end and first <= last
         except ValueError:
             ok = False
         if not ok:

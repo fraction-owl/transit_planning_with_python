@@ -347,3 +347,14 @@ def test_bad_values_block_only_jobs_that_read_them(tmp_path: Path) -> None:
     assert "period_start" in rows["hours"]["detail"]
     assert "otp_target_pct" in rows["otp"]["detail"]
     assert "projected_epsg" in rows["spacing"]["detail"]
+
+
+def test_period_needs_zero_padded_dates(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg.update(period_start="2026-01-11", period_end="2026-01-21")
+    assert runner.inventory(cfg, tmp_path, ["hours"]).period == ("20260111", "20260121")
+    # Without leading zeroes, the hyphen-free period read as 1 November to 1 December.
+    cfg.update(period_start="2026-1-11", period_end="2026-1-21")
+    inv = runner.inventory(cfg, tmp_path, ["hours"])
+    assert "period_start" in inv.blocked["period"]
+    assert inv.period == inv.feed.span
