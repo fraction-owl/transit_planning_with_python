@@ -1,0 +1,72 @@
+# Planning batch runner
+
+Copy `run_planning_tools.py` beside the repository's `scripts` and `sample_data` folders. The ZIP also includes editable settings and tests. You can install the Python file alone and use `--init` to create the same settings. Keep local paths, results and agency-specific edits out of public commits. Consider ignoring `planning_runs/` and your local settings directory in Git.
+
+## First run
+
+From the repository root, try the seven non-GIS reports on the repository's Mock DC Transit data.
+
+```shell
+python run_planning_tools.py --sample
+```
+
+For agency data, set `gtfs` in `planning_settings/input_paths.txt` to a ZIP or an extracted feed folder. Use plain paths, including UNC paths. Relative data paths resolve from the settings directory. Optional paths can stay blank. Use the Python environment that normally runs the repository scripts.
+
+```shell
+python run_planning_tools.py --init
+python run_planning_tools.py --validate-only
+python run_planning_tools.py
+```
+
+Initialization creates missing files without changing existing ones. Check the newest `planning_runs/run_*/run_summary.csv`. Validation writes a plan and settings snapshot without starting report scripts. Each execution uses a new folder. For a quick review including the 1,000-foot spacing check, run the following.
+
+```shell
+python run_planning_tools.py --only calendar,headways,interlining,hours,spacing
+```
+
+In Jupyter, start from the repository root or add it to your Python path.
+
+```python
+from run_planning_tools import main
+
+main(["--sample"])
+main(["--validate-only"])
+# After reviewing the preflight, run the configured profiles.
+main([])
+```
+
+For a second project, use `--settings-dir planning_settings_summer --init`, edit the new files and pass that same settings directory on future calls. A relative settings directory resolves against `--repo-dir`. An explicit `--output-dir` resolves against the working directory.
+
+## Which analyses will run?
+
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer adds coverage. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
+
+| Profile | Jobs | Main output or assumption |
+| --- | --- | --- |
+| qa | calendar | Service IDs, calendar and representative day counts |
+| scheduled | headways, route_stops, interlining, hours | Representative weekday headways and span, stop lists, shared blocks and scheduled service hours |
+| operations | otp | OTP, trip and segment runtime tables, and an agency target comparison |
+| ridership | ridership | TIDES ridership and load summaries where counts are available |
+| spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
+| coverage | coverage | Network coverage using quarter-mile stop buffers and a compatible Census polygon shapefile |
+| changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
+
+The runner dispatches only these 11 jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
+
+## Settings that affect results
+
+- **Scope.** GTFS is required. Supply one TIDES stop-visits CSV and one trips-performed CSV for observations. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
+- **Holidays.** GTFS determines scheduled service, including date exceptions. The TIDES scripts infer a separate Holiday category when regular service is replaced. Add dates to the optional `holidays.txt` if you want a date in that category even when ordinary service runs. Dates in this file also label the service-hours calendar. That report uses weekday/weekend labels otherwise, so add any dates you want explicitly labeled Holiday there. The runner disables the automatic federal holiday list for hours. The calendar inspector retains its own federal holiday reference for QA. No listed date is dropped or assigned a different schedule.
+- **Route lists.** Use route IDs or unambiguous short names, one per line. Headways and coverage filter routes by short name, so they block an exclusion when short names are blank or shared between excluded and kept routes. Route stops blocks when an excluded route's short name equals a kept route's ID. Event routes stay in service unless `exclude_events = true`. The express list is resolved and passed to GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
+- **Schedule tables.** Where exclusions apply, the runner saves `schedule_tables.zip` for calendar, hours and interlining. It contains only the tables these tools need. Never publish it as a GTFS feed. If excluded trips share blocks with retained trips, check the blocked reports before using block-based results. The other filtered jobs use native route selectors.
+- **TODS.** Supply a matching TODS 2.1 movement supplement folder or ZIP. Only use `tods_movements_complete = true` when every pull-out, pull-in and deadhead is present. Shared block IDs alone cannot prove completeness. Without confirmation, total vehicle and non-revenue hours stay blank. A configured invalid supplement blocks hours instead of falling back silently.
+- **OTP.** The 85% target is a performance benchmark. The child script retains its default scoring window and timepoint rules. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
+- **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Use a compatible unzipped demographics shapefile with SHX, DBF and PRJ files. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.
+
+## Troubleshooting and verification
+
+The runner checks core columns, calendar bounds, block availability, route lists, selected keys, observation joins, time periods, APC availability, supplement overlap and package discovery. Full GTFS validation, ArcGIS licensing, Census field suitability and complete operations coverage still need separate review. The scripts may surface additional findings at runtime. Each child has its own `console.log`. Warning counts are counts of log lines containing “warning”, not counts of data problems.
+
+Review `run_summary.csv` and `run_summary_runlog.txt`. Exit codes are 0 for success, 1 for a runtime failure, 2 for a configuration problem or blocked job, and 130 for interruption. Independent jobs continue after a failure. To reproduce settings, pass a previous run's `settings` folder with `--settings-dir`, repeating any `--only` selection. Original input files must still be accessible. Run folders contain local paths and can include schedule data.
+
+Validated with repository revision `90f2cf3`. Run the regression checks with `python -m pytest tests/test_run_planning_tools.py -o addopts=""`. Python 3.9 and 3.12 were exercised. GeoPandas ran end to end. ArcPy settings were tested without a licensed ArcGIS installation.
