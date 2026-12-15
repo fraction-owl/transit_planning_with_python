@@ -22,6 +22,7 @@ transit_planning_with_python/
 │   ├── generate_mock_bikeshare_trips.py
 │   ├── generate_mock_cbd.py
 │   ├── generate_mock_gtfs.py
+│   ├── generate_mock_ntd.py
 │   ├── generate_mock_points_of_interest.py
 │   ├── generate_mock_roads.py
 │   ├── generate_mock_tides.py
@@ -45,6 +46,44 @@ transit_planning_with_python/
 │   │   └── historical/
 │   │       ├── dc_2024.zip
 │   │       └── dc_2025.zip
+│   ├── ntd/
+│   │   ├── ntd_monthly_config_example.txt
+│   │   ├── ntd_ridership_by_route_2024_01_jan.xlsx
+│   │   ├── ntd_ridership_by_route_2024_02_feb.xlsx
+│   │   ├── ntd_ridership_by_route_2024_03_mar.xlsx
+│   │   ├── ntd_ridership_by_route_2024_04_apr.xlsx
+│   │   ├── ntd_ridership_by_route_2024_05_may.xlsx
+│   │   ├── ntd_ridership_by_route_2024_06_jun.xlsx
+│   │   ├── ntd_ridership_by_route_2024_07_jul.xlsx
+│   │   ├── ntd_ridership_by_route_2024_08_aug.xlsx
+│   │   ├── ntd_ridership_by_route_2024_09_sep.xlsx
+│   │   ├── ntd_ridership_by_route_2024_10_oct.xlsx
+│   │   ├── ntd_ridership_by_route_2024_11_nov.xlsx
+│   │   ├── ntd_ridership_by_route_2024_12_dec.xlsx
+│   │   ├── ntd_ridership_by_route_2025_01_jan.xlsx
+│   │   ├── ntd_ridership_by_route_2025_02_feb.xlsx
+│   │   ├── ntd_ridership_by_route_2025_03_mar.xlsx
+│   │   ├── ntd_ridership_by_route_2025_04_apr.xlsx
+│   │   ├── ntd_ridership_by_route_2025_05_may.xlsx
+│   │   ├── ntd_ridership_by_route_2025_06_jun.xlsx
+│   │   ├── ntd_ridership_by_route_2025_07_jul.xlsx
+│   │   ├── ntd_ridership_by_route_2025_08_aug.xlsx
+│   │   ├── ntd_ridership_by_route_2025_09_sep.xlsx
+│   │   ├── ntd_ridership_by_route_2025_10_oct.xlsx
+│   │   ├── ntd_ridership_by_route_2025_11_nov.xlsx
+│   │   ├── ntd_ridership_by_route_2025_12_dec.xlsx
+│   │   ├── ntd_ridership_by_route_2026_01_jan.xlsx
+│   │   ├── ntd_ridership_by_route_2026_02_feb.xlsx
+│   │   ├── ntd_ridership_by_route_2026_03_mar.xlsx
+│   │   ├── ntd_ridership_by_route_2026_04_apr.xlsx
+│   │   ├── ntd_ridership_by_route_2026_05_may.xlsx
+│   │   ├── ntd_ridership_by_route_2026_06_jun.xlsx
+│   │   ├── ntd_ridership_by_route_2026_07_jul.xlsx
+│   │   ├── ntd_ridership_by_route_2026_08_aug.xlsx
+│   │   ├── ntd_ridership_by_route_2026_09_sep.xlsx
+│   │   ├── ntd_ridership_by_route_2026_10_oct.xlsx
+│   │   ├── ntd_ridership_by_route_2026_11_nov.xlsx
+│   │   └── ntd_ridership_by_route_2026_12_dec.xlsx
 │   ├── tides/
 │   │   ├── stop_visits.csv
 │   │   └── trips_performed.csv
@@ -271,6 +310,7 @@ transit_planning_with_python/
 │   │   ├── mock_cbd_dc.zip
 │   │   ├── mock_gtfs_dc.zip
 │   │   ├── mock_gtfs_dc_archive.zip
+│   │   ├── mock_ntd_dc.zip
 │   │   ├── mock_tods_dc.zip
 │   │   ├── non_revenue_routes.txt
 │   │   ├── ntd_monthly_config_example.txt
@@ -350,6 +390,7 @@ transit_planning_with_python/
 │   ├── test_load_factor_monitor.py
 │   ├── test_load_gtfs_data.py
 │   ├── test_mock_gtfs_dc_archive.py
+│   ├── test_mock_ntd_dc.py
 │   ├── test_mock_tides_dc.py
 │   ├── test_mock_tods_dc.py
 │   ├── test_monthly_ridership_model.py

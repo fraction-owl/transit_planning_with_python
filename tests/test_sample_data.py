@@ -13,11 +13,13 @@ import hashlib
 import io
 import zipfile
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
 import pytest
 
+import scripts.ridership_tools.ntd_monthly_summary as ntd_summary
 from scripts.ridership_tools.trip_cut_savings import read_route_list
 from utils import service_day_helpers as sdh
 from utils.gtfs_helpers import (
@@ -43,6 +45,10 @@ COPIES = {
 # archive. Its last edition, dc_2026, is the current feed and is not repeated there.
 ARCHIVE = "mock_gtfs_dc_archive.zip"
 HISTORICAL = ("dc_2024", "dc_2025")
+# sample_data/ntd/ holds the workbooks of this fixture, plus a settings file.
+NTD_DIR = SAMPLE_DATA / "ntd"
+NTD_ZIP = "mock_ntd_dc.zip"
+NTD_CONFIG = NTD_DIR / "ntd_monthly_config_example.txt"
 
 
 @pytest.mark.parametrize(("copy", "original"), COPIES.items())
@@ -77,6 +83,31 @@ def test_historical_feed_matches_archive_edition(edition: str) -> None:
         f"sample_data/gtfs/historical/{edition}.zip differs from the {edition}/ folder of "
         f"tests/fixtures/{ARCHIVE}; zip that folder, folder included, over it again."
     )
+
+
+def _ntd_workbooks() -> dict[str, bytes]:
+    with zipfile.ZipFile(FIXTURES / NTD_ZIP) as archive:
+        return {Path(n).name: archive.read(n) for n in archive.namelist() if not n.endswith("/")}
+
+
+def test_ntd_folder_holds_the_fixture_workbooks_and_settings() -> None:
+    expected = sorted([*_ntd_workbooks(), NTD_CONFIG.name])
+    assert sorted(p.name for p in NTD_DIR.iterdir()) == expected
+
+
+def test_ntd_workbooks_match_fixture() -> None:
+    for name, data in _ntd_workbooks().items():
+        assert (NTD_DIR / name).read_bytes() == data, (
+            f"sample_data/ntd/{name} differs from tests/fixtures/{NTD_ZIP}; "
+            f"extract the fixture's workbooks over it again."
+        )
+
+
+def test_ntd_settings_example_runs_the_summary_on_every_workbook(tmp_path: Path) -> None:
+    config = ntd_summary.load_config(NTD_CONFIG)
+    assert config.data_root.resolve() == NTD_DIR.resolve()
+    assert sorted(spec.filename for spec in config.periods.values()) == sorted(_ntd_workbooks())
+    assert ntd_summary.run_analysis(replace(config, output_dir=tmp_path / "out")) == 0
 
 
 def _periods(path: Path) -> list[sdh.TimePeriod]:

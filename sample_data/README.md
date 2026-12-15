@@ -1,8 +1,8 @@
 # Sample data
 
-Sample inputs for trying a script before you point it at your own data. They describe Mock DC Transit, an invented five-route agency, and their IDs match across files: TIDES trips and stops resolve against the GTFS feed and the TODS supplements.
+Sample inputs for trying a script before you point it at your own data. They describe Mock DC Transit, an invented five-route agency, and their IDs match across files: TIDES trips and stops resolve against the GTFS feed and the TODS supplements, and the NTD workbooks list routes by GTFS `route_id`.
 
-The GTFS, TODS and TIDES files are copies of fixtures in [`tests/fixtures/`](../tests/fixtures/), written by `dev_tools/generate_mock_gtfs.py` and `dev_tools/generate_mock_tides.py`. Script tests read the fixtures, not these copies. `tests/test_sample_data.py` fails if a copy differs from its original, or if an example file below no longer reads the way its script expects, so after regenerating a fixture, copy it here again.
+The GTFS, TODS, TIDES and NTD files are copies of fixtures in [`tests/fixtures/`](../tests/fixtures/), written by `dev_tools/generate_mock_gtfs.py`, `dev_tools/generate_mock_tides.py` and `dev_tools/generate_mock_ntd.py`. Script tests read the fixtures, not these copies. `tests/test_sample_data.py` fails if a copy differs from its original, or if an example file below no longer reads the way its script expects, so after regenerating a fixture, copy it here again.
 
 **Point the script at your file; don't overwrite the sample.** Change the path setting in the script's CONFIGURATION block, or pass the matching command-line flag where the script has one. Overwriting a sample fails that test and leaves you with local changes that conflict when you `git pull`.
 
@@ -12,6 +12,8 @@ The GTFS, TODS and TIDES files are copies of fixtures in [`tests/fixtures/`](../
 | `gtfs/historical/dc_2024.zip`, `gtfs/historical/dc_2025.zip` | The 2024 and 2025 editions of that feed. See [Historical editions](#historical-editions). | The `dc_2024/` and `dc_2025/` folders of `tests/fixtures/mock_gtfs_dc_archive.zip`, one ZIP each |
 | `tods_current.zip` | TODS 2.1 supplements for `gtfs/current/dc_2026.zip`: garages, pull-outs, pull-backs and deadheads between trips. | Copy of `tests/fixtures/mock_tods_dc.zip` |
 | `tides/stop_visits.csv`, `tides/trips_performed.csv` | TIDES tables for a sample of service dates from January to March 2026 on routes 10, 20 and 30, plus the 50H loop on January 1. Pull-outs, pull-ins and deadheads carry the TODS trip IDs. | Copies of `tests/fixtures/stop_visits.csv` and `tests/fixtures/trips_performed.csv` |
+| `ntd/ntd_ridership_by_route_*.xlsx` | Monthly NTD ridership-by-route workbooks, one per month from January 2024 to December 2026. See [NTD workbooks](#ntd-workbooks). | Extracted from `tests/fixtures/mock_ntd_dc.zip` |
+| `ntd/ntd_monthly_config_example.txt` | Settings for `ntd_monthly_summary.py` that run it on those workbooks. | Edited from `tests/fixtures/ntd_monthly_config_example.txt` |
 | `time_periods_example.txt` | Time-of-day periods for `ridership_from_tides.py` and `otp_runtime_from_tides.py` (`TIME_PERIODS_FILE`). | Moved from `scripts/ridership_tools/` |
 
 The county FIPS list for the `uscensus_*` scripts is in [`planning_settings_example/county_fips.txt`](../planning_settings_example/county_fips.txt). `python run_planning_tools.py --init` writes an editable copy to `planning_settings/`.
@@ -28,6 +30,19 @@ Each edition is its own GTFS ZIP, so the scripts that compare feeds read them wi
 - `dc_2025` → `dc_2026` (current): fare change only. The local fare goes from $1.75 to $2.00, and route 50H moves to a new free fare.
 
 Stops, shapes and routes are the same in every edition, so `gtfs_stop_diff.py` and `gtfs_linear_diff_gpd.py` find no differences between them.
+
+## NTD workbooks
+
+Each workbook holds one row per route and service period (Weekday, Saturday, Sunday) that ran that month, with monthly totals (`MTH_BOARD`, `MTH_REV_HOURS`, `MTH_PASS_MILES`) and per-service-day averages. `ROUTE_NAME` holds the GTFS `route_id`, such as `DC_R10`.
+
+- **Service** comes from the GTFS edition for the workbook's year. `DAYS` counts the dates the route ran. Revenue hours and miles are the scheduled trips' running time and distance, without layovers or deadheads. Only route 50H runs on the feeds' holidays, so the other routes' Weekday `DAYS` leave those dates out. A route and service period with no service has no row: route 20 has only Weekday rows, route 50H appears only in months with a holiday, and no route has Sunday rows in 2024.
+- **Boardings** are invented. They start from about the TIDES tables' average boardings per trip, change by year and season, and vary a few percent from month to month. They scale with scheduled trips, so route 30's weekday boardings rise with its 2025 frequency increase.
+
+To try the scripts:
+
+- `ntd_monthly_summary.py`: pass `--config sample_data/ntd/ntd_monthly_config_example.txt`. Its output goes to `planning_runs/ntd_monthly_summary_sample/`, which Git ignores.
+- `ntd_anchor_builder.py`: pass `--data-root sample_data/ntd` and an `--output-dir` of your choice.
+- `ntd_monthly_trends_export.py`: set `DATA_ROOT` to `sample_data/ntd` and `ROUTES` to route IDs. For service change markers, run `gtfs_service_change_dates.py` on a folder holding all three GTFS ZIPs and point `SERVICE_CHANGES_CSV` at its `service_changes.csv`. The script flags each month and service period a route has no row for as `missing_service_period`.
 
 ## Seeded errors
 
