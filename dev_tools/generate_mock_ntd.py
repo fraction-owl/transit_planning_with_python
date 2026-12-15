@@ -28,6 +28,13 @@ passenger trip length, a share of the route's average trip distance
 (PASSENGER_TRIP_SHARE). A route and service period with no service days in a
 month has no row, as in route reports that list only the schedules operated.
 
+Three ridership events are seeded so the NTD scripts' checks have something to
+find; service runs as scheduled through each (RIDERSHIP_CHANGES, OUTAGES):
+
+- Route 40 boardings rise 30% from March 2026.
+- Route 10 boardings fall 20% from October 2026.
+- Route 20 reports zero weekday boardings for June 2025.
+
 Workbook bytes are reproducible: document properties and ZIP timestamps are fixed.
 
 Inputs:
@@ -109,6 +116,24 @@ MONTH_FACTOR: Final[dict[int, float]] = {
 # Monthly boardings vary by up to this many percent either way, seeded.
 NOISE_PCT: Final[float] = 3.0
 RANDOM_SEED: Final[int] = 42
+
+# Boardings changes with no change in service: (route_id, first month, factor),
+# applied to every service period from that month on.
+# - Route 40 rises. No script flags a rise; it shows in the year-over-year table
+#   and chart from ntd_monthly_trends_export.py, above the systemwide band.
+# - Route 10 falls in the last three months, so ntd_monthly_summary.py flags it:
+#   its last two months are more than 10% below the average of the 12 before.
+RIDERSHIP_CHANGES: Final[tuple[tuple[str, tuple[int, int], float], ...]] = (
+    ("DC_R40", (2026, 3), 1.30),
+    ("DC_R10", (2026, 10), 0.80),
+)
+# (route_id, service period, (year, month)) reported with zero boardings while its
+# service days, trips, hours and miles stand, as when no boardings were counted.
+# ntd_monthly_trends_export.py flags it as zero_ridership_nonzero_days, and
+# ntd_anchor_builder.py --grain panel drops that route and month.
+OUTAGES: Final[frozenset[tuple[str, str, tuple[int, int]]]] = frozenset(
+    {("DC_R20", "Weekday", (2025, 6))}
+)
 
 # Average passenger trip length, as a share of the route's average trip distance.
 PASSENGER_TRIP_SHARE: Final[dict[str, float]] = {
@@ -283,6 +308,15 @@ def daily_service(edition: Edition, year: int) -> dict[tuple[date, str], list[fl
     return out
 
 
+def ridership_change(route_id: str, year: int, month: int) -> float:
+    """Return the product of the RIDERSHIP_CHANGES factors in effect for a route-month."""
+    factor = 1.0
+    for route, first_month, change in RIDERSHIP_CHANGES:
+        if route == route_id and (year, month) >= first_month:
+            factor *= change
+    return factor
+
+
 def month_rows(
     year: int,
     month: int,
@@ -309,8 +343,11 @@ def month_rows(
         if rate is None or route_id not in PASSENGER_TRIP_SHARE:
             raise ValueError(f"No boardings basis for {route_id} {period}; add it to the config.")
         noise = 1.0 + rng.uniform(-NOISE_PCT, NOISE_PCT) / 100.0
-        mth_board = round(trips * rate * YEAR_FACTOR[year] * MONTH_FACTOR[month] * noise)
+        change = ridership_change(route_id, year, month)
+        mth_board = round(trips * rate * YEAR_FACTOR[year] * MONTH_FACTOR[month] * change * noise)
         avg_trip_len = round(PASSENGER_TRIP_SHARE[route_id] * miles / trips, 1)
+        if (route_id, period, (year, month)) in OUTAGES:
+            mth_board, avg_trip_len = 0, 0.0
         mth_pass_miles = round(mth_board * avg_trip_len)
         rev_miles = round(miles / days, 1)
         rev_hours = round(hours / days, 1)

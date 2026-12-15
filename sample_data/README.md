@@ -36,7 +36,11 @@ Stops, shapes and routes are the same in every edition, so `gtfs_stop_diff.py` a
 Each workbook holds one row per route and service period (Weekday, Saturday, Sunday) that ran that month, with monthly totals (`MTH_BOARD`, `MTH_REV_HOURS`, `MTH_PASS_MILES`) and per-service-day averages. `ROUTE_NAME` holds the GTFS `route_id`, such as `DC_R10`.
 
 - **Service** comes from the GTFS edition for the workbook's year. `DAYS` counts the dates the route ran. Revenue hours and miles are the scheduled trips' running time and distance, without layovers or deadheads. Only route 50H runs on the feeds' holidays, so the other routes' Weekday `DAYS` leave those dates out. A route and service period with no service has no row: route 20 has only Weekday rows, route 50H appears only in months with a holiday, and no route has Sunday rows in 2024.
-- **Boardings** are invented. They start from about the TIDES tables' average boardings per trip, change by year and season, and vary a few percent from month to month. They scale with scheduled trips, so route 30's weekday boardings rise with its 2025 frequency increase.
+- **Boardings** are invented. They start from about the TIDES tables' average boardings per trip, change by year and season, and vary a few percent from month to month. They scale with scheduled trips, so route 30's weekday boardings rise with its 2025 frequency increase. In the year-over-year chart from `ntd_monthly_trends_export.py`, that puts route 30 above the systemwide band through 2025 and the other weekday routes below it.
+- **Events** are seeded for the scripts' checks to find. Service runs as scheduled through each.
+  - Route 10 boardings fall 20% from October 2026. `ntd_monthly_summary.py` lists route 10 in `NegativeTrendFlags.txt`.
+  - Route 40 boardings rise 30% from March 2026. No script flags a rise. In the year-over-year chart and table from `ntd_monthly_trends_export.py`, route 40's rolling line passes above the systemwide band in late 2026.
+  - Route 20 reports zero weekday boardings for June 2025, an outage. `ntd_monthly_trends_export.py` flags it as `zero_ridership_nonzero_days`, and `ntd_anchor_builder.py --grain panel` drops that route and month.
 
 To try the scripts:
 

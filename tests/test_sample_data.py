@@ -108,6 +108,9 @@ def test_ntd_settings_example_runs_the_summary_on_every_workbook(tmp_path: Path)
     assert config.data_root.resolve() == NTD_DIR.resolve()
     assert sorted(spec.filename for spec in config.periods.values()) == sorted(_ntd_workbooks())
     assert ntd_summary.run_analysis(replace(config, output_dir=tmp_path / "out")) == 0
+    # The sample's [trend] settings catch the drop seeded on route 10.
+    flags = (tmp_path / "out" / "NegativeTrendFlags.txt").read_text(encoding="utf-8")
+    assert "Route DC_R10:" in flags
 
 
 def _periods(path: Path) -> list[sdh.TimePeriod]:

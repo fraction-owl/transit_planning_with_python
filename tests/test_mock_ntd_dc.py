@@ -3,6 +3,8 @@
 tests/fixtures/mock_ntd_dc.zip is written by dev_tools/generate_mock_ntd.py from
 tests/fixtures/mock_gtfs_dc_archive.zip: one workbook per month from January 2024 to
 December 2026, keyed by GTFS route_id, each month's service from its own year's feed.
+It seeds a rise (route 40), a drop (route 10) and an outage (route 20) for the NTD
+scripts' checks to find.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import calendar
 import csv
 import io
+import re
 import zipfile
 from datetime import date
 from pathlib import Path
@@ -49,6 +52,29 @@ def workbooks() -> dict[tuple[int, int], pd.DataFrame]:
             frame = pd.read_excel(io.BytesIO(archive.read(member)), sheet_name=gen.SHEET_NAME)
             out[names[name]] = frame
     return out
+
+
+@pytest.fixture(scope="module")
+def ntd_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("ntd")
+    with zipfile.ZipFile(NTD_ZIP) as archive:
+        archive.extractall(root)
+    return root / gen.ZIP_FOLDER
+
+
+@pytest.fixture(scope="module")
+def trends_combined(ntd_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    out = tmp_path_factory.mktemp("trends")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(trends, "DATA_ROOT", ntd_dir)
+        mp.setattr(trends, "OUTPUT_ROOT", out)
+        mp.setattr(trends, "ROUTES", [*REGULAR_ROUTES, "DC_R50H"])
+        mp.setattr(trends, "START_MONTH", "")
+        mp.setattr(trends, "END_MONTH", "")
+        mp.setattr(trends, "SERVICE_CHANGES_CSV", None)
+        mp.setattr(trends, "PROMPT_FOR_FIXES", False)
+        assert trends.main() == 0
+    return out / "_combined"
 
 
 def _rows(frame: pd.DataFrame, route: str, period: str) -> pd.DataFrame:
@@ -148,17 +174,94 @@ def test_workbook_bytes_are_reproducible() -> None:
     assert gen.workbook_bytes(rows) == gen.workbook_bytes(rows)
 
 
-def test_anchor_builder_reads_every_month(tmp_path: Path) -> None:
-    data_root = tmp_path / "ntd"
-    with zipfile.ZipFile(NTD_ZIP) as archive:
-        archive.extractall(tmp_path)
-    (tmp_path / gen.ZIP_FOLDER).rename(data_root)
+def test_anchor_builder_reads_every_month_and_drops_the_outage(
+    ntd_dir: Path, tmp_path: Path
+) -> None:
     out = tmp_path / "out"
-    args = ["--data-root", str(data_root), "--output-dir", str(out), "--grain", "panel"]
+    args = ["--data-root", str(ntd_dir), "--output-dir", str(out), "--grain", "panel"]
     assert anchor.main(args) == 0
     result = pd.read_csv(out / "ntd_anchor.csv", dtype={"route_id": str, "period": str})
-    # Four regular routes every month, plus route 50H in the nine months with holidays.
-    assert len(result) == 4 * len(MONTHS) + 9
+    # Four regular routes every month, plus route 50H in the nine months with holidays,
+    # less route 20 in June 2025: no weekday boardings to model.
+    assert len(result) == 4 * len(MONTHS) + 9 - 1
+    assert result[(result["route_id"] == "DC_R20") & (result["period"] == "2025-06")].empty
     assert set(result["route_id"]) == {*REGULAR_ROUTES, "DC_R50H"}
     assert result["period"].min() == "2024-01"
     assert result["period"].max() == "2026-12"
+
+
+def test_outage_reports_zero_boardings_on_scheduled_service(workbooks: dict) -> None:
+    zero = [
+        (key, row.ROUTE_NAME, row.SERVICE_PERIOD)
+        for key, frame in workbooks.items()
+        for row in frame[frame["MTH_BOARD"] == 0].itertuples()
+    ]
+    assert zero == [((2025, 6), "DC_R20", "Weekday")]
+    outage = _rows(workbooks[(2025, 6)], "DC_R20", "Weekday")
+    before = _rows(workbooks[(2025, 5)], "DC_R20", "Weekday")
+    assert outage["DAYS"].item() > 0
+    assert outage["ASCH_TRIPS"].item() == before["ASCH_TRIPS"].item()
+
+
+def test_trends_export_flags_the_outage(trends_combined: Path) -> None:
+    flags = pd.read_csv(trends_combined / "all_routes_outage_flags.csv")
+    # Every other flag marks a route and service period with no service that month.
+    found = flags.loc[
+        flags["flag"] != "missing_service_period", ["route", "period", "service_period", "flag"]
+    ]
+    assert found.to_numpy().tolist() == [
+        ["DC_R20", "Jun-2025", "Weekday", "zero_ridership_nonzero_days"]
+    ]
+
+
+def test_trends_export_shows_the_rise_above_the_systemwide_band(trends_combined: Path) -> None:
+    change = pd.read_csv(trends_combined / "all_routes_yoy_percent_change.csv")
+    route_40 = change[change["route"] == "DC_R40"].set_index("period")
+    for sp in ("weekday", "saturday", "sunday"):
+        gap = route_40[f"{sp}_yoy_rolling_pct"] - route_40[f"{sp}_sys_rolling_pct"]
+        above = gap[gap > trends.SYSTEMWIDE_BAND_PCT].index.tolist()
+        # The rise starts in March 2026; the rolling line clears the band months later.
+        assert {"Oct-2026", "Nov-2026", "Dec-2026"} <= set(above), sp
+        assert all(period.endswith("2026") for period in above), sp
+        assert (route_40.loc[["Mar-2026", "Dec-2026"], f"{sp}_yoy_pct"] > 25).all(), sp
+
+
+def test_summary_flags_the_drop_and_nothing_else(ntd_dir: Path, tmp_path: Path) -> None:
+    periods = "\n".join(
+        f"{calendar.month_abbr[m]}-{y} = {gen.workbook_name(y, m)} | {gen.SHEET_NAME}"
+        for y, m in MONTHS
+    )
+    config_path = tmp_path / "ntd_monthly_config.txt"
+    config_path.write_text(
+        f"""[paths]
+data_root = {ntd_dir}
+output_dir = {tmp_path / "out"}
+
+[periods]
+{periods}
+
+[time_windows]
+[holidays]
+dates =
+[service_types]
+[corridors]
+
+[trend]
+rolling_window = 12
+min_coverage = 0.75
+decline_thresh_pct = 10.0
+require_two_months = true
+
+[exclude_data]
+
+[logging]
+level = INFO
+require_run_log = true
+""",
+        encoding="utf-8",
+    )
+    assert summary.main(config_path) == 0
+    text = (tmp_path / "out" / "NegativeTrendFlags.txt").read_text(encoding="utf-8")
+    assert re.findall(r"^Route (\S+):$", text, flags=re.MULTILINE) == ["DC_R10"]
+    for metric in ("weekday_avg", "pph", "ppt", "ppm"):
+        assert f"{metric} ↓" in text
