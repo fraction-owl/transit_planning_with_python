@@ -10,8 +10,9 @@ folder, preserving the earlier results. The workbooks themselves must still exis
 
 Outputs:
     Master CSV, monthly workbook, route summaries, service-type summaries,
-    trend flags, and time-window folders. This script makes no charts; route
-    ridership charts come from ntd_monthly_trends_export.py.
+    trend flags, data-quality flags (outage_flags.csv), and time-window folders.
+    This script makes no charts; route ridership charts come from
+    ntd_monthly_trends_export.py.
     The run log records the loaded configuration text and resolved paths. Optional
     garage assignments add metadata to detailed data and route summaries.
 
@@ -25,6 +26,15 @@ Typical usage:
     From a notebook or ArcGIS Python window:
         import ntd_monthly_summary as ntd
         ntd.main(r"C:\reports\ntd_monthly_config.txt")
+
+Notes:
+    Blank, zero and negative values are flagged by the rules of
+    ntd_monthly_trends_export.py. Rows are summed to one entry per route, month and
+    service period, and an entry is flagged when a row lacks MTH_BOARD or DAYS,
+    DAYS is 0, boardings are 0 on service days, or either value is negative.
+    Flagged entries stay in the detailed CSVs and monthly workbook, named in their
+    DATA_FLAGS column, and are listed in outage_flags.csv. They are left out of the
+    route and service-type summaries, the service-day counts and the trend flags.
 """
 
 from __future__ import annotations
@@ -85,6 +95,13 @@ MONTH_NAMES: Final[tuple[str, ...]] = (
 # Sections from configs and run logs written before this script stopped making
 # charts. They are accepted, so old run logs still replay, and then ignored.
 LEGACY_PLOT_SECTIONS: Final[frozenset[str]] = frozenset({"plots", "plot_style"})
+# Data-quality flags, in the columns of ntd_monthly_trends_export.py's outage_flags.csv.
+FLAGS_FILENAME: Final[str] = "outage_flags.csv"
+FLAG_COLUMNS: Final[list[str]] = ["route", "period", "service_period", "flag", "mth_board", "days"]
+# Column added to the detailed outputs: the row's entry flags, blank when clean.
+DATA_FLAGS_COLUMN: Final[str] = "DATA_FLAGS"
+# Flagged entries listed per flag in the log; the rest are counted.
+MAX_LOGGED_ENTRIES: Final[int] = 10
 
 
 @dataclass(frozen=True)
@@ -569,8 +586,9 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
             )
 
         # --- cleansing ----------------------------------------------------- #
-        df = df.dropna(subset=["ROUTE_NAME", "MTH_BOARD"])
-        df = df[df["MTH_BOARD"] != 0]
+        # Rows with blank, zero or negative values are kept and flagged later
+        # (see flag_entries), as ntd_monthly_trends_export.py does.
+        df = df.dropna(subset=["ROUTE_NAME"])
         df = df[df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)].copy()
         df["ROUTE_NAME"] = (
             df["ROUTE_NAME"]
@@ -585,6 +603,163 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         logging.info("%d rows", len(df))
 
     return data
+
+
+# =============================================================================
+# DATA-QUALITY FLAGS (same rules as ntd_monthly_trends_export.py)
+# =============================================================================
+
+
+def aggregate_entries(raw: pd.DataFrame) -> pd.DataFrame:
+    """Sum raw rows to one entry per (route, period_dt, service_period).
+
+    A workbook can hold several rows for one route and service period (e.g. one
+    per schedule when a pick falls mid-month), so boardings and days are summed.
+    ``min_count=1`` keeps an entry whose rows are all blank as NaN rather than
+    0, and ``missing_value_rows`` counts the rows lacking MTH_BOARD or DAYS so a
+    partly blank entry, whose sums understate the month, can be flagged.
+    """
+    keys = ["ROUTE_NAME", "period_dt", "SERVICE_PERIOD"]
+    d = raw[keys].copy()
+    d["mth_board"] = pd.to_numeric(raw["MTH_BOARD"], errors="coerce")
+    d["days"] = pd.to_numeric(raw["DAYS"], errors="coerce")
+    d["missing_value_rows"] = (d["mth_board"].isna() | d["days"].isna()).astype(int)
+    grouped = d.groupby(keys)
+    agg = pd.DataFrame(
+        {
+            "mth_board": grouped["mth_board"].sum(min_count=1),
+            "days": grouped["days"].sum(min_count=1),
+            "missing_value_rows": grouped["missing_value_rows"].sum(),
+        }
+    ).reset_index()
+    return agg.rename(columns={"ROUTE_NAME": "route", "SERVICE_PERIOD": "service_period"})
+
+
+def entry_flags(board: Any, days: Any, missing_value_rows: Any) -> list[str]:
+    """Return the data-quality flags for one aggregated entry (empty if clean).
+
+    A copy of ``entry_flags`` in ntd_monthly_trends_export.py, so both scripts
+    flag the same entries. Change the two together.
+    """
+    has_board = not pd.isna(board)
+    has_days = not pd.isna(days)
+    if not has_board and not has_days:
+        return ["missing_entry"]
+
+    flags: list[str] = []
+    partly_blank = not pd.isna(missing_value_rows) and missing_value_rows > 0
+    if partly_blank or not has_board or not has_days:
+        flags.append("incomplete_entry")
+    if has_days and days == 0:
+        flags.append("zero_days")
+    if has_board and has_days and board == 0 and days > 0:
+        flags.append("zero_ridership_nonzero_days")
+    if has_board and board < 0:
+        flags.append("negative_boardings")
+    if has_days and days < 0:
+        flags.append("negative_days")
+    return flags
+
+
+def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
+    """List the flagged route-month-service period entries, one row per flag.
+
+    Rows are summed to entries with :func:`aggregate_entries` and checked with
+    :func:`entry_flags`. The columns are those of the outage_flags.csv written by
+    ntd_monthly_trends_export.py; ``mth_board`` and ``days`` are the entry's sums.
+    """
+    if all_data.empty:
+        return pd.DataFrame(columns=FLAG_COLUMNS)
+    entries = aggregate_entries(all_data.assign(period_dt=all_data["period"].map(parse_period)))
+    rows = [
+        {
+            "route": route,
+            "period": f"{MONTH_NAMES[period_dt.month - 1]}-{period_dt.year:04d}",
+            "service_period": service_period,
+            "flag": flag,
+            "mth_board": board,
+            "days": days,
+        }
+        for route, period_dt, service_period, board, days, missing_rows in zip(
+            entries["route"],
+            entries["period_dt"],
+            entries["service_period"],
+            entries["mth_board"],
+            entries["days"],
+            entries["missing_value_rows"],
+        )
+        for flag in entry_flags(board, days, missing_rows)
+    ]
+    return pd.DataFrame(rows, columns=FLAG_COLUMNS)
+
+
+def mark_flagged_rows(all_data: pd.DataFrame, flags: pd.DataFrame) -> pd.DataFrame:
+    """Add a DATA_FLAGS column: the row's entry flags joined by ", ", blank if clean.
+
+    Every row of a flagged entry is marked, because the summaries leave out the
+    whole entry, as ntd_monthly_trends_export.py does.
+    """
+    if flags.empty:
+        return all_data.assign(**{DATA_FLAGS_COLUMN: ""})
+    keys = ["ROUTE_NAME", "period", "SERVICE_PERIOD"]
+    joined = (
+        flags.groupby(["route", "period", "service_period"], sort=False)["flag"]
+        .agg(", ".join)
+        .rename(DATA_FLAGS_COLUMN)
+        .rename_axis(keys)
+        .reset_index()
+    )
+    out = all_data.merge(joined, on=keys, how="left", validate="many_to_one")
+    out[DATA_FLAGS_COLUMN] = out[DATA_FLAGS_COLUMN].fillna("")
+    return out
+
+
+def is_no_service(flags: pd.DataFrame) -> pd.Series:
+    """Mark flag rows whose entry has zero DAYS and no boardings (no service).
+
+    The systemwide total in ntd_monthly_trends_export.py leaves these entries out
+    without a warning, since they usually mean the route did not run that day type.
+    """
+    return flags["days"].eq(0) & flags["mth_board"].fillna(0).eq(0)
+
+
+def count_flagged_entries(flags: pd.DataFrame, periods: Iterable[str]) -> int:
+    """Count the flagged entries in *periods*, other than no-service entries."""
+    if flags.empty:
+        return 0
+    in_periods = flags["period"].isin(set(periods)) & ~is_no_service(flags)
+    keys = ["route", "period", "service_period"]
+    return len(flags.loc[in_periods, keys].drop_duplicates())
+
+
+def log_flags(flags: pd.DataFrame) -> None:
+    """Log the flagged entries the summaries leave out, one warning per flag.
+
+    No-service entries (see :func:`is_no_service`) are counted in one INFO line.
+    """
+    if flags.empty:
+        logging.info("No data-quality flags.")
+        return
+    keys = ["route", "period", "service_period"]
+    no_service = is_no_service(flags)
+    idle = len(flags.loc[no_service, keys].drop_duplicates())
+    if idle:
+        logging.info(
+            "No-service entries (zero DAYS, no boardings) left out of the summaries: %d.", idle
+        )
+    problems = flags[~no_service]
+    for flag, grp in problems.groupby("flag", sort=False):
+        listed = [" ".join(map(str, key)) for key in grp[keys].itertuples(index=False)]
+        more = len(listed) - MAX_LOGGED_ENTRIES
+        logging.warning(
+            "%s entries left out of the summaries: %d (%s%s).",
+            flag,
+            len(listed),
+            "; ".join(listed[:MAX_LOGGED_ENTRIES]),
+            f"; and {more} more" if more > 0 else "",
+        )
+    if not problems.empty:
+        logging.warning("Each flagged entry's boardings and days are in %s.", FLAGS_FILENAME)
 
 
 def classify_route(route_name: str, config: AppConfig) -> str:
@@ -1096,6 +1271,17 @@ def run_analysis(config: AppConfig) -> int:
     if all_data.empty:
         raise ValueError("No rows remain after the original workbook filters.")
 
+    # Flag blank, zero and negative entries by the rules of
+    # ntd_monthly_trends_export.py. Flagged entries stay in the detailed outputs,
+    # named in DATA_FLAGS, and are left out of the summaries and trend flags.
+    outage_flags = flag_entries(all_data)
+    outage_flags.to_csv(config.output_dir / FLAGS_FILENAME, index=False)
+    log_flags(outage_flags)
+    all_data = mark_flagged_rows(all_data, outage_flags)
+    summary_data = all_data[all_data[DATA_FLAGS_COLUMN] == ""]
+    if summary_data.empty:
+        raise ValueError(f"Every route-month entry is flagged; see {FLAGS_FILENAME}.")
+
     unknown = (
         all_data.loc[all_data["service_type"] == "unknown", "ROUTE_NAME"]
         .drop_duplicates()
@@ -1117,7 +1303,7 @@ def run_analysis(config: AppConfig) -> int:
     # 3.2  Convenience workbook – one sheet per month (no giant sheet)
     with pd.ExcelWriter(config.output_dir / "MonthlySheets.xlsx") as xw:
         for period in config.ordered_periods:
-            data_dict[period].to_excel(xw, sheet_name=period, index=False)
+            all_data[all_data["period"] == period].to_excel(xw, sheet_name=period, index=False)
     logging.info("Monthly workbook exported.")
 
     # Weekday holidays per month, reused for the run log and the holiday-free
@@ -1127,10 +1313,10 @@ def run_analysis(config: AppConfig) -> int:
     # === STEP 4: ROUTE-LEVEL SUMMARIES (ALL LOADED MONTHS) ==========================
     logging.info("\n=== STEP 4: ROUTE-LEVEL SUMMARIES ===")
     subsets = {
-        "Combined": all_data,
-        "Weekday": all_data[all_data["SERVICE_PERIOD"] == "Weekday"],
-        "Saturday": all_data[all_data["SERVICE_PERIOD"] == "Saturday"],
-        "Sunday": all_data[all_data["SERVICE_PERIOD"] == "Sunday"],
+        "Combined": summary_data,
+        "Weekday": summary_data[summary_data["SERVICE_PERIOD"] == "Weekday"],
+        "Saturday": summary_data[summary_data["SERVICE_PERIOD"] == "Saturday"],
+        "Sunday": summary_data[summary_data["SERVICE_PERIOD"] == "Sunday"],
     }
     for label, subset in subsets.items():
         out = route_level_summary(subset)
@@ -1144,7 +1330,7 @@ def run_analysis(config: AppConfig) -> int:
 
     # === STEP 5: TREND FLAGGING (12‑mo baseline) =============================
     logging.info("\n=== STEP 5: TREND FLAGGING (12‑mo baseline) ===")
-    ts = build_monthly_timeseries(all_data, config)
+    ts = build_monthly_timeseries(summary_data, config)
     flags = detect_negative_trends_12m(ts, config)
     write_trend_log(flags, config.output_dir)
 
@@ -1171,11 +1357,19 @@ def run_analysis(config: AppConfig) -> int:
                 "%s is partial: %d of %d months available.", tw.label, available, expected
             )
 
-        # 6.1  Raw slice (complete FY etc.) → CSV only
-        subset.to_csv(
-            w_dir / f"detailed_{tw.label}_for_plotting.csv",
-            index=False,
-        )
+        # 6.1  Raw slice (complete FY etc.), flagged rows included → CSV only
+        detail_name = f"detailed_{tw.label}_for_plotting.csv"
+        subset.to_csv(w_dir / detail_name, index=False)
+        left_out = count_flagged_entries(outage_flags, subset["period"].unique())
+        if left_out:
+            logging.warning(
+                "%s: flagged entries left out of the summaries: %d; see %s in %s.",
+                tw.label,
+                left_out,
+                DATA_FLAGS_COLUMN,
+                detail_name,
+            )
+        subset = subset[subset[DATA_FLAGS_COLUMN] == ""]
 
         # 6.2  Route-level summaries (Combined + day-type splits) → XLSX only
         subsets_tw = {
@@ -1202,7 +1396,7 @@ def run_analysis(config: AppConfig) -> int:
             "%s: %d rows → %s", tw.label, len(subset), w_dir.relative_to(config.output_dir)
         )
 
-    service_days = summarize_service_days(all_data, config, holiday_counts)
+    service_days = summarize_service_days(summary_data, config, holiday_counts)
     if not write_run_log(config, service_days) and config.require_run_log:
         logging.error(
             "Run log could not be written. Set [logging] require_run_log = false to "

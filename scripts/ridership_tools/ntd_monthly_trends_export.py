@@ -543,7 +543,8 @@ def entry_flags(board: Any, days: Any, missing_value_rows: Any) -> list[str]:
     """Return the data-quality flags for one aggregated entry (empty if clean).
 
     Shared by :func:`flag_outages` and the systemwide baseline so both apply
-    the same rules.
+    the same rules. ntd_monthly_summary.py holds a copy, so both scripts flag
+    the same entries. Change the two together.
     """
     has_board = not pd.isna(board)
     has_days = not pd.isna(days)

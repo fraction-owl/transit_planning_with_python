@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import shutil
@@ -263,6 +264,157 @@ def test_slice_for_window_no_match_returns_empty() -> None:
     window = mod.TimeWindow("FY25", datetime(2024, 7, 1), datetime(2025, 6, 30))
     result = mod.slice_for_window(df, window)
     assert result.empty
+
+
+# ---------------------------------------------------------------------------
+# Data-quality flags (rules copied from ntd_monthly_trends_export.py)
+# ---------------------------------------------------------------------------
+
+TRENDS_EXPORT_SOURCE = Path(mod.__file__).with_name("ntd_monthly_trends_export.py")
+
+
+def _function_without_docstring(path: Path, name: str) -> str:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    func = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
+    if ast.get_docstring(func) is not None:
+        func.body = func.body[1:]
+    return ast.dump(func, include_attributes=False)
+
+
+@pytest.mark.parametrize("name", ["aggregate_entries", "entry_flags"])
+def test_flag_rules_match_trends_exporter(name: str) -> None:
+    """The copied rules must stay identical so both scripts flag the same entries."""
+    assert _function_without_docstring(Path(mod.__file__), name) == _function_without_docstring(
+        TRENDS_EXPORT_SOURCE, name
+    )
+
+
+def _entry_rows(*rows: tuple[str, str, str, float | None, float | None]) -> pd.DataFrame:
+    return pd.DataFrame(
+        list(rows), columns=["ROUTE_NAME", "period", "SERVICE_PERIOD", "MTH_BOARD", "DAYS"]
+    ).astype({"MTH_BOARD": float, "DAYS": float})
+
+
+def _flag_set(flags: pd.DataFrame) -> set[tuple[str, str, str, str]]:
+    return set(zip(flags["route"], flags["period"], flags["service_period"], flags["flag"]))
+
+
+def test_flag_entries_flags_blank_zero_and_negative_entries() -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("101", "Jul-2024", "Sunday", 0.0, 0.0),
+        ("202", "Jul-2024", "Weekday", 0.0, 22.0),
+        ("202", "Aug-2024", "Weekday", None, 22.0),
+        ("303", "Aug-2024", "Saturday", -10.0, 4.0),
+    )
+    flags = mod.flag_entries(data)
+    assert list(flags.columns) == mod.FLAG_COLUMNS
+    assert _flag_set(flags) == {
+        ("101", "Jul-2024", "Sunday", "zero_days"),
+        ("202", "Jul-2024", "Weekday", "zero_ridership_nonzero_days"),
+        ("202", "Aug-2024", "Weekday", "incomplete_entry"),
+        ("303", "Aug-2024", "Saturday", "negative_boardings"),
+    }
+
+
+def test_flag_entries_sums_an_entrys_rows_before_checking() -> None:
+    """A zero row beside a nonzero row passes; a blank row flags its whole entry."""
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 1000.0, 10.0),
+        ("101", "Jul-2024", "Weekday", 0.0, 12.0),
+        ("202", "Jul-2024", "Weekday", 1000.0, 10.0),
+        ("202", "Jul-2024", "Weekday", None, 12.0),
+    )
+    flags = mod.flag_entries(data)
+    assert flags[["route", "flag", "mth_board", "days"]].to_dict("records") == [
+        {"route": "202", "flag": "incomplete_entry", "mth_board": 1000.0, "days": 22.0}
+    ]
+
+
+def test_flag_entries_empty_input() -> None:
+    flags = mod.flag_entries(_entry_rows())
+    assert flags.empty
+    assert list(flags.columns) == mod.FLAG_COLUMNS
+
+
+def test_mark_flagged_rows_marks_every_row_of_a_flagged_entry() -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 1000.0, 10.0),
+        ("101", "Jul-2024", "Weekday", None, 12.0),
+        ("202", "Jul-2024", "Weekday", None, 0.0),
+        ("303", "Jul-2024", "Weekday", 500.0, 22.0),
+    )
+    marked = mod.mark_flagged_rows(data, mod.flag_entries(data))
+    assert marked[mod.DATA_FLAGS_COLUMN].tolist() == [
+        "incomplete_entry",
+        "incomplete_entry",
+        "incomplete_entry, zero_days",
+        "",
+    ]
+    pd.testing.assert_frame_equal(marked.drop(columns=mod.DATA_FLAGS_COLUMN), data)
+
+
+def test_mark_flagged_rows_without_flags_adds_blank_column() -> None:
+    data = _entry_rows(("101", "Jul-2024", "Weekday", 1000.0, 10.0))
+    marked = mod.mark_flagged_rows(data, mod.flag_entries(data))
+    assert marked[mod.DATA_FLAGS_COLUMN].tolist() == [""]
+
+
+def test_count_flagged_entries_skips_no_service_and_other_periods() -> None:
+    flags = mod.flag_entries(
+        _entry_rows(
+            ("101", "Jul-2024", "Sunday", 0.0, 0.0),
+            ("202", "Jul-2024", "Weekday", 0.0, 22.0),
+            ("202", "Aug-2024", "Weekday", None, None),
+        )
+    )
+    assert mod.count_flagged_entries(flags, ["Jul-2024"]) == 1
+    assert mod.count_flagged_entries(flags, ["Jul-2024", "Aug-2024"]) == 2
+    assert mod.count_flagged_entries(flags.iloc[0:0], ["Jul-2024"]) == 0
+
+
+def test_log_flags_warns_per_flag_and_counts_no_service(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Sunday", 0.0, 0.0),
+        *[(str(route), "Jul-2024", "Weekday", 0.0, 22.0) for route in range(200, 212)],
+    )
+    with caplog.at_level(logging.INFO):
+        mod.log_flags(mod.flag_entries(data))
+    assert "No-service entries (zero DAYS, no boardings) left out of the summaries: 1." in (
+        caplog.text
+    )
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings[0].startswith(
+        "zero_ridership_nonzero_days entries left out of the summaries: 12 (200 Jul-2024 Weekday;"
+    )
+    assert warnings[0].endswith("; and 2 more).")
+    assert "101" not in warnings[0]
+    assert mod.FLAGS_FILENAME in warnings[-1]
+
+
+def test_read_excel_data_keeps_blank_and_zero_boardings(
+    tmp_path: Path, config: mod.AppConfig
+) -> None:
+    pd.DataFrame(
+        {
+            "ROUTE_NAME": [101, 202, 303, None],
+            "SERVICE_PERIOD": ["Weekday", "Weekday", "Weekday", "Weekday"],
+            "MTH_BOARD": [2200, 0, None, 50],
+            "MTH_REV_HOURS": [100.0] * 4,
+            "MTH_PASS_MILES": [1000.0] * 4,
+            "ASCH_TRIPS": [50] * 4,
+            "DAYS": [22] * 4,
+            "REV_MILES": [400.0] * 4,
+        }
+    ).to_excel(tmp_path / "Jul-2024.xlsx", sheet_name="Sheet1", index=False)
+    data = mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+    jul = data["Jul-2024"]
+    # Blank and zero boardings stay for flag_entries; a row with no route is dropped.
+    assert jul["ROUTE_NAME"].tolist() == ["101", "202", "303"]
+    assert jul["MTH_BOARD"].tolist()[:2] == [2200.0, 0.0]
+    assert pd.isna(jul["MTH_BOARD"].iloc[2])
 
 
 # ---------------------------------------------------------------------------
@@ -1169,6 +1321,56 @@ def test_main_writes_all_outputs(tmp_path: Path, restore_root_log_level: None) -
     log = _run_log_text(out)
     assert "Run status:       complete" in log
     assert "SERVICE-DAY COUNTS PER MONTH" in log
+
+
+def test_main_flags_blank_and_zero_entries_and_leaves_them_out_of_summaries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, restore_root_log_level: None
+) -> None:
+    config_path = _write_project(tmp_path)
+    aug = tmp_path / "workbooks" / "aug.xlsx"
+    rows = pd.read_excel(aug)
+    rows["MTH_BOARD"] = rows["MTH_BOARD"].astype(float)
+    sunday_202 = (rows["Route Name"] == 202) & (rows["Service Period"] == "Sunday")
+    saturday_101 = (rows["Route Name"] == 101) & (rows["Service Period"] == "Saturday")
+    rows.loc[sunday_202, "MTH_BOARD"] = 0.0
+    rows.loc[saturday_101, "MTH_BOARD"] = float("nan")
+    rows.to_excel(aug, sheet_name="Sheet1", index=False)
+
+    with caplog.at_level(logging.WARNING):
+        assert mod.main(config_path) == 0
+
+    out = tmp_path / "out"
+    flags = pd.read_csv(out / mod.FLAGS_FILENAME, dtype={"route": str})
+    assert _flag_set(flags) == {
+        ("202", "Aug-2024", "Sunday", "zero_ridership_nonzero_days"),
+        ("101", "Aug-2024", "Saturday", "incomplete_entry"),
+    }
+    # The detailed outputs keep every row and name the flags.
+    for detail_path in (
+        out / "DetailedAllPeriods_for_plotting.csv",
+        out / "FY25" / "detailed_FY25_for_plotting.csv",
+    ):
+        detail = pd.read_csv(detail_path, dtype={"ROUTE_NAME": str})
+        assert len(detail) == 12
+        marked = detail[detail[mod.DATA_FLAGS_COLUMN].notna()]
+        assert set(zip(marked["ROUTE_NAME"], marked["SERVICE_PERIOD"])) == {
+            ("202", "Sunday"),
+            ("101", "Saturday"),
+        }
+    august = pd.read_excel(out / "MonthlySheets.xlsx", sheet_name="Aug-2024")
+    assert august[mod.DATA_FLAGS_COLUMN].notna().sum() == 2
+    # The summaries leave the flagged entries out: only July's days remain for them.
+    for summary_dir in (out, out / "FY25"):
+        sunday = pd.read_excel(
+            summary_dir / "RouteLevelSummary_Sunday.xlsx", dtype={"ROUTE_NAME": str}
+        )
+        assert dict(zip(sunday["ROUTE_NAME"], sunday["DAYS"])) == {"101": 10, "202": 5}
+        saturday = pd.read_excel(
+            summary_dir / "RouteLevelSummary_Saturday.xlsx", dtype={"ROUTE_NAME": str}
+        )
+        assert dict(zip(saturday["ROUTE_NAME"], saturday["DAYS"])) == {"101": 4, "202": 8}
+    assert "zero_ridership_nonzero_days entries left out of the summaries: 1" in caplog.text
+    assert "FY25: flagged entries left out of the summaries: 2" in caplog.text
 
 
 def test_main_warns_about_legacy_plot_sections_and_makes_no_charts(
