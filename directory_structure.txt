@@ -85,6 +85,7 @@ transit_planning_with_python/
 │   │   ├── gtfs_to_shapefile_gpd.py
 │   │   ├── headway_span_exporter.py
 │   │   ├── interlined_routes_exporter.py
+│   │   ├── peak_vehicle_requirement.py
 │   │   ├── route_stops_exporter.py
 │   │   ├── route_transfer_calculator.py
 │   │   └── scheduled_service_hours.py
@@ -340,6 +341,7 @@ transit_planning_with_python/
 │   ├── test_otp_by_timepoint_from_avl.py
 │   ├── test_otp_runtime_from_tides.py
 │   ├── test_pattern_map_exporter_gpd.py
+│   ├── test_peak_vehicle_requirement.py
 │   ├── test_pipeline_contracts.py
 │   ├── test_points_of_interest_coverage_arcpy.py
 │   ├── test_points_of_interest_coverage_gpd.py
