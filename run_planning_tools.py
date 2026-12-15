@@ -216,7 +216,7 @@ def templates(folder: Path, sample: bool = False) -> None:
         if sample and name == "input_paths":
             settings.update(
                 gtfs="../sample_data/gtfs/current/dc_2026.zip",
-                tods="../sample_data/tods_current.zip",
+                tods="../sample_data/tods/tods_current.zip",
                 stop_visits="../sample_data/tides/stop_visits.csv",
                 trips_performed="../sample_data/tides/trips_performed.csv",
             )

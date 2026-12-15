@@ -10,7 +10,7 @@ The GTFS, TODS, TIDES and NTD files are copies of fixtures in [`tests/fixtures/`
 |---|---|---|
 | `gtfs/current/dc_2026.zip` | Current GTFS feed, for 2026: route 10 (local), 20 (peak-only express), 30 (crosstown), 40 (diagonal, close stop spacing) and 50H (holiday-only loop). | Copy of `tests/fixtures/mock_gtfs_dc.zip` |
 | `gtfs/historical/dc_2024.zip`, `gtfs/historical/dc_2025.zip` | The 2024 and 2025 editions of that feed. See [Historical editions](#historical-editions). | The `dc_2024/` and `dc_2025/` folders of `tests/fixtures/mock_gtfs_dc_archive.zip`, one ZIP each |
-| `tods_current.zip` | TODS 2.1 supplements for `gtfs/current/dc_2026.zip`: garages, pull-outs, pull-backs and deadheads between trips. | Copy of `tests/fixtures/mock_tods_dc.zip` |
+| `tods/tods_current.zip` | TODS 2.1 supplements for `gtfs/current/dc_2026.zip`: garages, pull-outs, pull-backs and deadheads between trips. | Copy of `tests/fixtures/mock_tods_dc.zip` |
 | `tides/stop_visits.csv`, `tides/trips_performed.csv` | TIDES tables for a sample of service dates from January to March 2026 on routes 10, 20 and 30, plus the 50H loop on January 1. Pull-outs, pull-ins and deadheads carry the TODS trip IDs. | Copies of `tests/fixtures/stop_visits.csv` and `tests/fixtures/trips_performed.csv` |
 | `ntd/ntd_ridership_by_route_*.xlsx` | Monthly NTD ridership-by-route workbooks, one per month from January 2024 to December 2026. See [NTD workbooks](#ntd-workbooks). | Extracted from `tests/fixtures/mock_ntd_dc.zip` |
 | `ntd/ntd_monthly_config_example.txt` | Settings for `ntd_monthly_summary.py` that run it on those workbooks. | Edited from `tests/fixtures/ntd_monthly_config_example.txt` |

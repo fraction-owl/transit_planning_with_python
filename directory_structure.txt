@@ -87,8 +87,9 @@ transit_planning_with_python/
 │   ├── tides/
 │   │   ├── stop_visits.csv
 │   │   └── trips_performed.csv
-│   ├── README.md
-│   └── tods_current.zip
+│   ├── tods/
+│   │   └── tods_current.zip
+│   └── README.md
 ├── scripts/
 │   ├── conversion_tools/
 │   │   ├── convert_to_tides_stop_visits.py

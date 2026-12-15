@@ -25,7 +25,7 @@ HISTORICAL_DIR = SAMPLE_DATA / "gtfs" / "historical"
 # sample_data/ copy -> tests/fixtures/ original
 COPIES = {
     "gtfs/current/dc_2026.zip": "mock_gtfs_dc.zip",
-    "tods_current.zip": "mock_tods_dc.zip",
+    "tods/tods_current.zip": "mock_tods_dc.zip",
     "tides/stop_visits.csv": "stop_visits.csv",
     "tides/trips_performed.csv": "trips_performed.csv",
 }
