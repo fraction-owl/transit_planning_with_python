@@ -1613,7 +1613,8 @@ def run_data_request() -> int:
 
     Raises:
         DataRequestError: On an expected failure (missing or invalid input,
-            unwritable output); :func:`main` logs it and returns 1.
+            unwritable output, an output path on the input file); :func:`main`
+            logs it and returns 1.
     """
     # Resolve the effective STOP_IDS filter: STOP_IDS_FILE (if set) takes
     # precedence over the inline STOP_IDS list.
@@ -1626,6 +1627,11 @@ def run_data_request() -> int:
     output_fname: str = f"{base_name}{OUTPUT_FILE_SUFFIX}{OUTPUT_FILE_EXTENSION}"
     output_dir: Path = OUTPUT_DIR if OUTPUT_DIR else input_file.parent
     output_file: Path = output_dir / output_fname
+    if output_file.resolve() == input_file.resolve():
+        raise DataRequestError(
+            f"The output path is the input file ({input_file}), which is never overwritten. "
+            "Set OUTPUT_DIR to another folder or OUTPUT_FILE_SUFFIX to a non-empty value."
+        )
 
     # Read (ID columns as text, normalized before any filtering) and validate
     ridership_df: pd.DataFrame = normalize_identifiers(read_excel_file(input_file))
