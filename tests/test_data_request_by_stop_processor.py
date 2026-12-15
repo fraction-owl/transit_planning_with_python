@@ -1036,3 +1036,22 @@ def test_successful_run_publishes_workbook_and_log_only(tmp_path: Path) -> None:
         "in_processed.xlsx",
         "in_processed_runlog.txt",
     ]
+
+
+def test_output_on_input_file_is_refused(tmp_path: Path) -> None:
+    """An empty suffix with no OUTPUT_DIR names the input itself; the run stops before writing."""
+    rows = [_row("10", "Main", 1001, 1, 1)]
+    input_file = tmp_path / "in.xlsx"
+    pd.DataFrame(rows).to_excel(input_file, index=False)
+    before = hashlib.sha256(input_file.read_bytes()).hexdigest()
+    with patch.multiple(
+        "data_request_by_stop_processor",
+        INPUT_FILE_PATH=input_file,
+        OUTPUT_DIR=None,
+        OUTPUT_FILE_SUFFIX="",
+        OUTPUT_FILE_EXTENSION=".xlsx",
+        STOP_IDS_FILE=None,
+    ):
+        assert target.main() == 1
+    assert hashlib.sha256(input_file.read_bytes()).hexdigest() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.xlsx"]

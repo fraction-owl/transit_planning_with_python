@@ -54,6 +54,7 @@ Participation is welcome from anyone, whether you’re new to Python, an experie
 
 ## ⚙️ Runtime Behavior
 
+- **Never modify input data, in any way.** Don't edit, overwrite, delete, move or rename a file the script reads, or change its attributes (such as a read-only flag). Don't add fields, rows or a spatial index to an input shapefile or feature class: do that work on a copy (`in_memory`, a scratch GDB, a DataFrame). Logs are exempt: a script may write or overwrite a log, including a `_runlog.txt` passed back in as settings. When an input needs fixing, the script may tell the user what to fix: log the problem and exit, or, when `stdin_is_interactive()` (copied from `utils/cli_helpers.py`) is true, prompt for a correction and apply it to the copy only. See `PROMPT_FOR_FIXES` in `scripts/ridership_tools/ntd_monthly_trends_export.py`.
 - Prefer the `logging` module over `print()` for all success messages, diagnostics, or warnings.
 - Implement **graceful, actionable error handling** — no cryptic tracebacks.
 - Use placeholder filenames that are clean, minimal, and safe to run (e.g., r"Path\\To\\Output_Folder", "input_data.csv").
@@ -89,6 +90,7 @@ New or modified scripts under `scripts/` **must be manually tested** before open
 - [ ] Script runs end-to-end with appropriate logging output.
 - [ ] Configuration section at the top is clear and minimal; defaults produce a safe no-op or sample run.
 - [ ] Input/output paths are valid; exported files are created with expected names and sizes.
+- [ ] Input files are unchanged after the run (same size and modified time; no new fields on input shapefiles or feature classes).
 - [ ] A `_runlog.txt` sidecar is created alongside the output file and contains the correct configuration block, timestamp, and source path.
 - [ ] Error messages are actionable (no cryptic tracebacks for expected user mistakes).
 - [ ] Runtime is reasonable on a small sample dataset; no hidden network or large temporary files.
