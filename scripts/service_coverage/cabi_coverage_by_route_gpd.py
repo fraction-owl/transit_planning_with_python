@@ -3,17 +3,14 @@
 This is an intermediate ("prep") script in the same spirit as
 ``school_coverage_by_route_gpd.py`` and ``points_of_interest_coverage_gpd.py``:
 it turns the bikeshare station point layer into a single, route-keyed feature
-table that the modeling pipeline (``scripts/modeling/prep_features_public.py``
-→ ``monthly_ridership_model.py``) can join onto the ridership anchor by
-``route_id``.
+table that can be joined to route-level ridership by ``route_id``.
 
 It buffers each route's stops (a simple fixed-radius catchment is intentional
 for now) and, for every route, counts the bikeshare stations whose point falls
 inside the catchment and sums their average daily ridership by day type. The
 result is one row per route_id with ``cabi_stations_served``,
 ``cabi_weekday_riders_served``, ``cabi_saturday_riders_served``, and
-``cabi_sunday_riders_served`` — the columns the orchestrator registry
-describes for ``cabi_coverage_by_route.csv``.
+``cabi_sunday_riders_served``.
 
 Inputs
 ------
@@ -115,7 +112,7 @@ ROUTE_FILTER: list[str] = []
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 
-# Output filename — matches the orchestrator registry's cabi_coverage_by_route.csv.
+# Output filename.
 OUTPUT_CSV_NAME = "cabi_coverage_by_route.csv"
 
 # Projected CRS used for buffering and the spatial join.

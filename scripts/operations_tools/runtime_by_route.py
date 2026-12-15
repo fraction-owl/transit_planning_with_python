@@ -3,8 +3,8 @@
 This is the *modeling-feature* counterpart to the trip running-time tables of
 ``otp_runtime_from_tides.py``. Where that script diagnoses individual scheduled
 trips (per-trip stats, variation flags, day-of-week anomalies), this one rolls
-observed running time up to one value per route so it can join the route-level
-modeling table on the secured box (see ``scripts/modeling/prep_features_private.py``).
+observed running time up to one value per route so it can be joined to other
+route-level tables.
 
 It runs in two stages, mirroring the OTP pipeline (``otp_runtime_from_tides.py`` ->
 ``otp_by_route.py``) but packaged in a single file with its own all-days panel

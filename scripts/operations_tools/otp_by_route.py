@@ -2,8 +2,7 @@
 
 This is the windowed-rollup stage that turns the monthly route OTP table of
 ``otp_runtime_from_tides.py`` (``otp/otp_by_route_and_month.csv``) into one OTP value
-per route, so it can join the route-level modeling table on the secured box (see
-``scripts/modeling/prep_features_private.py``).
+per route, so it can be joined to other route-level tables.
 
 It deliberately does NOT re-score OTP from raw TIDES events. ``otp_runtime_from_tides``
 already owns the OTP definition (the early/late window, timepoint-only filter,
