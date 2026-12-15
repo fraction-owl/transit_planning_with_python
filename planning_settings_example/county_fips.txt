@@ -1,9 +1,10 @@
-# Example county FIPS list for the Census scripts in scripts/national_data_tools/:
+# County FIPS list for the Census scripts in scripts/national_data_tools/:
 # uscensus_table_build.py (COUNTY_FIPS_FILE), uscensus_tiger_join_gpd.py
 # (FIPS_FILE or --fips-file) and uscensus_tiger_join_arcpy.py (FIPS_FILE).
 #
-# Copy this file, edit the copy, and point the setting at it. The script then
-# keeps only the counties listed here, in place of its inline FIPS list.
+# run_planning_tools.py --init writes this file, but the runner never reads it.
+# Edit it and point the setting at it. The script then keeps only the counties
+# listed here, in place of its inline FIPS list.
 #
 # One 5-digit county FIPS code per line, leading zero included (01001, not
 # 1001). Anything after the code on the same line is ignored, so county lines

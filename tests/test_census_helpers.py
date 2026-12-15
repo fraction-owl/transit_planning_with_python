@@ -11,7 +11,7 @@ import pytest
 from utils import census_helpers as ch
 
 FIPS_FIXTURE = Path("tests/fixtures/county_fips.txt")
-FIPS_EXAMPLE = Path("sample_data/county_fips_example.txt")
+FIPS_EXAMPLE = Path("planning_settings_example/county_fips.txt")
 
 # The Washington, DC area counties in the uscensus_* scripts' inline FIPS lists.
 DC_AREA_FIPS = {
@@ -38,7 +38,7 @@ def test_fixture_loads_codes_in_order_without_repeats() -> None:
 
 
 def test_example_file_lists_no_codes_as_shipped() -> None:
-    # Every code in the sample is commented out, so pointing a script at it unedited
+    # Every code in the template is commented out, so pointing a script at it unedited
     # stops the run rather than filtering to the DC area by mistake.
     with pytest.raises(ValueError, match="lists no codes"):
         ch.load_fips_file(FIPS_EXAMPLE)

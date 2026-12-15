@@ -18,7 +18,6 @@ DEFAULT_MAPPING = {
     "Late PM": ("18:00", "22:00"),
     "Night": ("22:00", "04:00"),
 }
-EXAMPLE_PERIODS = Path("sample_data/time_periods_example.txt")
 PERIODS_FIXTURE = Path("tests/fixtures/time_periods.txt")
 
 
@@ -39,10 +38,10 @@ def test_inline_periods_cover_the_day() -> None:
     assert periods[-1].span == "22:00-04:00"
 
 
-@pytest.mark.parametrize("path", [EXAMPLE_PERIODS, PERIODS_FIXTURE])
-def test_periods_files_match_the_inline_mapping(path: Path) -> None:
+def test_periods_fixture_matches_the_inline_mapping() -> None:
     inline = sdh.build_time_periods(sdh.specs_from_mapping(DEFAULT_MAPPING), "inline")
-    assert sdh.build_time_periods(sdh.load_time_periods_file(path), str(path)) == inline
+    loaded = sdh.load_time_periods_file(PERIODS_FIXTURE)
+    assert sdh.build_time_periods(loaded, str(PERIODS_FIXTURE)) == inline
 
 
 def test_gaps_and_overlaps_are_reported() -> None:

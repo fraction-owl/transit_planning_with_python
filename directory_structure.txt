@@ -27,16 +27,30 @@ transit_planning_with_python/
 │   ├── generate_mock_tides.py
 │   ├── lint_commit.py
 │   └── lint_pr.py
+├── planning_settings_example/
+│   ├── agency_settings.txt
+│   ├── county_fips.txt
+│   ├── event_routes.txt
+│   ├── express_routes.txt
+│   ├── holidays.txt
+│   ├── input_paths.txt
+│   ├── non_revenue_routes.txt
+│   ├── run_settings.txt
+│   ├── service_standards.txt
+│   └── time_periods.txt
 ├── sample_data/
+│   ├── gtfs/
+│   │   ├── current/
+│   │   │   └── dc_2026.zip
+│   │   └── historical/
+│   │       ├── dc_2024.zip
+│   │       └── dc_2025.zip
 │   ├── tides/
 │   │   ├── stop_visits.csv
 │   │   └── trips_performed.csv
 │   ├── README.md
-│   ├── county_fips_example.txt
 │   ├── event_routes_example.txt
 │   ├── express_routes_example.txt
-│   ├── gtfs_archive.zip
-│   ├── gtfs_current.zip
 │   ├── non_revenue_routes_example.txt
 │   ├── time_periods_example.txt
 │   └── tods_current.zip
@@ -70,7 +84,6 @@ transit_planning_with_python/
 │   │   ├── gtfs_calendar_inspector.py
 │   │   ├── gtfs_skipped_stop_flagger_gpd.py
 │   │   ├── gtfs_stop_proximity_qc.py
-│   │   ├── gtfs_timepoint_interval_flagger.py
 │   │   ├── stop_v_conflict_checker_arcpy.py
 │   │   ├── stop_v_conflict_checker_gpd.py
 │   │   ├── stop_vs_roadname_checker_arcpy.py
@@ -102,6 +115,7 @@ transit_planning_with_python/
 │   │   ├── clean_eia_gas_prices.py
 │   │   ├── clean_fred_unrate.py
 │   │   ├── clean_noaa_weather.py
+│   │   ├── land_use_intensity_gpd.py
 │   │   ├── schools_prep_join_gpd.py
 │   │   ├── uscensus_table_build.py
 │   │   ├── uscensus_tiger_join_arcpy.py
@@ -247,8 +261,10 @@ transit_planning_with_python/
 │   │   ├── capitalbikeshare_fixtures_24mo.zip
 │   │   ├── ccd_sch_052_1920_sample.zip
 │   │   ├── county_fips.txt
+│   │   ├── county_fips_no_codes.txt
 │   │   ├── dc_wac_S000_JT00_2023.csv.gz
 │   │   ├── effy2019_sample.csv
+│   │   ├── event_routes.txt
 │   │   ├── express_origin_stops.txt
 │   │   ├── express_routes.txt
 │   │   ├── md_wac_S000_JT00_2023.csv.gz
@@ -256,6 +272,7 @@ transit_planning_with_python/
 │   │   ├── mock_gtfs_dc.zip
 │   │   ├── mock_gtfs_dc_archive.zip
 │   │   ├── mock_tods_dc.zip
+│   │   ├── non_revenue_routes.txt
 │   │   ├── ntd_monthly_config_example.txt
 │   │   ├── ntd_monthly_multi_month.csv
 │   │   ├── output_road_shps_dc.zip
@@ -288,6 +305,7 @@ transit_planning_with_python/
 │   ├── test_check_style.py
 │   ├── test_check_style_config_section.py
 │   ├── test_check_style_docstring_length.py
+│   ├── test_check_style_exit_code.py
 │   ├── test_check_style_script_refs.py
 │   ├── test_clean_eia_gas_prices.py
 │   ├── test_clean_fred_unrate.py
@@ -301,6 +319,7 @@ transit_planning_with_python/
 │   ├── test_distance_helpers.py
 │   ├── test_district_ridership_share_arcpy.py
 │   ├── test_district_ridership_share_gpd.py
+│   ├── test_exit_code_contract.py
 │   ├── test_gbfs_ridership_join.py
 │   ├── test_gbfs_stations_exporter.py
 │   ├── test_generate_mock_cbd.py
@@ -315,6 +334,7 @@ transit_planning_with_python/
 │   ├── test_gtfs_service_by_district_gpd.py
 │   ├── test_gtfs_service_change_dates.py
 │   ├── test_gtfs_service_demographics_arcpy.py
+│   ├── test_gtfs_service_demographics_arcpy_native.py
 │   ├── test_gtfs_service_demographics_gpd.py
 │   ├── test_gtfs_shp_linear_diff_arcpy.py
 │   ├── test_gtfs_shp_linear_diff_gpd.py
@@ -326,6 +346,7 @@ transit_planning_with_python/
 │   ├── test_gtfs_to_shapefile_gpd.py
 │   ├── test_headway_span_exporter.py
 │   ├── test_interlined_routes_exporter.py
+│   ├── test_land_use_intensity_gpd.py
 │   ├── test_load_factor_monitor.py
 │   ├── test_load_gtfs_data.py
 │   ├── test_mock_gtfs_dc_archive.py
@@ -358,7 +379,9 @@ transit_planning_with_python/
 │   ├── test_route_redundancy_profile_gpd.py
 │   ├── test_route_stops_exporter.py
 │   ├── test_route_transfer_calculator.py
+│   ├── test_run_planning_tools.py
 │   ├── test_runtime_by_route.py
+│   ├── test_runtime_workflow.py
 │   ├── test_sample_data.py
 │   ├── test_scheduled_service_hours.py
 │   ├── test_school_coverage_by_route_gpd.py
@@ -370,6 +393,7 @@ transit_planning_with_python/
 │   ├── test_site_route_proximity_gpd.py
 │   ├── test_stop_impacts_target_routes.py
 │   ├── test_stop_pattern_id.py
+│   ├── test_stop_removal_impact_arcpy.py
 │   ├── test_stop_removal_impact_gpd.py
 │   ├── test_stop_removal_impact_gtfs_zip.py
 │   ├── test_stop_spacing_flagger_arcpy.py
@@ -410,9 +434,11 @@ transit_planning_with_python/
 ├── CONTRIBUTING.md
 ├── GETTING_STARTED.md
 ├── LICENSE
+├── PLANNING_RUNNER.md
 ├── README.md
 ├── directory_structure.txt
 ├── pyproject.toml
 ├── requirements-arcpro.txt
 ├── requirements-dev.txt
-└── requirements.txt
+├── requirements.txt
+└── run_planning_tools.py

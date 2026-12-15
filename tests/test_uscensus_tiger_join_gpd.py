@@ -2097,7 +2097,7 @@ def test_run_returns_2_when_fips_file_is_unusable(
 ) -> None:
     with caplog.at_level(logging.ERROR):
         code, out = _run_on_tiger_fixtures(
-            tmp_path, fips_file="sample_data/county_fips_example.txt"
+            tmp_path, fips_file=str(FIXTURE_DIR / "county_fips_no_codes.txt")
         )
     assert code == 2
     assert "lists no codes" in caplog.text

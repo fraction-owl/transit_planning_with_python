@@ -127,7 +127,8 @@ FIPS_TO_FILTER: List[str] = [
 ]
 
 #: Optional text file of county FIPS codes, one per line, used instead of
-#: FIPS_TO_FILTER when set. See sample_data/county_fips_example.txt.
+#: FIPS_TO_FILTER when set. See planning_settings_example/county_fips.txt;
+#: run_planning_tools.py --init writes an editable copy to planning_settings/.
 FIPS_FILE: str | Path | None = None  # e.g. r"C:\Data\county_fips.txt"
 
 # ---- Outputs ----------------------------------------------------------------
@@ -2363,7 +2364,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=FIPS_FILE,
         help=(
             "Text file of county FIPS codes, one per line, used instead of --fips "
-            "(see sample_data/county_fips_example.txt)."
+            "(see planning_settings_example/county_fips.txt)."
         ),
     )
     parser.add_argument(

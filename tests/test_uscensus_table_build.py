@@ -1144,7 +1144,7 @@ def test_main_returns_2_when_county_fips_file_lists_no_codes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     mod, out_csv = _configure_main(
-        monkeypatch, tmp_path, Path("sample_data/county_fips_example.txt")
+        monkeypatch, tmp_path, Path("tests/fixtures/county_fips_no_codes.txt")
     )
     with caplog.at_level(logging.ERROR):
         assert mod.main() == 2

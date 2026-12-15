@@ -117,9 +117,9 @@ def test_main_returns_2_when_fips_file_is_unusable(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # The unedited sample lists no codes, so the run stops before the CSV stage.
+    # The fixture lists no codes, so the run stops before the CSV stage.
     gp_errors = _configure_main(
-        mod, monkeypatch, tmp_path, FIPS_FILE="sample_data/county_fips_example.txt"
+        mod, monkeypatch, tmp_path, FIPS_FILE="tests/fixtures/county_fips_no_codes.txt"
     )
     with caplog.at_level(logging.ERROR):
         assert mod.main() == 2

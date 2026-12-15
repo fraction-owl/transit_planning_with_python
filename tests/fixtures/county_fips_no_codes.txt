@@ -1,0 +1,5 @@
+# FIPS_FILE fixture for the uscensus_* script tests. Every code is commented out, so the
+# file lists no codes and a script pointed at it must stop.
+
+# 11001  District of Columbia
+# 24031  Montgomery County

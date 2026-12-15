@@ -13,7 +13,7 @@ Workflow:
     2) TIGER stage (ArcPy): discover, merge, and (optionally) FIPS-filter TIGER/Line
        tabblock shapefiles into a single polygon feature class. The county FIPS codes
        come from FIPS_TO_FILTER, or from a text file named in FIPS_FILE (see
-       sample_data/county_fips_example.txt); stage 1 applies the same filter.
+       planning_settings_example/county_fips.txt); stage 1 applies the same filter.
     3) Join stage (ArcPy): join the attribute CSV from step 1 to the block polygons
        from step 2 using a normalized 15-digit block identifier, then write final output.
 
@@ -87,7 +87,8 @@ FIPS_TO_FILTER: list[str] = [
 ]
 
 # Optional text file of county FIPS codes, one per line, used instead of
-# FIPS_TO_FILTER when set. See sample_data/county_fips_example.txt.
+# FIPS_TO_FILTER when set. See planning_settings_example/county_fips.txt;
+# run_planning_tools.py --init writes an editable copy to planning_settings/.
 FIPS_FILE: str | Path | None = None  # e.g. r"C:\Data\county_fips.txt"
 
 # ---- Outputs ----
