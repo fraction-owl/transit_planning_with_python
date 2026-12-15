@@ -35,6 +35,9 @@ Notes:
     Flagged entries stay in the detailed CSVs and monthly workbook, named in their
     DATA_FLAGS column, and are listed in outage_flags.csv. They are left out of the
     route and service-type summaries, the service-day counts and the trend flags.
+    A route with no entry for a service period in a month between months it
+    reported one is listed as missing_service_period; totals over that month
+    understate the route.
 """
 
 from __future__ import annotations
@@ -98,6 +101,8 @@ LEGACY_PLOT_SECTIONS: Final[frozenset[str]] = frozenset({"plots", "plot_style"})
 # Data-quality flags, in the columns of ntd_monthly_trends_export.py's outage_flags.csv.
 FLAGS_FILENAME: Final[str] = "outage_flags.csv"
 FLAG_COLUMNS: Final[list[str]] = ["route", "period", "service_period", "flag", "mth_board", "days"]
+# Flag for a route with no entry in a month between months it reported.
+MISSING_FLAG: Final[str] = "missing_service_period"
 # Column added to the detailed outputs: the row's entry flags, blank when clean.
 DATA_FLAGS_COLUMN: Final[str] = "DATA_FLAGS"
 # Flagged entries listed per flag in the log; the rest are counted.
@@ -661,12 +666,39 @@ def entry_flags(board: Any, days: Any, missing_value_rows: Any) -> list[str]:
     return flags
 
 
+def find_reporting_gaps(entries: pd.DataFrame) -> pd.DataFrame:
+    """Return the months a route skipped between months it reported a service period.
+
+    ``entries`` is the output of :func:`aggregate_entries`. A route with entries
+    for a service period in earlier and later months but none in a month between
+    them is missing that month; a route that started or ended is not. Only months
+    with at least one entry are checked. A copy of ``find_reporting_gaps`` in
+    ntd_monthly_trends_export.py, so both scripts find the same gaps. Change the
+    two together.
+
+    Returns:
+        One row per gap: ``route``, ``service_period`` and ``period_dt``.
+    """
+    present = pd.crosstab([entries["route"], entries["service_period"]], entries["period_dt"]) > 0
+    seen_before = present.cummax(axis=1)
+    seen_after = present.iloc[:, ::-1].cummax(axis=1).iloc[:, ::-1]
+    gaps = (
+        (~present & seen_before & seen_after)
+        .reset_index()
+        .melt(id_vars=["route", "service_period"], var_name="period_dt", value_name="gap")
+    )
+    return gaps.loc[gaps["gap"], ["route", "service_period", "period_dt"]]
+
+
 def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
     """List the flagged route-month-service period entries, one row per flag.
 
     Rows are summed to entries with :func:`aggregate_entries` and checked with
-    :func:`entry_flags`. The columns are those of the outage_flags.csv written by
+    :func:`entry_flags`. Months a route skipped between months it reported
+    (:func:`find_reporting_gaps`) are added as ``missing_service_period`` with
+    blank values. The columns are those of the outage_flags.csv written by
     ntd_monthly_trends_export.py; ``mth_board`` and ``days`` are the entry's sums.
+    Rows are sorted by route, month and service period.
     """
     if all_data.empty:
         return pd.DataFrame(columns=FLAG_COLUMNS)
@@ -674,7 +706,7 @@ def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
     rows = [
         {
             "route": route,
-            "period": f"{MONTH_NAMES[period_dt.month - 1]}-{period_dt.year:04d}",
+            "period_dt": period_dt,
             "service_period": service_period,
             "flag": flag,
             "mth_board": board,
@@ -690,7 +722,27 @@ def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
         )
         for flag in entry_flags(board, days, missing_rows)
     ]
-    return pd.DataFrame(rows, columns=FLAG_COLUMNS)
+    gaps = find_reporting_gaps(entries)
+    rows += [
+        {
+            "route": route,
+            "period_dt": period_dt,
+            "service_period": service_period,
+            "flag": MISSING_FLAG,
+            "mth_board": float("nan"),
+            "days": float("nan"),
+        }
+        for route, service_period, period_dt in zip(
+            gaps["route"], gaps["service_period"], gaps["period_dt"]
+        )
+    ]
+    if not rows:
+        return pd.DataFrame(columns=FLAG_COLUMNS)
+    flags = pd.DataFrame(rows).sort_values(
+        ["route", "period_dt", "service_period"], kind="stable", ignore_index=True
+    )
+    flags["period"] = [f"{MONTH_NAMES[d.month - 1]}-{d.year:04d}" for d in flags["period_dt"]]
+    return flags[FLAG_COLUMNS]
 
 
 def mark_flagged_rows(all_data: pd.DataFrame, flags: pd.DataFrame) -> pd.DataFrame:
@@ -723,17 +775,24 @@ def is_no_service(flags: pd.DataFrame) -> pd.Series:
     return flags["days"].eq(0) & flags["mth_board"].fillna(0).eq(0)
 
 
-def count_flagged_entries(flags: pd.DataFrame, periods: Iterable[str]) -> int:
-    """Count the flagged entries in *periods*, other than no-service entries."""
+def count_flagged_entries(flags: pd.DataFrame, periods: Iterable[str]) -> tuple[int, int]:
+    """Count the flagged entries in *periods*, other than no-service entries.
+
+    Returns:
+        The entries left out of the summaries, and the entries missing between
+        months the route reported (``missing_service_period``).
+    """
     if flags.empty:
-        return 0
-    in_periods = flags["period"].isin(set(periods)) & ~is_no_service(flags)
+        return 0, 0
     keys = ["route", "period", "service_period"]
-    return len(flags.loc[in_periods, keys].drop_duplicates())
+    in_periods = flags[flags["period"].isin(set(periods)) & ~is_no_service(flags)]
+    missing = in_periods["flag"].eq(MISSING_FLAG)
+    left_out = len(in_periods.loc[~missing, keys].drop_duplicates())
+    return left_out, len(in_periods.loc[missing, keys].drop_duplicates())
 
 
 def log_flags(flags: pd.DataFrame) -> None:
-    """Log the flagged entries the summaries leave out, one warning per flag.
+    """Log the flagged entries, one warning per flag.
 
     No-service entries (see :func:`is_no_service`) are counted in one INFO line.
     """
@@ -751,9 +810,15 @@ def log_flags(flags: pd.DataFrame) -> None:
     for flag, grp in problems.groupby("flag", sort=False):
         listed = [" ".join(map(str, key)) for key in grp[keys].itertuples(index=False)]
         more = len(listed) - MAX_LOGGED_ENTRIES
+        what = (
+            "absent between months the route reported"
+            if flag == MISSING_FLAG
+            else "left out of the summaries"
+        )
         logging.warning(
-            "%s entries left out of the summaries: %d (%s%s).",
+            "%s entries %s: %d (%s%s).",
             flag,
+            what,
             len(listed),
             "; ".join(listed[:MAX_LOGGED_ENTRIES]),
             f"; and {more} more" if more > 0 else "",
@@ -1360,7 +1425,7 @@ def run_analysis(config: AppConfig) -> int:
         # 6.1  Raw slice (complete FY etc.), flagged rows included → CSV only
         detail_name = f"detailed_{tw.label}_for_plotting.csv"
         subset.to_csv(w_dir / detail_name, index=False)
-        left_out = count_flagged_entries(outage_flags, subset["period"].unique())
+        left_out, missing = count_flagged_entries(outage_flags, subset["period"].unique())
         if left_out:
             logging.warning(
                 "%s: flagged entries left out of the summaries: %d; see %s in %s.",
@@ -1368,6 +1433,14 @@ def run_analysis(config: AppConfig) -> int:
                 left_out,
                 DATA_FLAGS_COLUMN,
                 detail_name,
+            )
+        if missing:
+            logging.warning(
+                "%s: entries absent between months the route reported: %d; those routes' "
+                "totals understate the window. See %s.",
+                tw.label,
+                missing,
+                FLAGS_FILENAME,
             )
         subset = subset[subset[DATA_FLAGS_COLUMN] == ""]
 

@@ -973,6 +973,29 @@ def _nearby_share(history: pd.Series | None, month: datetime) -> float | None:
     return float(sum(near) / len(near)) if near else None
 
 
+def find_reporting_gaps(entries: pd.DataFrame) -> pd.DataFrame:
+    """Return the months a route skipped between months it reported a service period.
+
+    ``entries`` is the output of :func:`aggregate_entries`. A route with entries
+    for a service period in earlier and later months but none in a month between
+    them is missing that month; a route that started or ended is not. Only months
+    with at least one entry are checked. ntd_monthly_summary.py holds a copy, so
+    both scripts find the same gaps. Change the two together.
+
+    Returns:
+        One row per gap: ``route``, ``service_period`` and ``period_dt``.
+    """
+    present = pd.crosstab([entries["route"], entries["service_period"]], entries["period_dt"]) > 0
+    seen_before = present.cummax(axis=1)
+    seen_after = present.iloc[:, ::-1].cummax(axis=1).iloc[:, ::-1]
+    gaps = (
+        (~present & seen_before & seen_after)
+        .reset_index()
+        .melt(id_vars=["route", "service_period"], var_name="period_dt", value_name="gap")
+    )
+    return gaps.loc[gaps["gap"], ["route", "service_period", "period_dt"]]
+
+
 def compute_systemwide_perday_by_sp(
     raw_all: pd.DataFrame,
     holiday_counts: dict[str, int],
@@ -1036,17 +1059,7 @@ def compute_systemwide_perday_by_sp(
     is_problem = reasons.ne("") & ~no_service
     flagged = entries.loc[is_problem, keys].assign(reason=reasons[is_problem])
 
-    # A route missing from a month between months where it reports this service
-    # period is reported as missing, unlike a route that started or ended.
-    present = pd.crosstab([entries["route"], entries["service_period"]], entries["period_dt"]) > 0
-    seen_before = present.cummax(axis=1)
-    seen_after = present.iloc[:, ::-1].cummax(axis=1).iloc[:, ::-1]
-    gaps = (
-        (~present & seen_before & seen_after)
-        .reset_index()
-        .melt(id_vars=["route", "service_period"], var_name="period_dt", value_name="gap")
-    )
-    gaps = gaps[gaps["gap"]].assign(reason="missing_service_period")
+    gaps = find_reporting_gaps(entries).assign(reason="missing_service_period")
 
     valid = entries[reasons.eq("")]
 

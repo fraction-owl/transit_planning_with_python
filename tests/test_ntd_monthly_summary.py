@@ -281,7 +281,7 @@ def _function_without_docstring(path: Path, name: str) -> str:
     return ast.dump(func, include_attributes=False)
 
 
-@pytest.mark.parametrize("name", ["aggregate_entries", "entry_flags"])
+@pytest.mark.parametrize("name", ["aggregate_entries", "entry_flags", "find_reporting_gaps"])
 def test_flag_rules_match_trends_exporter(name: str) -> None:
     """The copied rules must stay identical so both scripts flag the same entries."""
     assert _function_without_docstring(Path(mod.__file__), name) == _function_without_docstring(
@@ -360,17 +360,51 @@ def test_mark_flagged_rows_without_flags_adds_blank_column() -> None:
     assert marked[mod.DATA_FLAGS_COLUMN].tolist() == [""]
 
 
+def test_flag_entries_flags_months_missing_between_reported_months() -> None:
+    data = _entry_rows(
+        # 101 skips Aug for Weekday and Sunday, and reports Saturday only in Jul.
+        ("101", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("101", "Jul-2024", "Saturday", 400.0, 4.0),
+        ("101", "Jul-2024", "Sunday", 500.0, 5.0),
+        ("101", "Sep-2024", "Weekday", 2100.0, 21.0),
+        ("101", "Sep-2024", "Sunday", 400.0, 4.0),
+        # 202 starts in Aug and 303 ends in Aug: neither is missing.
+        ("202", "Aug-2024", "Weekday", 2200.0, 22.0),
+        ("202", "Sep-2024", "Weekday", 2100.0, 21.0),
+        ("303", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("303", "Aug-2024", "Weekday", 2200.0, 22.0),
+        # A flagged entry still counts as reported.
+        ("404", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("404", "Aug-2024", "Weekday", 0.0, 22.0),
+        ("404", "Sep-2024", "Weekday", 2100.0, 21.0),
+    )
+    flags = mod.flag_entries(data)
+    assert flags[["route", "period", "service_period", "flag"]].to_records(
+        index=False
+    ).tolist() == [
+        ("101", "Aug-2024", "Sunday", mod.MISSING_FLAG),
+        ("101", "Aug-2024", "Weekday", mod.MISSING_FLAG),
+        ("404", "Aug-2024", "Weekday", "zero_ridership_nonzero_days"),
+    ]
+    assert flags.loc[flags["flag"] == mod.MISSING_FLAG, ["mth_board", "days"]].isna().all().all()
+    # Nothing in the data matches a missing entry, so no row gains a flag from it.
+    marked = mod.mark_flagged_rows(data, flags)
+    assert (marked[mod.DATA_FLAGS_COLUMN] != "").sum() == 1
+
+
 def test_count_flagged_entries_skips_no_service_and_other_periods() -> None:
     flags = mod.flag_entries(
         _entry_rows(
             ("101", "Jul-2024", "Sunday", 0.0, 0.0),
             ("202", "Jul-2024", "Weekday", 0.0, 22.0),
             ("202", "Aug-2024", "Weekday", None, None),
+            ("303", "Jul-2024", "Weekday", 2200.0, 22.0),
+            ("303", "Sep-2024", "Weekday", 2100.0, 21.0),
         )
     )
-    assert mod.count_flagged_entries(flags, ["Jul-2024"]) == 1
-    assert mod.count_flagged_entries(flags, ["Jul-2024", "Aug-2024"]) == 2
-    assert mod.count_flagged_entries(flags.iloc[0:0], ["Jul-2024"]) == 0
+    assert mod.count_flagged_entries(flags, ["Jul-2024"]) == (1, 0)
+    assert mod.count_flagged_entries(flags, ["Jul-2024", "Aug-2024"]) == (2, 1)
+    assert mod.count_flagged_entries(flags.iloc[0:0], ["Jul-2024"]) == (0, 0)
 
 
 def test_log_flags_warns_per_flag_and_counts_no_service(
@@ -392,6 +426,20 @@ def test_log_flags_warns_per_flag_and_counts_no_service(
     assert warnings[0].endswith("; and 2 more).")
     assert "101" not in warnings[0]
     assert mod.FLAGS_FILENAME in warnings[-1]
+
+
+def test_log_flags_describes_missing_entries(caplog: pytest.LogCaptureFixture) -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("101", "Sep-2024", "Weekday", 2100.0, 21.0),
+        ("202", "Aug-2024", "Weekday", 2200.0, 22.0),
+    )
+    with caplog.at_level(logging.WARNING):
+        mod.log_flags(mod.flag_entries(data))
+    assert (
+        "missing_service_period entries absent between months the route reported: 1 "
+        "(101 Aug-2024 Weekday)."
+    ) in caplog.text
 
 
 def test_read_excel_data_keeps_blank_and_zero_boardings(
@@ -1321,6 +1369,43 @@ def test_main_writes_all_outputs(tmp_path: Path, restore_root_log_level: None) -
     log = _run_log_text(out)
     assert "Run status:       complete" in log
     assert "SERVICE-DAY COUNTS PER MONTH" in log
+
+
+def test_main_flags_a_route_missing_between_reported_months(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, restore_root_log_level: None
+) -> None:
+    config_path = _write_project(tmp_path)
+    workbooks = tmp_path / "workbooks"
+    _write_workbook(workbooks / "sep.xlsx", 95.0)
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text.replace(
+            "Aug-2024 = aug.xlsx | Sheet1",
+            "Aug-2024 = aug.xlsx | Sheet1\nSep-2024 = sep.xlsx | Sheet1",
+        ),
+        encoding="utf-8",
+    )
+    rows = pd.read_excel(workbooks / "aug.xlsx")
+    sunday_202 = (rows["Route Name"] == 202) & (rows["Service Period"] == "Sunday")
+    rows[~sunday_202].to_excel(workbooks / "aug.xlsx", sheet_name="Sheet1", index=False)
+
+    with caplog.at_level(logging.WARNING):
+        assert mod.main(config_path) == 0
+
+    out = tmp_path / "out"
+    flags = pd.read_csv(out / mod.FLAGS_FILENAME, dtype={"route": str})
+    assert _flag_set(flags) == {("202", "Aug-2024", "Sunday", mod.MISSING_FLAG)}
+    detail = pd.read_csv(out / "DetailedAllPeriods_for_plotting.csv")
+    assert len(detail) == 17
+    assert detail[mod.DATA_FLAGS_COLUMN].isna().all()
+    sunday = pd.read_excel(out / "RouteLevelSummary_Sunday.xlsx", dtype={"ROUTE_NAME": str})
+    assert dict(zip(sunday["ROUTE_NAME"], sunday["DAYS"])) == {"101": 15, "202": 10}
+    assert (
+        "missing_service_period entries absent between months the route reported: 1 "
+        "(202 Aug-2024 Sunday)."
+    ) in caplog.text
+    assert "FY25: entries absent between months the route reported: 1" in caplog.text
+    assert "FY25: flagged entries left out" not in caplog.text
 
 
 def test_main_flags_blank_and_zero_entries_and_leaves_them_out_of_summaries(
