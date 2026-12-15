@@ -29,7 +29,13 @@ FIXTURES = Path(__file__).parent / "fixtures"
 NTD_ZIP = FIXTURES / "mock_ntd_dc.zip"
 GTFS_ARCHIVE = FIXTURES / "mock_gtfs_dc_archive.zip"
 MONTHS = gen.iter_months((2024, 1), (2026, 12))
-REGULAR_ROUTES = ("DC_R10", "DC_R20", "DC_R30", "DC_R40")
+# Routes that run every weekday, by year: dc_2025 discontinues route 15 and starts route 40.
+REGULAR_ROUTES = {
+    2024: ("DC_R10", "DC_R15", "DC_R20", "DC_R30"),
+    2025: ("DC_R10", "DC_R20", "DC_R30", "DC_R40"),
+    2026: ("DC_R10", "DC_R20", "DC_R30", "DC_R40"),
+}
+ALL_REGULAR_ROUTES = sorted(set().union(*REGULAR_ROUTES.values()))
 
 
 def _gtfs_table(year: int, name: str) -> list[dict[str, str]]:
@@ -68,7 +74,7 @@ def trends_combined(ntd_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(trends, "DATA_ROOT", ntd_dir)
         mp.setattr(trends, "OUTPUT_ROOT", out)
-        mp.setattr(trends, "ROUTES", [*REGULAR_ROUTES, "DC_R50H"])
+        mp.setattr(trends, "ROUTES", [*ALL_REGULAR_ROUTES, "DC_R50H"])
         mp.setattr(trends, "START_MONTH", "")
         mp.setattr(trends, "END_MONTH", "")
         mp.setattr(trends, "SERVICE_CHANGES_CSV", None)
@@ -132,7 +138,7 @@ def test_weekday_days_leave_out_the_holidays_only_route_50h_runs(workbooks: dict
         days = [date(year, month, d) for d in range(1, calendar.monthrange(year, month)[1] + 1)]
         weekdays = [d for d in days if d.weekday() < 5]
         expected = len([d for d in weekdays if d not in removed])
-        for route in REGULAR_ROUTES:
+        for route in REGULAR_ROUTES[year]:
             assert _rows(frame, route, "Weekday")["DAYS"].tolist() == [expected], (year, month)
         holiday_days = len([d for d in weekdays if d in holidays])
         loop = _rows(frame, "DC_R50H", "Weekday")["DAYS"].tolist()
@@ -140,15 +146,18 @@ def test_weekday_days_leave_out_the_holidays_only_route_50h_runs(workbooks: dict
 
 
 def test_service_changes_show_in_the_workbooks(workbooks: dict) -> None:
-    # dc_2025 adds Sunday service and runs route 30 every 15 instead of 20 minutes.
+    # dc_2025 replaces route 15 with route 40, adds Sunday service, adds route 10's
+    # weekday late-night tail and runs route 30 every 15 instead of 20 minutes.
     for (year, _month), frame in workbooks.items():
+        assert set(frame["ROUTE_NAME"]) - {"DC_R50H"} == set(REGULAR_ROUTES[year])
         sundays = set(frame.loc[frame["SERVICE_PERIOD"] == "Sunday", "ROUTE_NAME"])
         assert sundays == (set() if year == 2024 else {"DC_R10", "DC_R30", "DC_R40"})
         # Route 20 is a weekday peak express.
         assert set(frame.loc[frame["ROUTE_NAME"] == "DC_R20", "SERVICE_PERIOD"]) == {"Weekday"}
-    trips_2024 = _rows(workbooks[(2024, 6)], "DC_R30", "Weekday")["ASCH_TRIPS"].item()
-    trips_2025 = _rows(workbooks[(2025, 6)], "DC_R30", "Weekday")["ASCH_TRIPS"].item()
-    assert trips_2025 > trips_2024
+    for route in ("DC_R10", "DC_R30"):
+        trips_2024 = _rows(workbooks[(2024, 6)], route, "Weekday")["ASCH_TRIPS"].item()
+        trips_2025 = _rows(workbooks[(2025, 6)], route, "Weekday")["ASCH_TRIPS"].item()
+        assert trips_2025 > trips_2024, route
 
 
 def test_monthly_totals_agree_with_daily_averages(workbooks: dict) -> None:
@@ -185,7 +194,10 @@ def test_anchor_builder_reads_every_month_and_drops_the_outage(
     # less route 20 in June 2025: no weekday boardings to model.
     assert len(result) == 4 * len(MONTHS) + 9 - 1
     assert result[(result["route_id"] == "DC_R20") & (result["period"] == "2025-06")].empty
-    assert set(result["route_id"]) == {*REGULAR_ROUTES, "DC_R50H"}
+    assert set(result["route_id"]) == {*ALL_REGULAR_ROUTES, "DC_R50H"}
+    for route, first, last in (("DC_R15", "2024-01", "2024-12"), ("DC_R40", "2025-01", "2026-12")):
+        periods = result.loc[result["route_id"] == route, "period"]
+        assert (periods.min(), periods.max()) == (first, last), route
     assert result["period"].min() == "2024-01"
     assert result["period"].max() == "2026-12"
 
