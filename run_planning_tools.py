@@ -85,6 +85,44 @@ PM Peak = 15:00 - 18:00
 Late PM = 18:00 - 22:00
 Night = 22:00 - 04:00
 """
+# Written by --init for the uscensus_* scripts. The runner never reads it.
+COUNTY_FIPS = """# County FIPS list for the Census scripts in scripts/national_data_tools/:
+# uscensus_table_build.py (COUNTY_FIPS_FILE), uscensus_tiger_join_gpd.py
+# (FIPS_FILE or --fips-file) and uscensus_tiger_join_arcpy.py (FIPS_FILE).
+#
+# run_planning_tools.py --init writes this file, but the runner never reads it.
+# Edit it and point the setting at it. The script then keeps only the counties
+# listed here, in place of its inline FIPS list.
+#
+# One 5-digit county FIPS code per line, leading zero included (01001, not
+# 1001). Anything after the code on the same line is ignored, so county lines
+# copied from the FCC's list work as they are:
+#
+#     https://transition.fcc.gov/oet/info/maps/census/fips/fips.txt
+#
+# Blank lines and anything after "#" are ignored. A file that lists no codes
+# stops the script with a message, and the Washington, DC area counties below
+# are commented out, so an unedited copy never filters to DC by mistake.
+# Remove the "# " in front of each county you want to keep.
+
+# District of Columbia
+# 11001  District of Columbia
+
+# Maryland
+# 24031  Montgomery County
+# 24033  Prince George's County
+
+# Virginia
+# 51013  Arlington County
+# 51059  Fairfax County
+# 51107  Loudoun County
+# 51153  Prince William County
+# 51510  Alexandria city
+# 51600  Fairfax city
+# 51610  Falls Church city
+# 51683  Manassas city
+# 51685  Manassas Park city
+"""
 GUIDE = {
     "input_paths": """# GTFS and TODS accept a folder or ZIP. TIDES inputs are individual CSVs.
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
@@ -177,7 +215,7 @@ def templates(folder: Path, sample: bool = False) -> None:
         settings = values.copy()
         if sample and name == "input_paths":
             settings.update(
-                gtfs="../sample_data/gtfs_current.zip",
+                gtfs="../sample_data/gtfs/current/dc_2026.zip",
                 tods="../sample_data/tods_current.zip",
                 stop_visits="../sample_data/tides/stop_visits.csv",
                 trips_performed="../sample_data/tides/trips_performed.csv",
@@ -187,6 +225,7 @@ def templates(folder: Path, sample: bool = False) -> None:
         files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
     files["holidays"] = "# Optional additional Holiday dates, one YYYY-MM-DD per line.\n"
     files["time_periods"] = PERIODS
+    files["county_fips"] = COUNTY_FIPS
     if sample:
         files["express_routes"] = "DC_R20\n"
     for name, body in files.items():

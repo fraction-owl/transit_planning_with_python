@@ -1,5 +1,5 @@
 # Example express-route list: Mock DC Transit express service. Route 20, the
-# East-West Express in gtfs_current.zip, runs on weekday peaks only, one
+# East-West Express in gtfs/current/dc_2026.zip, runs on weekday peaks only, one
 # direction per peak. In gtfs_service_demographics_gpd.py, point
 # EXPRESS_ROUTES_FILE (or --express-routes-file) at a copy of this file to label
 # the route "express" in route mode. Its park-and-ride origin stops, which get

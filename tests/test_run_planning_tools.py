@@ -14,13 +14,13 @@ import pytest
 import run_planning_tools as runner
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLE = ROOT / "sample_data"
+FIXTURES = ROOT / "tests" / "fixtures"
 
 
 def config(tmp_path: Path) -> dict[str, str]:
     runner.templates(tmp_path)
     p = tmp_path / "input_paths.txt"
-    p.write_text(p.read_text().replace("gtfs = ", f"gtfs = {SAMPLE / 'gtfs_current.zip'}", 1))
+    p.write_text(p.read_text().replace("gtfs = ", f"gtfs = {FIXTURES / 'mock_gtfs_dc.zip'}", 1))
     return runner.settings_from(tmp_path)
 
 
@@ -78,7 +78,7 @@ def test_ambiguous_zip(tmp_path: Path) -> None:
 
 def test_tods_and_manual_holidays(tmp_path: Path) -> None:
     cfg = config(tmp_path)
-    cfg["tods"] = str(SAMPLE / "tods_current.zip")
+    cfg["tods"] = str(FIXTURES / "mock_tods_dc.zip")
     (tmp_path / "holidays.txt").unlink()
     inv = runner.inventory(cfg, tmp_path, ["hours"])
     assert not inv.holidays
@@ -230,7 +230,7 @@ def test_python_paths_keep_symlinks(tmp_path: Path) -> None:
     p = settings / "input_paths.txt"
     p.write_text(
         p.read_text()
-        .replace("gtfs = ", f"gtfs = {SAMPLE / 'gtfs_current.zip'}", 1)
+        .replace("gtfs = ", f"gtfs = {FIXTURES / 'mock_gtfs_dc.zip'}", 1)
         .replace("python_exe = ", "python_exe = ../venv/bin/python", 1)
         .replace("gis_python_exe = ", f"gis_python_exe = {link}", 1)
     )

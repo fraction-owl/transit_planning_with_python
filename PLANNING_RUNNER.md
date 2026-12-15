@@ -1,6 +1,6 @@
 # Planning batch runner
 
-`run_planning_tools.py` sits at the repository root, beside the `scripts` and `sample_data` folders. `planning_settings_example/` shows the settings files that `--init` writes. `--init` creates your own copy in `planning_settings/`. Git ignores `planning_settings/`, any other `planning_settings*` folder and `planning_runs/`, so local paths, results and agency-specific edits stay out of commits.
+`run_planning_tools.py` sits at the repository root, beside the `scripts` and `sample_data` folders. `planning_settings_example/` shows the settings files that `--init` writes. `--init` creates your own copy in `planning_settings/`. That includes `county_fips.txt`, the county list for the `uscensus_*` Census scripts, which the runner itself never reads. Git ignores `planning_settings/`, any other `planning_settings*` folder and `planning_runs/`, so local paths, results and agency-specific edits stay out of commits.
 
 ## First run
 
