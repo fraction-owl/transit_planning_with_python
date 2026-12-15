@@ -14,7 +14,7 @@ Standard tables are split by day type, found from GTFS and ``HOLIDAYS`` the same
 ``ridership_from_tides.py``. ``TRIP_TIME_BASIS`` places a trip in a time period and hour by
 its scheduled (default) or actual start; ``STOP_TIME_BASIS`` places a stop visit or a
 segment by the scheduled (default) or actual time at its stop. Time periods come from
-``TIME_PERIODS``, a ``TIME_PERIODS_FILE`` (see ``sample_data/time_periods_example.txt``)
+``TIME_PERIODS``, a ``TIME_PERIODS_FILE`` (see ``planning_settings_example/time_periods.txt``)
 or ``--time-period`` flags, and must cover the day exactly once.
 
 Inputs
@@ -194,8 +194,8 @@ TIME_PERIODS: Mapping[str, Tuple[str, str]] = {
 
 # Optional plain-text file of time periods. When set, it replaces TIME_PERIODS.
 # One period per line as "NAME = HH:MM - HH:MM"; blank lines and anything after
-# "#" are ignored. See sample_data/time_periods_example.txt. The same checks
-# apply. --time-period flags on the command line replace both.
+# "#" are ignored. See planning_settings_example/time_periods.txt. The same
+# checks apply. --time-period flags on the command line replace both.
 TIME_PERIODS_FILE: Optional[str] = None  # e.g. r"C:\Data\time_periods.txt"
 
 # DAY TYPES -------------------------------------------------------------------

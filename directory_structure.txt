@@ -88,10 +88,6 @@ transit_planning_with_python/
 │   │   ├── stop_visits.csv
 │   │   └── trips_performed.csv
 │   ├── README.md
-│   ├── event_routes_example.txt
-│   ├── express_routes_example.txt
-│   ├── non_revenue_routes_example.txt
-│   ├── time_periods_example.txt
 │   └── tods_current.zip
 ├── scripts/
 │   ├── conversion_tools/
