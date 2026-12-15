@@ -86,10 +86,13 @@ END_MONTH: Final[tuple[int, int]] = (2026, 12)
 
 # Boardings per scheduled trip in 2026, by route and service period: about the
 # TIDES fixtures' averages for January to March 2026. Route 40 has no TIDES rows,
-# so its values are set lower to suit its short trips. A route operated in a
-# service period missing here has no boardings basis and stops the run.
+# so its values are set lower to suit its short trips. Route 15 runs only in 2024
+# and has no TIDES rows either; its values are set lower than route 10's, the
+# other north-south local. A route operated in a service period missing here has
+# no boardings basis and stops the run.
 BOARDINGS_PER_TRIP: Final[dict[str, dict[str, float]]] = {
     "DC_R10": {"Weekday": 110.0, "Saturday": 113.0, "Sunday": 110.0},
+    "DC_R15": {"Weekday": 55.0, "Saturday": 45.0},
     "DC_R20": {"Weekday": 43.0},
     "DC_R30": {"Weekday": 137.0, "Saturday": 133.0, "Sunday": 132.0},
     "DC_R40": {"Weekday": 70.0, "Saturday": 60.0, "Sunday": 55.0},
@@ -138,6 +141,7 @@ OUTAGES: Final[frozenset[tuple[str, str, tuple[int, int]]]] = frozenset(
 # Average passenger trip length, as a share of the route's average trip distance.
 PASSENGER_TRIP_SHARE: Final[dict[str, float]] = {
     "DC_R10": 0.35,
+    "DC_R15": 0.35,
     "DC_R20": 0.60,
     "DC_R30": 0.35,
     "DC_R40": 0.30,

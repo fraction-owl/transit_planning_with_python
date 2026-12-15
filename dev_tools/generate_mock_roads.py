@@ -35,7 +35,8 @@ GTFS route corridors) plus four named cross streets:
     A4  NE->SW diagonal     u = v             (route 40)
     C1..C4  cross streets; the holiday loop (route 50H) is a clockwise path
             over C1 (west), C4 (north), A1 (east, shared with route 10), and
-            C3 (south) -- so the loop needs no geometry of its own.
+            C3 (south) -- so the loop needs no geometry of its own. Route 15,
+            which runs only in the 2024 copy of the feed, rides C2.
 
 The two diagonals pass exactly through the grid centre and through the loop's
 NW and SW corners, producing high-degree nodes on purpose: good stress cases
@@ -206,7 +207,7 @@ _TOPOLOGY: Dict[str, Tuple[Tuple[float, float], ...]] = {
     "A3": ((0.00, 1.00), (1.00, 0.00)),  # NW->SE diagonal   (route 30)
     "A4": ((1.00, 1.00), (0.00, 0.00)),  # NE->SW diagonal   (route 40)
     "C1": ((0.25, 0.00), (0.25, 1.00)),  # cross street      (loop west leg)
-    "C2": ((0.75, 0.00), (0.75, 1.00)),  # cross street
+    "C2": ((0.75, 0.00), (0.75, 1.00)),  # cross street      (route 15, 2024 copy only)
     "C3": ((0.00, 0.25), (1.00, 0.25)),  # cross street      (loop south leg)
     "C4": ((0.00, 0.75), (1.00, 0.75)),  # cross street      (loop north leg)
 }
@@ -229,6 +230,7 @@ ROUTE_CORRIDORS: Dict[str, Tuple[Tuple[str, float, float], ...]] = {
     "30": (("A3", 0.0, 1.0),),
     "40": (("A4", 0.0, 1.0),),
     "50H": LOOP_CORRIDOR,
+    "15": (("C2", 0.0, 1.0),),  # 2024 copy of the feed only (see ARCHIVE_EDITIONS)
 }
 
 
