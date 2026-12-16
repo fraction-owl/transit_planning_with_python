@@ -86,7 +86,7 @@ The repository is organized for ease of use, with:
 
 - Python — the required version depends on which scripts you run:
   - **Scripts that run inside ArcGIS Pro** — the `*_arcpy` variants plus any script that only needs the Pro-bundled stack (pandas, networkx, matplotlib, …): **Python 3.9+**, i.e. the Python that ships with ArcGIS Pro 3.0 or later. See `requirements-arcpro.txt` for what Pro already bundles.
-  - **Scripts using the open-source geospatial stack** — anything importing geopandas, shapely, rapidfuzz, etc. (most `*_gpd` scripts): **Python 3.12+** in your own environment, installed with `pip install -r requirements.txt`. These cannot run in ArcGIS Pro's bundled Python.
+  - **Scripts using the open-source geospatial stack** — anything importing geopandas, shapely, rapidfuzz, etc. (most `*_gpd` scripts): **Python 3.12 or 3.13** in your own environment, installed with `pip install -r requirements.txt`. These cannot run in ArcGIS Pro's bundled Python.
 - Common libraries like pandas, geopandas, matplotlib, networkx, and others.
   - **ArcGIS Pro users:** check the selected script's dependencies. Optimization and machine-learning tools may require additional packages, such as PuLP or scikit-learn.
   - **Non-ArcGIS / home users:** install the open-source stack with `pip install -r requirements.txt`.
