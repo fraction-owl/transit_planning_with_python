@@ -373,8 +373,8 @@ def _dedupe_extracted_zip_members(paths: Sequence[str]) -> list[str]:
     """Drop loose '*-Data.csv' files that duplicate a '-Data.csv' member of a ZIP.
 
     ``_read_csv_any`` reads a Census ZIP's '-Data.csv' member directly, so when
-    the same archive has also been unzipped in place — which the feature-prep
-    orchestrator does by default, and a human may do manually — the scanned root
+    the same archive has also been unzipped in place — as a person or a calling
+    script may do — the scanned root
     holds both the ``*.zip`` and the extracted ``*-Data.csv``. Bucketing both
     would concatenate the identical table twice (duplicate GEO_ID rows). A loose
     CSV is treated as redundant only when its base name matches a member of a ZIP
@@ -2062,7 +2062,7 @@ def _skip_placeholder_output(path: str | None, placeholder: str, flag: str) -> s
 
     The two intermediate artifacts are optional, so leaving their path un-edited
     must not abort the whole run -- only the required input/output paths do that.
-    This is exactly the case the prep_features_public orchestrator hits: it wires
+    This is the case when a caller passes
     ``--input-csv-dir``/``--input-shp-dir``/``--output`` but not the
     intermediates, so they fall back to the placeholder constants.
 
@@ -2195,8 +2195,8 @@ def run(
     )
 
     # Optional intermediates left at their placeholder mean "don't write them",
-    # not "abort": coerce to blank so a run wired with only --output (the
-    # orchestrator's pattern) proceeds instead of bailing with "No processing".
+    # not "abort": coerce to blank so a run wired with only --output proceeds
+    # instead of bailing with "No processing".
     intermediate_combined_csv = _skip_placeholder_output(
         intermediate_combined_csv, _DEFAULT_INTERMEDIATE_COMBINED_CSV, "--intermediate-csv"
     )

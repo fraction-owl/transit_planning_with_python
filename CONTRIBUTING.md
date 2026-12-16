@@ -196,7 +196,7 @@ Guidelines:
   ```python
   See Also:
       - ``otp_runtime_from_tides.py``
-      - ``prep_features_private.py``
+      - ``otp_by_route.py``
   ```
 
   `dev_tools/check_style.py` (`docstring_script_refs` check) flags any `.py` filename in a module

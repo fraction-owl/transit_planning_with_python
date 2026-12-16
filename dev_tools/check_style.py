@@ -861,7 +861,7 @@ def check_docstring_script_refs(
     """Flag `name.py` mentions in the module docstring that match no file in the repo.
 
     Only the bare filename is compared, so a reference stays valid when it is
-    written with a path prefix (``scripts/modeling/prep_features_public.py``) or
+    written with a path prefix (``scripts/operations_tools/otp_by_route.py``) or
     without one. *known_names* defaults to every .py filename in the repository.
     """
     try:
