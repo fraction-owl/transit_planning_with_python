@@ -26,7 +26,7 @@ import time
 import zipfile
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Generator, Iterator, List, Optional, Sequence
@@ -105,7 +105,8 @@ DEFAULTS = {
         "stop_scope": "all_stops",
     },
 }
-LISTS = ("express_routes", "non_revenue_routes", "event_routes", "holidays")
+OPERATING = "operating_non_revenue_routes"
+LISTS = ("express_routes", "non_revenue_routes", "event_routes", "holidays", OPERATING)
 PERIODS = """Early AM = 04:00 - 06:00
 AM Peak = 06:00 - 09:00
 Midday = 09:00 - 15:00
@@ -263,6 +264,10 @@ def templates(folder: Path, sample: bool = False) -> None:
         files[name] = GUIDE[name] + "".join(f"{k} = {v}\n" for k, v in settings.items())
     for name in LISTS:
         files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
+    files[OPERATING] = (
+        "# Optional subset of non_revenue_routes.txt for the hours report.\n"
+        "# List only isolated internal operating blocks, one route per line.\n"
+    )
     files["holidays"] = "# Optional additional Holiday dates, one YYYY-MM-DD per line.\n"
     files["time_periods"] = PERIODS
     files["county_fips"] = COUNTY_FIPS
@@ -627,9 +632,22 @@ class Inventory:
     excluded: list[str] = field(default_factory=list)
     omit_trips: set[str] = field(default_factory=set)
     omit_blocks: set[str] = field(default_factory=set)
+    operating_trips: set[str] = field(default_factory=set)
+    operating_blocks: set[str] = field(default_factory=set)
+
     holidays: list[str] = field(default_factory=list)
     period: tuple[str, str] = ("", "")
     route_entries: list[dict[str, str]] = field(default_factory=list)
+
+    def hours_view(self) -> Inventory:
+        """Restore only the explicitly retained non-revenue work for the hours job."""
+        operating = set(self.routes.get(OPERATING, []))
+        return replace(
+            self,
+            excluded=sorted(set(self.excluded) - operating),
+            omit_trips=self.omit_trips - self.operating_trips,
+            omit_blocks=self.omit_blocks - self.operating_blocks,
+        )
 
     def block(self, need: str, message: str) -> None:
         """Record a problem that blocks every job needing *need*."""
@@ -781,6 +799,9 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
     key = cfg["route_key"]
     for name in LISTS:
         path = folder / f"{name}.txt"
+        if name == OPERATING and not path.exists():
+            inv.routes[name] = []
+            continue
         if name == "holidays":
             try:
                 if path.exists():
@@ -792,6 +813,8 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             continue
         # Express routes feed coverage only. Event routes matter only when excluded.
         need = "express" if name == "express_routes" else "exclusions"
+        if name == OPERATING:
+            need = "tods"
         if name == "event_routes" and cfg["exclude_events"] != "true":
             need = ""
         problems = []
@@ -805,6 +828,8 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             matches = route_matches(entry, feed.routes, key)
             if not matches:
                 status = "no match"
+                if name == OPERATING:
+                    problems.append(f"{name}.txt: unknown operating route {entry!r}.")
                 feed.notes.append(f"{name}: no {ROUTE_KEYS[key]} matches {entry}")
             elif key == "auto" and len(matches) > 1:
                 status = "ambiguous"
@@ -836,19 +861,32 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
                 feed.notes.append(problem + " Not used: exclude_events is false.")
         inv.routes[name] = sorted(resolved)
     excluded = set(inv.routes["non_revenue_routes"])
+    operating = set(inv.routes[OPERATING])
+    if operating - excluded:
+        inv.block("tods", f"{OPERATING}.txt must be a subset of non_revenue_routes.txt.")
     if cfg["exclude_events"] == "true":
         excluded.update(inv.routes["event_routes"])
     inv.excluded = sorted(excluded)
     if excluded and SCHEDULE_JOBS.intersection(jobs):
-        kept, removed = set(), set()
+        kept, removed, discarded = set(), set(), set()
         for r in rows(gtfs, "trips.txt", "trip_id route_id"):
             if r["route_id"] in excluded:
                 inv.omit_trips.add(r["trip_id"])
+                if r["route_id"] in operating:
+                    inv.operating_trips.add(r["trip_id"])
+                    if r.get("block_id"):
+                        inv.operating_blocks.add(r["block_id"])
+                    else:
+                        inv.block("tods", "Operating work requires block_id.")
+                elif r.get("block_id"):
+                    discarded.add(r["block_id"])
                 if r.get("block_id"):
                     removed.add(r["block_id"])
             elif r.get("block_id"):
                 kept.add(r["block_id"])
         inv.omit_blocks = removed - kept
+        if discarded & inv.operating_blocks:
+            inv.block("tods", "Operating work shares blocks with discarded trips.")
         if removed & kept:
             inv.blocked["tods"] = (
                 "Excluded and retained trips share blocks. "
@@ -868,7 +906,7 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             inv.blocked["tides"] = str(exc)
     if "tods" in needed and "tods" not in inv.blocked:
         try:
-            inspect_tods(cfg, inv)
+            inspect_tods(cfg, inv.hours_view())
         except ERRORS as exc:
             inv.blocked["tods"] = str(exc)
     if "proposed" in needed:
@@ -977,7 +1015,8 @@ def arguments(
     gtfs, out = cfg["gtfs"], str(dest)
     output = ["--output-dir", out]
     if inv.excluded and name in SCHEDULE_JOBS:
-        gtfs = str(dest.parent / "schedule_tables.zip")
+        separate = name == "hours" and bool(inv.operating_trips)
+        gtfs = str(dest.parent / ("hours_tables.zip" if separate else "schedule_tables.zip"))
     eligible = sorted(inv.feed.routes.keys() - set(inv.excluded))
     epsg = int(cfg["projected_epsg"]) if name in ("spacing", "coverage") else 0
     opts: dict[str, Any] = {}
@@ -1024,6 +1063,8 @@ def arguments(
             holiday_dates=[d.replace("-", "") for d in inv.holidays],
             tods_movements_complete=cfg["tods_movements_complete"] == "true",
         )
+        if inv.operating_trips:
+            opts["operating_routes"] = inv.routes[OPERATING]
     elif name in {"otp", "ridership"}:
         args = [
             "--gtfs",
@@ -1356,7 +1397,13 @@ def run_batch(
             if name == "hours" and not cfg["period_start"]:
                 notes.append(f"Entire GTFS range {feed.span[0]} to {feed.span[1]}.")
             if inv.excluded and name in SCHEDULE_JOBS:
-                notes.append(f"{len(inv.omit_trips)} trips excluded from schedule tables.")
+                if name == "hours" and inv.operating_trips:
+                    notes.append(
+                        f"{len(inv.hours_view().omit_trips)} trips excluded. "
+                        f"{len(inv.operating_trips)} GTFS trips retained as non-revenue work."
+                    )
+                else:
+                    notes.append(f"{len(inv.omit_trips)} trips excluded from schedule tables.")
             if not issues:
                 try:
                     commands[name] = command(name, cfg, inv, root, snapshot, run / name)
@@ -1420,6 +1467,13 @@ def run_batch(
                         report.detail = f"Schedule input preparation failed: {exc}"
                 save_summary(summary, reports)
         for report in reports:
+            if report.status == "READY" and report.job == "hours" and inv.operating_trips:
+                try:
+                    schedule_tables(Path(cfg["gtfs"]), inv.hours_view(), run / "hours_tables.zip")
+                except ERRORS as exc:
+                    report.status = "FAILED"
+                    report.detail = f"Hours input preparation failed: {exc}"
+                    save_summary(summary, reports)
             if report.status == "READY":
                 LOG.info("Running %s", report.job)
                 execute(report, commands[report.job], run / report.job, cfg)
