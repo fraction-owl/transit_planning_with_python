@@ -459,11 +459,13 @@ def test_main_rejects_bad_as_of_even_in_prep_only_mode(tmp_path: Path) -> None:
 
 
 def test_gpd_gtfs_dir_flag_reaches_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """--gtfs-dir is forwarded so the rollup can be enabled from the CLI."""
+    """--gtfs-path is forwarded so the rollup can be enabled from the CLI."""
     calls: list[dict] = []
     monkeypatch.setattr(shuttle_mod, "run", lambda **kw: calls.append(kw))
     assert (
-        shuttle_mod.main(["--shuttles-csv", str(FIXTURE_CSV), "--gtfs-dir", str(tmp_path / "gtfs")])
+        shuttle_mod.main(
+            ["--shuttles-csv", str(FIXTURE_CSV), "--gtfs-path", str(tmp_path / "gtfs")]
+        )
         == 0
     )
     assert calls[0]["gtfs_dir"] == tmp_path / "gtfs"

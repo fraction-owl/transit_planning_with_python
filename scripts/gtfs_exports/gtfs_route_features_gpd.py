@@ -45,7 +45,7 @@ Outputs:
     with the verbatim config block, feed SHA-256, and the analysis date actually selected.
 
 Typical usage:
-    Update the paths in CONFIGURATION (or pass ``--gtfs-dir`` / ``--output-dir`` /
+    Update the paths in CONFIGURATION (or pass ``--gtfs-path`` / ``--output-dir`` /
     ``--analysis-weekday`` / ``--cbd-path``) and run from a shell or a Jupyter notebook.
 """
 
@@ -86,7 +86,7 @@ INPUT_DIR: Final[Path] = Path(r"Path\To\Your\Input_Folder")  # <<< EDIT ME
 
 # GTFS feed folder or .zip. Resolved under INPUT_DIR by default; repoint to an absolute
 # path (e.g. the shared G:\ data drive) if the feed isn't copied per request.
-GTFS_DIR: Final[Path] = INPUT_DIR / "your_gtfs_name"  # <<< EDIT ME
+GTFS_PATH: Final[Path] = INPUT_DIR / "your_gtfs_name"  # <<< EDIT ME
 
 # Weekday to characterize (monday..friday). The script picks the date with the
 # most active weekday service_ids so a holiday-skewed date isn't used, then
@@ -1032,7 +1032,7 @@ def write_run_log(
     feed_files: dict[str, str],
     analysis_date: dt.date,
     n_routes: int,
-    gtfs_dir: Path = GTFS_DIR,
+    gtfs_dir: Path = GTFS_PATH,
     analysis_weekday: str = ANALYSIS_WEEKDAY,
     cbd_path: Optional[Path] = CBD_PATH,
 ) -> None:
@@ -1079,8 +1079,8 @@ def run(
     """Build the route-level GTFS feature table and write it to ``output_dir``.
 
     Unset args fall back to the config block at the top of this file, so both
-    ``m.GTFS_DIR = ...; m.run()`` after a plain import and the orchestrator's
-    ``--gtfs-dir/--output-dir`` invocation work from the same body.
+    ``m.GTFS_PATH = ...; m.run()`` after a plain import and the orchestrator's
+    ``--gtfs-path/--output-dir`` invocation work from the same body.
     """
     logging.basicConfig(
         level=LOG_LEVEL,
@@ -1088,13 +1088,13 @@ def run(
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    gtfs_dir = GTFS_DIR if gtfs_dir is None else Path(gtfs_dir)
+    gtfs_dir = GTFS_PATH if gtfs_dir is None else Path(gtfs_dir)
     output_dir = OUTPUT_DIR if output_dir is None else Path(output_dir)
     analysis_weekday = ANALYSIS_WEEKDAY if analysis_weekday is None else analysis_weekday
     cbd_path = CBD_PATH if cbd_path is None else Path(cbd_path)
 
     if "Path\\To\\Your" in str(gtfs_dir) or "Path\\To\\Your" in str(output_dir):
-        logging.warning("Set GTFS_DIR and OUTPUT_DIR (marked '# <<< EDIT ME') before running.")
+        logging.warning("Set GTFS_PATH and OUTPUT_DIR (marked '# <<< EDIT ME') before running.")
         return None
 
     # Read the CBD layer first so a bad path or layer fails before the slow GTFS work.
@@ -1294,7 +1294,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--gtfs-dir", type=Path, default=GTFS_DIR, help="Path to the GTFS feed folder or .zip."
+        "--gtfs-path", type=Path, default=GTFS_PATH, help="Path to the GTFS feed folder or .zip."
     )
     parser.add_argument(
         "--output-dir",
@@ -1338,14 +1338,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if "Path\\To\\Your" in str(args.gtfs_dir) or "Path\\To\\Your" in str(args.output_dir):
+    if "Path\\To\\Your" in str(args.gtfs_path) or "Path\\To\\Your" in str(args.output_dir):
         logging.warning(
-            "GTFS_DIR and/or OUTPUT_DIR are still placeholders. Update the CONFIGURATION "
-            "block or pass --gtfs-dir/--output-dir before running."
+            "GTFS_PATH and/or OUTPUT_DIR are still placeholders. Update the CONFIGURATION "
+            "block or pass --gtfs-path/--output-dir before running."
         )
         return 2
     run(
-        gtfs_dir=args.gtfs_dir,
+        gtfs_dir=args.gtfs_path,
         output_dir=args.output_dir,
         analysis_weekday=args.analysis_weekday,
         cbd_path=args.cbd_path,

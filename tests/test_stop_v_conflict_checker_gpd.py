@@ -147,7 +147,7 @@ def test_read_stops_from_zipped_feed_matches_stops_txt(tmp_path: Path) -> None:
 def test_resolve_stops_path_accepts_zipped_gtfs_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     zipped = str(FIXTURES / "mock_gtfs_dc.zip")
     monkeypatch.setattr(target, "STOPS_TXT_PATH", "")
-    monkeypatch.setattr(target, "GTFS_DIR", zipped)
+    monkeypatch.setattr(target, "GTFS_PATH", zipped)
     assert target._resolve_stops_path() == zipped
 
 
@@ -155,7 +155,7 @@ def test_resolve_stops_path_rejects_feed_without_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(target, "STOPS_TXT_PATH", "")
-    monkeypatch.setattr(target, "GTFS_DIR", str(tmp_path))
+    monkeypatch.setattr(target, "GTFS_PATH", str(tmp_path))
     with pytest.raises(FileNotFoundError, match="stops.txt"):
         target._resolve_stops_path()
 

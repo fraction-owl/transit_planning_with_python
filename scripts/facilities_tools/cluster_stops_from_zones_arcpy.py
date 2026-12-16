@@ -83,7 +83,7 @@ import pandas as pd
 
 # GTFS feed folder or .zip. Use the feed Step 1 (block_status_timeline_exporter.py)
 # reads so the stop_ids match.
-GTFS_FOLDER_PATH: str = r"Path\To\Your\GTFS_data"
+GTFS_PATH: str = r"Path\To\Your\GTFS_data"
 
 # Zone polygons, e.g. one around each transit center: a shapefile, a file
 # geodatabase feature class (r"C:\Data\Facilities.gdb\Zones") or another polygon
@@ -1633,7 +1633,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--gtfs-path",
-        default=GTFS_FOLDER_PATH,
+        default=GTFS_PATH,
         help="GTFS feed folder or .zip (the feed Step 1 reads).",
     )
     parser.add_argument(
@@ -1717,7 +1717,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     placeholders = [
         name
         for name, value in (
-            ("GTFS_FOLDER_PATH / --gtfs-path", args.gtfs_path),
+            ("GTFS_PATH / --gtfs-path", args.gtfs_path),
             ("ZONES_PATH / --zones-path", args.zones_path),
             ("OUTPUT_DIR / --output-dir", args.output_dir),
         )

@@ -93,7 +93,7 @@ except NameError:
 SIDEWALK_FC: str = r"Path\To\Your\Sidewalks_Centerline.shp"
 
 # GTFS feed folder or .zip containing stops.txt.
-GTFS_DIR: str = r"Path\To\Your\GTFS_Folder"
+GTFS_PATH: str = r"Path\To\Your\GTFS_Folder"
 
 # Plotting-only backdrop (never used for analysis). Set to "" to skip it.
 PLOT_SIDEWALKS_FC: str = r"Path\To\Your\Sidewalks_Centerline.shp"
@@ -1639,7 +1639,7 @@ def _effective_settings(args: argparse.Namespace, sr: arcpy.SpatialReference) ->
     """Return run-log lines describing the settings resolved for this run."""
     return [
         f"Centerlines:          {args.sidewalk_fc}",
-        f"GTFS folder:          {args.gtfs_dir}",
+        f"GTFS folder:          {args.gtfs_path}",
         f"Backdrop (plot only): {args.plot_sidewalks_fc or '(none)'}",
         f"Output folder:        {args.output_dir}",
         f"Projected WKID:       {args.projected_wkid} ({sr.name}, {sr.linearUnitName})",
@@ -1817,7 +1817,7 @@ def run_analysis(args: argparse.Namespace) -> None:
     index = SegmentIndex(segments, args.index_cell_ft * units_per_ft)
 
     logging.info("Loading GTFS stops …")
-    stops = load_gtfs_stops(args.gtfs_dir, sr, args.geo_transformation)
+    stops = load_gtfs_stops(args.gtfs_path, sr, args.geo_transformation)
     logging.info("Total unique stops: %d", len(stops))
 
     logging.info("Snapping stops to the network …")
@@ -1930,7 +1930,7 @@ def run_analysis(args: argparse.Namespace) -> None:
         args.output_dir,
         args.run_log_name,
         _effective_settings(args, sr),
-        input_fingerprints(args.sidewalk_fc, args.gtfs_dir),
+        input_fingerprints(args.sidewalk_fc, args.gtfs_path),
     )
     if not wrote_log and REQUIRE_RUN_LOG:
         raise RuntimeError(
@@ -1987,8 +1987,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Sidewalk/road centerline layer used to build the walking network.",
     )
     parser.add_argument(
-        "--gtfs-dir",
-        default=GTFS_DIR,
+        "--gtfs-path",
+        default=GTFS_PATH,
         help="GTFS feed folder or .zip containing stops.txt.",
     )
     parser.add_argument(
@@ -2130,7 +2130,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         name
         for name, value in (
             ("SIDEWALK_FC / --sidewalk-fc", args.sidewalk_fc),
-            ("GTFS_DIR / --gtfs-dir", args.gtfs_dir),
+            ("GTFS_PATH / --gtfs-path", args.gtfs_path),
             ("OUTPUT_DIR / --output-dir", args.output_dir),
         )
         if str(value).startswith(r"Path\To\Your")

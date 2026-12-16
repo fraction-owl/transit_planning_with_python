@@ -77,7 +77,7 @@ CONFIG_END_MARKER: str = "# === END CONFIG ==="
 # === BEGIN CONFIG ===
 
 # GTFS feed: a folder of .txt files or a .zip archive of one.
-GTFS_DIR: str = r"Path\To\Your\GTFS_Folder"
+GTFS_PATH: str = r"Path\To\Your\GTFS_Folder"
 OUTPUT_DIR: str = r"Path\To\Your\Output_Folder"
 
 # Scenarios are evaluated independently against the same baseline feed. Set the
@@ -3345,7 +3345,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Scenario-based service-cut impact analysis for a GTFS feed (ArcPy).",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--gtfs-dir", default=GTFS_DIR, help="GTFS folder or .zip path.")
+    p.add_argument("--gtfs-path", default=GTFS_PATH, help="GTFS folder or .zip path.")
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Directory for outputs.")
     p.add_argument(
         "--service-day", default=SERVICE_DAY, help="'weekday' or a day name, e.g. 'saturday'."
@@ -3447,10 +3447,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(notebook_safe_argv(argv))
 
-    if args.gtfs_dir == GTFS_DIR and GTFS_DIR.startswith("Path"):
+    if args.gtfs_path == GTFS_PATH and GTFS_PATH.startswith("Path"):
         logging.warning(
-            "GTFS_DIR is still a placeholder. Update the CONFIGURATION section or pass "
-            "--gtfs-dir before running."
+            "GTFS_PATH is still a placeholder. Update the CONFIGURATION section or pass "
+            "--gtfs-path before running."
         )
         return 2
     if args.output_dir == OUTPUT_DIR and OUTPUT_DIR.startswith("Path"):
@@ -3469,7 +3469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     arcpy.env.overwriteOutput = True
 
     cfg = Config(
-        gtfs_dir=args.gtfs_dir,
+        gtfs_dir=args.gtfs_path,
         output_dir=Path(args.output_dir).expanduser(),
         scenarios="each_route" if args.each_route else SCENARIOS,
         service_day=args.service_day,

@@ -50,8 +50,8 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 # ---- GTFS paths
-# Folder containing GTFS text files (stops.txt, stop_times.txt, trips.txt, routes.txt)
-GTFS_FOLDER = r"data\gtfs\your_gtfs_folder"
+# GTFS feed folder or .zip with stops.txt, stop_times.txt, trips.txt, routes.txt
+GTFS_PATH = r"data\gtfs\your_gtfs_folder"
 
 # ---- Mode and inputs
 MODE = "points_plus_parcels"  # "single_fc" | "points_plus_parcels"
@@ -1035,9 +1035,9 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_FOLDER == r"data\gtfs\your_gtfs_folder":
+    if GTFS_PATH == r"data\gtfs\your_gtfs_folder":
         logging.warning(
-            "GTFS_FOLDER is still set to a placeholder value. "
+            "GTFS_PATH is still set to a placeholder value. "
             "Please update it in the CONFIGURATION section before running."
         )
         return 2
@@ -1060,7 +1060,7 @@ def main() -> int:
         # Load GTFS and build stop→trip→route mapping
         global gtfs  # used in helper merges for stop_name previews
         gtfs = load_gtfs_data(
-            GTFS_FOLDER,
+            GTFS_PATH,
             files=["stops.txt", "stop_times.txt", "trips.txt", "routes.txt"],
             dtype=str,
         )

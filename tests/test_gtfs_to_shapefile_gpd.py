@@ -434,7 +434,7 @@ def test_gtfs_to_shapefiles_none_gtfs_dir_raises(
     """ValueError when gtfs_dir is None and the module default is also None."""
     import scripts.gtfs_exports.gtfs_to_shapefile_gpd as mod
 
-    monkeypatch.setattr(mod, "DEFAULT_GTFS_DIR", None)
+    monkeypatch.setattr(mod, "DEFAULT_GTFS_PATH", None)
     with pytest.raises(ValueError, match="GTFS input directory"):
         gtfs_to_shapefiles(None, tmp_path / "out")
 

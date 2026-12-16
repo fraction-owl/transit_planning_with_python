@@ -48,7 +48,7 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 
-GTFS_DIR = Path(r"path\to\gtfs")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"path\to\gtfs")  # GTFS feed folder or .zip
 OUT_DIR = Path(r"path\to\output")  # output folder for CSVs
 
 THRESHOLD_FEET = 50.0
@@ -668,9 +668,9 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_DIR == Path(r"path\to\gtfs") or OUT_DIR == Path(r"path\to\output"):
+    if GTFS_PATH == Path(r"path\to\gtfs") or OUT_DIR == Path(r"path\to\output"):
         logging.warning(
-            "GTFS_DIR and/or OUT_DIR are still set to placeholder values. "
+            "GTFS_PATH and/or OUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -678,9 +678,9 @@ def main() -> int:
     # Only check files this script reads. stop_times.txt and trips.txt are
     # consumed only when the direction filter is enabled, but a missing
     # stops.txt is always fatal.
-    validate_gtfs_files_exist(str(GTFS_DIR), files=("stops.txt", "stop_times.txt", "trips.txt"))
+    validate_gtfs_files_exist(str(GTFS_PATH), files=("stops.txt", "stop_times.txt", "trips.txt"))
 
-    with open_gtfs_file(GTFS_DIR, "stops.txt") as handle:
+    with open_gtfs_file(GTFS_PATH, "stops.txt") as handle:
         stops = load_stops(handle)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -689,7 +689,7 @@ def main() -> int:
 
     stop_route_dir_index = DirectionIndex()
     if EXCLUDE_OPPOSITE_DIRECTION_SAME_ROUTE_PAIRS:
-        stop_route_dir_index = build_stop_route_direction_index(GTFS_DIR)
+        stop_route_dir_index = build_stop_route_direction_index(GTFS_PATH)
 
     pairs = find_close_stop_pairs(
         stops=stops,

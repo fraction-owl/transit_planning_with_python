@@ -21,7 +21,7 @@ Outputs
 Typical usage
 -------------
 Update the paths in the CONFIGURATION section (or pass the matching CLI flags,
-e.g. ``--gtfs-dir``, ``--shp-input-dir``, ``--output-dir``) and run from a shell
+e.g. ``--gtfs-path``, ``--shp-input-dir``, ``--output-dir``) and run from a shell
 or a Jupyter notebook.
 
 Assumptions
@@ -57,7 +57,7 @@ from shapely.ops import unary_union
 # === BEGIN CONFIG ===
 
 # Top‑level directories
-GTFS_DIR = Path(r"data/gtfs")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"data/gtfs")  # GTFS feed folder or .zip
 SHP_INPUT_DIR = Path(r"data/shapefiles")  # folder with .shp layers to test
 OUTPUT_DIR = Path(r"output")  # where CSVs and PNGs are written
 
@@ -637,7 +637,7 @@ def run(
     simplify_tolerance_m: float | None = None,
 ) -> None:
     """Run the GTFS feature-coverage analysis."""
-    gtfs_dir = Path(GTFS_DIR if gtfs_dir is None else gtfs_dir)
+    gtfs_dir = Path(GTFS_PATH if gtfs_dir is None else gtfs_dir)
     shp_input_dir = Path(SHP_INPUT_DIR if shp_input_dir is None else shp_input_dir)
     output_dir = Path(OUTPUT_DIR if output_dir is None else output_dir)
     use_shape_buffer = USE_SHAPE_BUFFER if use_shape_buffer is None else use_shape_buffer
@@ -732,7 +732,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--gtfs-dir", type=Path, default=GTFS_DIR, help="GTFS feed folder or .zip.")
+    parser.add_argument(
+        "--gtfs-path", type=Path, default=GTFS_PATH, help="GTFS feed folder or .zip."
+    )
     parser.add_argument(
         "--shp-input-dir",
         type=Path,
@@ -799,7 +801,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 # was customized nowhere. Comparing args against the live CONFIG constants
 # instead would always match whenever a flag is omitted (argparse defaults to
 # those constants), wrongly blocking the edit-CONFIG-then-run workflow.
-_PLACEHOLDER_GTFS_DIR = Path(r"data/gtfs")
+_PLACEHOLDER_GTFS_PATH = Path(r"data/gtfs")
 _PLACEHOLDER_SHP_INPUT_DIR = Path(r"data/shapefiles")
 
 
@@ -819,7 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     unset = [
         (name, flag)
         for name, flag, arg_value, config_value, placeholder in (
-            ("GTFS_DIR", "--gtfs-dir", args.gtfs_dir, GTFS_DIR, _PLACEHOLDER_GTFS_DIR),
+            ("GTFS_PATH", "--gtfs-path", args.gtfs_path, GTFS_PATH, _PLACEHOLDER_GTFS_PATH),
             (
                 "SHP_INPUT_DIR",
                 "--shp-input-dir",
@@ -839,7 +841,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     run(
-        gtfs_dir=args.gtfs_dir,
+        gtfs_dir=args.gtfs_path,
         shp_input_dir=args.shp_input_dir,
         output_dir=args.output_dir,
         use_shape_buffer=args.use_shape_buffer,

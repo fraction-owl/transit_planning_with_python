@@ -213,7 +213,7 @@ def test_argparse_error_surfaces_reason(tmp_path: Path, caplog) -> None:
         """
         import argparse
         p = argparse.ArgumentParser()
-        p.add_argument("--gtfs-folder", required=True)
+        p.add_argument("--gtfs-path", required=True)
         p.parse_args()
         """,
     )

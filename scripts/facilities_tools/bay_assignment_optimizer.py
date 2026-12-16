@@ -83,7 +83,7 @@ from pandas import DataFrame
 # === BEGIN CONFIG ===
 
 # --- Inputs and outputs ---------------------------------------------------------------------------
-GTFS_PATH = r"Path\To\GTFS_folder_or_zip"
+GTFS_PATH = r"Path\To\GTFS_folder_or_zip"  # GTFS feed folder or .zip
 OUTPUT_DIR = r"Path\To\bay_assignment_output"  # each run writes a new subfolder here
 SCENARIO_LABEL = "baseline"
 

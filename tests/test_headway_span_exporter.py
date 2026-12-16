@@ -503,7 +503,7 @@ def test_main_no_service_date_inside_feed_writes_header_only_csv(
     gtfs_dir.mkdir()
     _write_november_feed(gtfs_dir)
     out_csv = tmp_path / "thanksgiving.csv"
-    argv = ["--gtfs-folder", str(gtfs_dir), "--output", str(out_csv)]
+    argv = ["--gtfs-path", str(gtfs_dir), "--output", str(out_csv)]
 
     with caplog.at_level(logging.WARNING):
         assert target.main([*argv, "--service-date", "20261126"]) == 0
@@ -525,7 +525,7 @@ def test_main_service_date_outside_feed_calendar_fails(
     out_csv = tmp_path / "out.csv"
     with caplog.at_level(logging.ERROR):
         rc = target.main(
-            ["--gtfs-folder", str(gtfs_dir), "--output", str(out_csv), "--service-date", "20261201"]
+            ["--gtfs-path", str(gtfs_dir), "--output", str(out_csv), "--service-date", "20261201"]
         )
     assert rc == 1
     assert "outside the period the feed's calendar covers" in caplog.text
@@ -565,7 +565,7 @@ def test_resolve_service_ids_rejects_malformed_service_date() -> None:
 
 def test_main_end_to_end_on_gtfs_basic(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     out_csv = tmp_path / "headway_span_by_route.csv"
-    argv = ["--gtfs-folder", str(GTFS_BASIC), "--output", str(out_csv), "--service-day", "weekday"]
+    argv = ["--gtfs-path", str(GTFS_BASIC), "--output", str(out_csv), "--service-day", "weekday"]
 
     # R1's T2 is a frequency-based trip in frequencies.txt, so the run stops.
     with caplog.at_level(logging.ERROR):

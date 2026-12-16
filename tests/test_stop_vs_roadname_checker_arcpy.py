@@ -399,7 +399,7 @@ def _run_main(
         lambda wkid: types.SimpleNamespace(metersPerUnit=1200 / 3937, linearUnitName="Foot_US"),
         raising=False,
     )
-    monkeypatch.setattr(mod, "GTFS_FOLDER", str(gtfs))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(gtfs))
     monkeypatch.setattr(mod, "OUTPUT_DIR", str(out_dir))
 
     assert mod.main() == expected_code
@@ -780,7 +780,7 @@ def test_write_run_log_without_source_file(
 
 def test_extract_config_block_reads_this_scripts_configuration(mod: types.ModuleType) -> None:
     block = mod.extract_config_block(mod.resolve_source_file())
-    assert "GTFS_FOLDER" in block
+    assert "GTFS_PATH" in block
     assert "REQUIRE_RUN_LOG" in block
 
 

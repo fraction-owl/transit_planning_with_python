@@ -91,8 +91,8 @@ CONFIG_END_MARKER: str = "# === END CONFIG ==="
 
 # GTFS feeds to compare, each a folder or a .zip (with routes.txt, trips.txt,
 # stop_times.txt, ...).
-BEFORE_GTFS_DIR: str = r"Path\To\Your\GTFS_Before_Folder"
-AFTER_GTFS_DIR: str = r"Path\To\Your\GTFS_After_Folder"
+BEFORE_GTFS_PATH: str = r"Path\To\Your\GTFS_Before_Folder"
+AFTER_GTFS_PATH: str = r"Path\To\Your\GTFS_After_Folder"
 OUTPUT_DIR: str = r"Path\To\Your\Output_Folder"
 
 # Match tolerance between the two alignments. Geometry within this distance of
@@ -1433,8 +1433,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Diff two GTFS feeds into new/retained/eliminated alignment segments.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--before", default=BEFORE_GTFS_DIR, help="Before GTFS folder or .zip.")
-    p.add_argument("--after", default=AFTER_GTFS_DIR, help="After GTFS folder or .zip.")
+    p.add_argument("--before", default=BEFORE_GTFS_PATH, help="Before GTFS folder or .zip.")
+    p.add_argument("--after", default=AFTER_GTFS_PATH, help="After GTFS folder or .zip.")
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Directory for outputs.")
     p.add_argument(
         "--buffer-feet",

@@ -42,7 +42,7 @@ from shapely.geometry import Point
 # =============================================================================
 # === BEGIN CONFIG ===
 
-GTFS_FOLDER = r"Path\To\Your\GTFS\Folder"  # GTFS feed folder or .zip
+GTFS_PATH = r"Path\To\Your\GTFS\Folder"  # GTFS feed folder or .zip
 OUTPUT_FOLDER = r"Path\To\Your\Output\Folder"
 
 INPUT_MODE = "location"  # "location" | "stop_code"
@@ -347,16 +347,16 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_FOLDER == r"Path\To\Your\GTFS\Folder" or OUTPUT_FOLDER == r"Path\To\Your\Output\Folder":
+    if GTFS_PATH == r"Path\To\Your\GTFS\Folder" or OUTPUT_FOLDER == r"Path\To\Your\Output\Folder":
         logging.warning(
-            "GTFS_FOLDER and/or OUTPUT_FOLDER are still set to placeholder values. "
+            "GTFS_PATH and/or OUTPUT_FOLDER are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
 
     try:
-        _check_gtfs(GTFS_FOLDER)
-        gtfs = _load_gtfs(GTFS_FOLDER)
+        _check_gtfs(GTFS_PATH)
+        gtfs = _load_gtfs(GTFS_PATH)
 
         st_trips_routes = (
             gtfs["stop_times"]

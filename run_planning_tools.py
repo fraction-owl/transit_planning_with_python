@@ -916,7 +916,7 @@ def arguments(
         args = ["--gtfs", gtfs, *output]
     elif name == "headways":
         args = [
-            "--gtfs-folder",
+            "--gtfs-path",
             gtfs,
             "--output",
             str(dest / "weekday_headways.csv"),
@@ -933,7 +933,7 @@ def arguments(
                 f"Excluded route short names {clash} equal retained route_ids, "
                 "so route_stops would select the excluded routes too."
             )
-        args = ["--gtfs-dir", gtfs, *output, "--routes", *eligible]
+        args = ["--gtfs-path", gtfs, *output, "--routes", *eligible]
     elif name == "interlining":
         args = ["--gtfs-path", gtfs, *output]
     elif name == "hours":
@@ -992,7 +992,7 @@ def arguments(
             if "" in selected or set(selected) & {inv.feed.routes[r] for r in inv.excluded}:
                 raise ValueError("ArcPy coverage needs unambiguous route short names.")
             opts = dict(
-                GTFS_FOLDER=gtfs,
+                GTFS_PATH=gtfs,
                 GTFS_ROUTE_SHORT_NAMES=selected,
                 SERVICE_IDS_TO_INCLUDE=services,
                 DEMOGRAPHICS_FC=cfg["demographics"],

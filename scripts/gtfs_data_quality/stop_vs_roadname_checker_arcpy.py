@@ -48,7 +48,7 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 
-GTFS_FOLDER = r"path\to\your\GTFS"  # GTFS feed folder or .zip
+GTFS_PATH = r"path\to\your\GTFS"  # GTFS feed folder or .zip
 ROADWAYS_PATH = r"path\to\your\roadways.shp"
 OUTPUT_DIR = r"path\to\output"  # any writable folder
 OUTPUT_CSV = "potential_typos.csv"
@@ -1213,9 +1213,9 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_FOLDER == r"path\to\your\GTFS" or OUTPUT_DIR == r"path\to\output":
+    if GTFS_PATH == r"path\to\your\GTFS" or OUTPUT_DIR == r"path\to\output":
         logging.warning(
-            "GTFS_FOLDER and/or OUTPUT_DIR are still set to placeholder values. "
+            "GTFS_PATH and/or OUTPUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -1224,7 +1224,7 @@ def main() -> int:
 
     # GTFS stops
     logging.info("Loading GTFS stops …")
-    stops_df = load_gtfs_stops(GTFS_FOLDER)
+    stops_df = load_gtfs_stops(GTFS_PATH)
     stops_raw = fgdb_path(WORK_GDB, "stops_raw")
     make_stops_fc(stops_df, stops_raw, STOPS_CRS)
 

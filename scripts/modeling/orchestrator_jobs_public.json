@@ -42,7 +42,7 @@
   "scripts": [
     {
       "script": "gtfs_route_features_gpd.py",
-      "cmd": ["{python}", "{script}", "--gtfs-dir", "{input}/gtfs",
+      "cmd": ["{python}", "{script}", "--gtfs-path", "{input}/gtfs",
               "--output-dir", "{output}"],
       "outputs": [
         {"file": "gtfs_route_features.csv", "join_keys": ["route_id"],
@@ -54,7 +54,7 @@
     },
     {
       "script": "headway_span_exporter.py",
-      "cmd": ["{python}", "{script}", "--gtfs-folder", "{input}/gtfs",
+      "cmd": ["{python}", "{script}", "--gtfs-path", "{input}/gtfs",
               "--output", "{output}/headway_span_by_route.csv"],
       "outputs": [
         {"file": "headway_span_by_route.csv", "join_keys": ["route_id"],
@@ -63,7 +63,7 @@
     },
     {
       "script": "route_transfer_calculator.py",
-      "cmd": ["{python}", "{script}", "--gtfs-dir", "{input}/gtfs",
+      "cmd": ["{python}", "{script}", "--gtfs-path", "{input}/gtfs",
               "--output-dir", "{output}"],
       "outputs": [
         {"file": "route_transfers_summary.csv", "join_keys": ["route_id"],
@@ -72,7 +72,7 @@
     },
     {
       "script": "points_of_interest_coverage_gpd.py",
-      "cmd": ["{python}", "{script}", "--gtfs-dir", "{input}/gtfs",
+      "cmd": ["{python}", "{script}", "--gtfs-path", "{input}/gtfs",
               "--shp-input-dir", "{input}/shapefiles", "--output-dir", "{output}"]
     },
     {
@@ -87,7 +87,7 @@
     },
     {
       "script": "school_coverage_by_route_gpd.py",
-      "cmd": ["{python}", "{script}", "--gtfs-dir", "{input}/gtfs",
+      "cmd": ["{python}", "{script}", "--gtfs-path", "{input}/gtfs",
               "--schools-path", "{work}/out/schools_prep_join_gpd",
               "--output-dir", "{output}"],
       "outputs": [
@@ -99,7 +99,7 @@
     {
       "script": "private_shuttle_coverage_by_route_gpd.py",
       "cmd": ["{python}", "{script}", "--shuttles-csv", "{input}/shuttles/private_shuttles.csv",
-              "--gtfs-dir", "{input}/gtfs", "--output-dir", "{output}"],
+              "--gtfs-path", "{input}/gtfs", "--output-dir", "{output}"],
       "outputs": [
         {"file": "private_shuttle_coverage_by_route.csv", "join_keys": ["route_id"],
          "keep_cols": ["shuttle_sites_served", "shuttle_feeder_sites_served"]}
@@ -117,7 +117,7 @@
     },
     {
       "script": "cabi_coverage_by_route_gpd.py",
-      "cmd": ["{python}", "{script}", "--gtfs-dir", "{input}/gtfs",
+      "cmd": ["{python}", "{script}", "--gtfs-path", "{input}/gtfs",
               "--stations-path", "{work}/out/gbfs_stations_exporter",
               "--ridership-csv", "{work}/out/bikeshare_ridership_trends/station_daytype_ridership.csv",
               "--output-dir", "{output}"],

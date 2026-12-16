@@ -75,7 +75,7 @@ import pandas as pd
 # ==================================================================================================
 # === BEGIN CONFIG ===
 
-GTFS_FOLDER_PATH = r"your_GTFS_folder_path\here"
+GTFS_PATH = r"your_GTFS_folder_path\here"  # GTFS feed folder or .zip
 BLOCK_OUTPUT_FOLDER = r"your_output_folder_path\here"
 
 # Optional: each run is written to BLOCK_OUTPUT_FOLDER\<SCENARIO_NAME>. Name it
@@ -1400,15 +1400,15 @@ def _merge_and_filter_data(
 def run_step1_gtfs_to_blocks() -> None:
     """Export a complete, manifest-identified timeline and canonical schedule snapshot."""
     out_folder = run_output_folder()
-    validate_folders(GTFS_FOLDER_PATH, out_folder)
+    validate_folders(GTFS_PATH, out_folder)
     manifest_path = Path(out_folder) / "timeline_manifest.json"
     manifest = {"schema_version": 1, "status": "in_progress", "interval_minutes": 1}
     write_json_atomic(manifest_path, manifest)
     try:
         validate_configuration()
         data = load_gtfs_data(
-            GTFS_FOLDER_PATH,
-            files=REQUIRED_GTFS_FILES + available_gtfs_files(GTFS_FOLDER_PATH, OPTIONAL_GTFS_FILES),
+            GTFS_PATH,
+            files=REQUIRED_GTFS_FILES + available_gtfs_files(GTFS_PATH, OPTIONAL_GTFS_FILES),
             dtype=str,
         )
         # GTFS requires a route's short name or its long name, not both.
@@ -1562,7 +1562,7 @@ def assumptions_text(service_ids: Optional[Sequence[str]] = None, notes: Sequenc
     """Return the run's occupancy assumptions, scenario settings and *notes* as text."""
     lines = [
         f"SCENARIO_NAME={SCENARIO_NAME}",
-        f"GTFS_FOLDER_PATH={GTFS_FOLDER_PATH}",
+        f"GTFS_PATH={GTFS_PATH}",
         f"SERVICE_DATE={SERVICE_DATE}",
         f"SERVICE_IDS_USED={list(service_ids) if service_ids else CALENDAR_SERVICE_IDS}",
         f"THROUGH_DWELL_MINUTES={THROUGH_DWELL_MINUTES}",
@@ -1982,7 +1982,7 @@ def main() -> int:
     Returns:
         Process exit code: 0 on success, 1 if the input or configuration is
         invalid or the required run log could not be written, 2 if required
-        CONFIGURATION values are still placeholders or ``GTFS_FOLDER_PATH`` does not exist.
+        CONFIGURATION values are still placeholders or ``GTFS_PATH`` does not exist.
     """
     logging.basicConfig(
         level=LOG_LEVEL,
@@ -1990,18 +1990,18 @@ def main() -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     if (
-        GTFS_FOLDER_PATH == r"your_GTFS_folder_path\here"
+        GTFS_PATH == r"your_GTFS_folder_path\here"
         or BLOCK_OUTPUT_FOLDER == r"your_output_folder_path\here"
     ):
         logging.warning(
-            "GTFS_FOLDER_PATH and/or BLOCK_OUTPUT_FOLDER are still set to their default "
+            "GTFS_PATH and/or BLOCK_OUTPUT_FOLDER are still set to their default "
             "placeholder values. Please update them in the CONFIGURATION section before running."
         )
         return 2
-    if not os.path.exists(GTFS_FOLDER_PATH):
+    if not os.path.exists(GTFS_PATH):
         logging.warning(
-            "GTFS_FOLDER_PATH does not exist: %s. Update the CONFIGURATION section before running.",
-            GTFS_FOLDER_PATH,
+            "GTFS_PATH does not exist: %s. Update the CONFIGURATION section before running.",
+            GTFS_PATH,
         )
         return 2
     try:

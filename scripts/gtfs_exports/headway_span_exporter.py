@@ -52,7 +52,7 @@ Notes:
 
 Typical usage
 -------------
-Update the paths in the CONFIGURATION section (or pass ``--gtfs-folder`` /
+Update the paths in the CONFIGURATION section (or pass ``--gtfs-path`` /
 ``--output`` / ``--service-day`` / ``--service-date`` / ``--filter-in`` /
 ``--filter-out``) and run from a shell or a Jupyter notebook.
 """
@@ -77,7 +77,7 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 
-GTFS_FOLDER: Path = Path(r"Path\To\Your\GTFS_Folder")  # ←–– change me (folder or .zip)
+GTFS_PATH: Path = Path(r"Path\To\Your\GTFS_Folder")  # ←–– change me (folder or .zip)
 OUTPUT_DIR: Path = Path(r"Path\To\Your\Output_Folder")  # ←–– change me
 OUTPUT_FILENAME: str = "headway_span_by_route.csv"
 
@@ -814,7 +814,7 @@ def run(
     """Compute headway and span for one service day and write to CSV.
 
     Unset args fall back to the config block at the top of this file, so
-    ``m.GTFS_FOLDER = ...; m.run()`` works after a plain import.
+    ``m.GTFS_PATH = ...; m.run()`` works after a plain import.
 
     A *service_date* inside the feed's calendar period with no scheduled
     trips writes a header-only CSV and returns an empty frame.
@@ -827,7 +827,7 @@ def run(
             *service_date* falls outside the feed's calendar period; or if
             no trips remain after the service and route filters.
     """
-    gtfs_folder = GTFS_FOLDER if gtfs_folder is None else Path(gtfs_folder)
+    gtfs_folder = GTFS_PATH if gtfs_folder is None else Path(gtfs_folder)
     output_path = (OUTPUT_DIR / OUTPUT_FILENAME) if output_path is None else Path(output_path)
     service_day = SERVICE_DAY if service_day is None else service_day
     service_date = SERVICE_DATE if service_date is None else str(service_date)
@@ -1017,7 +1017,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--gtfs-folder", type=Path, default=GTFS_FOLDER, help="GTFS feed folder or .zip."
+        "--gtfs-path", type=Path, default=GTFS_PATH, help="GTFS feed folder or .zip."
     )
     parser.add_argument(
         "--output", type=Path, default=OUTPUT_DIR / OUTPUT_FILENAME, help="Output CSV path."
@@ -1073,15 +1073,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         Path(r"Path\To\Your\GTFS_Folder"),
         Path(r"Path\To\Your\Output_Folder") / "headway_span_by_route.csv",
     }
-    if args.gtfs_folder in sentinels or args.output in sentinels:
+    if args.gtfs_path in sentinels or args.output in sentinels:
         logging.warning(
-            "GTFS_FOLDER and/or OUTPUT_DIR are still placeholders. Update the configuration "
-            "block or pass --gtfs-folder/--output before running."
+            "GTFS_PATH and/or OUTPUT_DIR are still placeholders. Update the configuration "
+            "block or pass --gtfs-path/--output before running."
         )
         return 2
     try:
         run(
-            gtfs_folder=args.gtfs_folder,
+            gtfs_folder=args.gtfs_path,
             output_path=args.output,
             service_day=args.service_day,
             service_date=args.service_date,

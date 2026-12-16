@@ -679,7 +679,7 @@ def _run_main(
 
     out_dir = tmp_path / "out"
     monkeypatch.setattr("builtins.input", fake_input)
-    monkeypatch.setattr(target, "GTFS_FOLDER", str(gtfs))
+    monkeypatch.setattr(target, "GTFS_PATH", str(gtfs))
     monkeypatch.setattr(target, "ROADWAYS_PATH", str(roads_path))
     monkeypatch.setattr(target, "OUTPUT_DIR", str(out_dir))
     monkeypatch.setattr(target, "TARGET_CRS", TARGET_CRS)
@@ -987,7 +987,7 @@ def test_write_run_log_without_source_file(tmp_path: Path, monkeypatch: pytest.M
 
 def test_extract_config_block_reads_this_scripts_configuration() -> None:
     block = target.extract_config_block(target.resolve_source_file())
-    assert "GTFS_FOLDER" in block
+    assert "GTFS_PATH" in block
     assert "REQUIRE_RUN_LOG" in block
 
 
