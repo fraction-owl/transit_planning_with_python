@@ -1633,6 +1633,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
         default=GTFS_PATH,
         help="GTFS feed folder or .zip (merge several agencies first with gtfs_feed_merger.py).",
     )

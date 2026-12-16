@@ -1621,6 +1621,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--gtfs-path",
+        "--gtfs-input",  # earlier name, still accepted
+        dest="gtfs_path",
         default=GTFS_PATH,
         help="GTFS feed: a folder, a stops.txt path, or a .zip archive.",
     )

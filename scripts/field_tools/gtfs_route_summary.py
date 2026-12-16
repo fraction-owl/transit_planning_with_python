@@ -1247,7 +1247,7 @@ def main() -> int:
         return 2
 
     logging.info("==== GTFS Route Summary ====")
-    logging.info("GTFS dir      : %s", GTFS_PATH)
+    logging.info("GTFS path     : %s", GTFS_PATH)
     logging.info("Output        : %s", os.path.join(BASE_OUTPUT_PATH, OUTPUT_FILENAME))
     logging.info("Distance unit : %s", DISTANCE_UNIT)
     logging.info("Weekday share : %s", WEEKDAY_DOW_SHARE)

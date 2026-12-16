@@ -874,7 +874,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--gtfs-path", type=Path, default=GTFS_PATH, help="GTFS feed folder or .zip archive."
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        type=Path,
+        default=GTFS_PATH,
+        help="GTFS feed folder or .zip archive.",
     )
     parser.add_argument(
         "--output-dir", type=Path, default=OUTPUT_DIR, help="Folder for the CSVs and run log."

@@ -1061,7 +1061,7 @@ def run(
 
     coverage: pd.DataFrame | None = None
     if gtfs_dir is None:
-        logging.info("No GTFS folder configured; skipping the route coverage rollup.")
+        logging.info("No GTFS feed configured; skipping the route coverage rollup.")
     else:
         logging.info("Loading GTFS from %s", gtfs_dir)
         tables = _load_gtfs_tables(Path(gtfs_dir), need_shapes=use_shape_buffer)
@@ -1238,6 +1238,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
         type=Path,
         default=GTFS_PATH,
         help="GTFS feed folder or .zip; omit to skip the route rollup.",

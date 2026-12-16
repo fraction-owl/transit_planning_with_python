@@ -1773,7 +1773,7 @@ def main() -> int:
 
     logging.info("========================================================")
     logging.info("GTFS Block Schedule Printable Generator")
-    logging.info("Input GTFS Folder: %s", GTFS_PATH)
+    logging.info("Input GTFS feed:   %s", GTFS_PATH)
     logging.info("Output Folder:     %s", BASE_OUTPUT_PATH)
     if FILTER_ROUTE_SHORT_NAMES:
         logging.info("Filtering for Routes: %s", FILTER_ROUTE_SHORT_NAMES)

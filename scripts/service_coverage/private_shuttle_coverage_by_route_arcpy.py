@@ -1131,7 +1131,7 @@ def run(
 
     coverage: pd.DataFrame | None = None
     if gtfs_dir is None:
-        logging.info("No GTFS folder configured; skipping the route coverage rollup.")
+        logging.info("No GTFS feed configured; skipping the route coverage rollup.")
     else:
         target_sr = arcpy.SpatialReference(projected_wkid)
 
@@ -1306,6 +1306,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
         type=Path,
         default=GTFS_PATH,
         help="GTFS feed folder or .zip; omit to skip the route rollup.",

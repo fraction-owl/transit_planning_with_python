@@ -655,7 +655,7 @@ def gtfs_to_shapefiles(
 
     logging.info("-" * 50)
     logging.info("Starting GTFS to Shapefile conversion...")
-    logging.info("Input GTFS Directory: %s", resolved_gtfs_dir)
+    logging.info("Input GTFS feed: %s", resolved_gtfs_dir)
     logging.info("Output Directory: %s", resolved_output_dir)
     logging.info("Export Type: %s", kind)
     logging.info("Split lines by route: %s", resolved_split)

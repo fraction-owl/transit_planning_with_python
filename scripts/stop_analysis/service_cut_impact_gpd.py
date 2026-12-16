@@ -3027,7 +3027,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Scenario-based service-cut impact analysis for a GTFS feed.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--gtfs-path", default=GTFS_PATH, help="GTFS folder or .zip path.")
+    p.add_argument(
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        default=GTFS_PATH,
+        help="GTFS folder or .zip path.",
+    )
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Directory for outputs.")
     p.add_argument(
         "--service-day", default=SERVICE_DAY, help="'weekday' or a day name, e.g. 'saturday'."

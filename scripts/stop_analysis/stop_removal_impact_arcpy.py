@@ -1988,6 +1988,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
         default=GTFS_PATH,
         help="GTFS feed folder or .zip containing stops.txt.",
     )

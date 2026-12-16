@@ -773,7 +773,7 @@ def make_stops_layer(
 
     # GTFS mode
     if not gtfs_folder or not os.path.exists(gtfs_folder):
-        raise FileNotFoundError(f"GTFS folder not found: {gtfs_folder}")
+        raise FileNotFoundError(f"GTFS feed not found: {gtfs_folder}")
 
     gtfs = load_gtfs_data(
         gtfs_folder,
@@ -2163,7 +2163,7 @@ def main() -> int:
             raise FileNotFoundError(f"Stops feature class not found: {STOPS_FEATURE_CLASS}")
     elif m == "gtfs":
         if not os.path.exists(GTFS_PATH):
-            raise FileNotFoundError(f"GTFS folder not found: {GTFS_PATH}")
+            raise FileNotFoundError(f"GTFS feed not found: {GTFS_PATH}")
     else:
         raise ValueError("STOPS_INPUT_MODE must be 'shapefile' or 'gtfs'.")
 

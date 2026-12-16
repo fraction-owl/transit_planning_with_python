@@ -1294,7 +1294,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--gtfs-path", type=Path, default=GTFS_PATH, help="Path to the GTFS feed folder or .zip."
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        type=Path,
+        default=GTFS_PATH,
+        help="Path to the GTFS feed folder or .zip.",
     )
     parser.add_argument(
         "--output-dir",
