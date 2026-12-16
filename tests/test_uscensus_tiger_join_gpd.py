@@ -2026,7 +2026,7 @@ def test_skip_placeholder_output_passes_through_real_path() -> None:
 def test_run_proceeds_when_only_intermediates_are_placeholders(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # The orchestrator wires --input-csv-dir/--input-shp-dir/--output but not the
+    # A caller that passes --input-csv-dir/--input-shp-dir/--output but not the
     # optional intermediates, so they fall back to their placeholder defaults.
     # That must no longer abort the run with "No processing performed".
     csv_dir = tmp_path / "census"

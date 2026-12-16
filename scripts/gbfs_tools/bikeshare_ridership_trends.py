@@ -291,8 +291,7 @@ def load_trips(input_path: Path) -> pd.DataFrame:
                 frames.append(_read_one(archive.read(member), Path(member).name))
     else:
         # rglob (not glob) so a directory whose monthly extracts each sit in
-        # their own subfolder still resolves -- this is exactly the layout the
-        # prep_features_public.py orchestrator produces when it unzips each
+        # their own subfolder still resolves -- the layout left by unzipping each
         # ``YYYYMM-capitalbikeshare-tripdata.zip`` into a sibling folder.
         for path in sorted(input_path.rglob(TRIP_FILE_GLOB)):
             frames.append(_read_one(path.read_bytes(), path.name))

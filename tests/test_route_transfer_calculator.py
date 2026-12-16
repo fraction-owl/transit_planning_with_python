@@ -782,7 +782,7 @@ def test_parse_args_overrides() -> None:
 
 
 def test_parse_args_rejects_unknown_tokens() -> None:
-    # Strict parsing: a stray flag (e.g. a mismatched orchestrator cmd template)
+    # Strict parsing: a stray flag (e.g. a mismatched command template)
     # fails loudly with argparse's exit code 2 instead of being silently ignored.
     with pytest.raises(SystemExit) as excinfo:
         rtc.parse_args(["--input-dir", "somewhere", "--gtfs-dir", "feed_a"])
