@@ -92,6 +92,7 @@ transit_planning_with_python/
 │   └── README.md
 ├── scripts/
 │   ├── conversion_tools/
+│   │   ├── clever_to_tides.py
 │   │   ├── convert_to_tides_stop_visits.py
 │   │   ├── convert_to_tides_trips_performed.py
 │   │   ├── trip_runtime_diagnostics_from_avl.py
@@ -338,6 +339,7 @@ transit_planning_with_python/
 │   ├── test_clean_eia_gas_prices.py
 │   ├── test_clean_fred_unrate.py
 │   ├── test_clean_noaa_weather.py
+│   ├── test_clever_to_tides.py
 │   ├── test_cli_helpers.py
 │   ├── test_cluster_stops_from_zones_gpd.py
 │   ├── test_convert_to_tides_stop_visits.py

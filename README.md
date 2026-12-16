@@ -34,7 +34,7 @@ Choose the tool for your input and intended output:
 - **Schedule drafting:** `runtime_workflow.py` compares prepared CLEVER trip and timepoint exports with scheduled runtimes and provides segment recommendations for planner review. `trip_runtime_diagnostics_from_avl.py` provides trip-level diagnostics and suggested time bands from vendor CSVs.
 - **Vendor timepoint summaries:** `otp_by_timepoint_from_avl.py` produces monthly outputs by route, direction, and variation.
 
-CleverWorks-to-TIDES converters prepare stop visits and performed trips. `tsde_to_tods.py` converts Trapeze TSDE into TODS pull-out, pull-back, and interlining-deadhead supplements for a matching GTFS feed.
+[clever_to_tides.py](scripts/conversion_tools/clever_to_tides.py) converts nested CleverWorks runtime and timepoint CSVs together. It checks trip IDs against the active GTFS schedule and reports unmatched records. See the [planning runner guide](PLANNING_RUNNER.md#convert-raw-clever-exports) for setup. `tsde_to_tods.py` converts Trapeze TSDE into TODS pull-out, pull-back, and interlining-deadhead supplements for a matching GTFS feed.
 
 *Folders:* `operations_tools/`, `conversion_tools/`
 

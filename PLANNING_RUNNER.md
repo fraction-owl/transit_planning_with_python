@@ -18,7 +18,7 @@ python run_planning_tools.py --validate-only
 python run_planning_tools.py
 ```
 
-Initialization creates missing files without changing existing ones. Check the newest `planning_runs/run_*/run_summary.csv`. Validation writes a plan and settings snapshot without starting report scripts. Each execution uses a new folder. For a quick review including the 1,000-foot spacing check, run the following.
+Initialization creates missing files without changing existing ones. Check the newest `planning_runs/run_*/run_summary.csv`. Validation writes a plan and settings snapshot. When selected, archive checks and raw CLEVER conversion run during validation so the runner can inspect the inputs. Each execution uses a new folder. For a quick review including the 1,000-foot spacing check, run the following.
 
 ```shell
 python run_planning_tools.py --only calendar,headways,interlining,hours,spacing
@@ -37,12 +37,66 @@ main([])
 
 For a second project, use `--settings-dir planning_settings_summer --init`, edit the new files and pass that same settings directory on future calls. A relative settings directory resolves against `--repo-dir`. An explicit `--output-dir` resolves against the working directory.
 
+## Run from one notebook cell
+
+After creating the settings folder, paste the entire contents of `run_planning_tools.py` into one Jupyter cell. Set `PROJECT_FOLDER` to the repository root if your notebook starts elsewhere. Keep the scripts and settings on disk. The cell ignores kernel flags, shows up to six warning lines per job, and leaves `run_folder`, `run_summary` and `exit_code` available. Set `ONLY_JOBS` to a comma-separated list to narrow the run.
+
+## Check a historical archive
+
+Set `gtfs_current` to the current feed or a folder with exactly one feed. The existing `gtfs` setting still works. Set `gtfs_historical` to a separate folder of prior ZIPs or extracted feeds to enable the history profile. The archive compares complete schedules, including internal routes. Set `archive_operating_days` to seven flags starting with Monday, for example `1111100` for weekday service.
+
+An optional `gtfs_expected_periods` CSV can identify a missing revision hidden by a long-running calendar. Use ISO dates in `start_date` and optional columns `end_date_inclusive`, `feed_version`, `review_date` and `note`. The runner does not look up service changes online.
+
+Run `python run_planning_tools.py --only archive --validate-only` first. Read `archive/archive_issues.csv`. For a blocked archive, verify dates against the published changes and correct a copy of the feed. Check the weekday ranges in `calendar.txt`, additions and removals in `calendar_dates.txt`, and dates in `feed_info.txt`. Rerun the check before comparing routes. To diagnose separately, run `scripts/field_tools/gtfs_service_change_dates.py` with `--current`, `--feeds-dir`, `--output-dir` and `--check-only`. A review note flags a date that needs human verification.
+
+## Convert raw CLEVER exports
+
+In `input_paths.txt`, set `clever_folder` to the folder containing Event Runtime Analysis and optional Stop Visit Events CSVs. Leave `stop_visits` and `trips_performed` blank. Add the new keys manually to existing settings files if needed. Relative paths start at the settings folder.
+
+```ini
+gtfs_current = ../current/gtfs.zip
+clever_folder = ../exports
+clever_crosswalk =
+```
+
+In `run_settings.txt`, set both period dates for a bounded run. Optionally set `clever_routes` to a comma-separated list of route IDs. This limits operational data. The GTFS reports still use the supplied feed and their normal exclusions. The converter expects the route label before the spaced dash in CLEVER to match GTFS `route_id` after removing whitespace. It preserves internal hyphens and leading zeros.
+
+The runner converts raw exports when OTP is selected. The automatic profile selects OTP for raw exports and skips it when only runtime records are available. Explicitly requesting OTP without timepoint visits blocks that job. A GTFS-only selection skips conversion. Timepoint reports do not contain APC counts. Use separate TIDES inputs with boarding and alighting fields for ridership.
+
+To run just the combined converter, choose a new output directory outside the raw tree.
+
+```shell
+python scripts/conversion_tools/clever_to_tides.py --folder exports --gtfs current/gtfs.zip --output converted --start 2026-01-05 --end 2026-01-11
+```
+
+The converter reads nested CSVs by header, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
+
+### How to interpret matches
+
+The performed key uses service date, CLEVER trip token and vehicle. It stays the same when a GTFS trip is assigned. The schedule lookup checks the active service, including calendar exceptions and scheduled times beyond midnight. Runtime starts before 03:00 belong to the preceding service day by default. Stop Visit Events must carry the operating date in `Date`.
+
+The converter first checks the GTFS ID, then an optional feed-specific crosswalk, then a unique exact scheduled start and finish on the same route and date. A conflicting time or block prevents assignment. The crosswalk must match `feed_info.feed_version` and needs these CSV headers.
+
+```csv
+feed_version,route,tsde_trip_id,gtfs_service_id,gtfs_trip_id,gtfs_block_id
+```
+
+Use the CLEVER token in `tsde_trip_id` only when that identifier relationship is known. Without a usable crosswalk the converter still checks IDs and times. Expand frequency-based schedules before matching.
+
+Review the following files in the run's `clever` directory before interpreting OTP.
+
+- `trip_match_summary.csv` and `trip_match_audit.csv` show which assignments succeeded or conflicted. Unresolved scheduled IDs stay blank.
+- `schedule_by_date.csv` counts distinct scheduled trips with a match. An unmatched slot alone cannot establish a cancellation.
+- `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. Conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
+- `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.
+
 ## Which analyses will run?
 
 Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer adds coverage. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
 
 | Profile | Jobs | Main output or assumption |
 | --- | --- | --- |
+| history | archive | Feed periods, calendar issues, trip counts by date and route changes |
 | qa | calendar | Service IDs, calendar and representative day counts |
 | scheduled | headways, route_stops, interlining, hours | Representative weekday headways and span, stop lists, shared blocks and scheduled service hours |
 | operations | otp | OTP, trip and segment runtime tables, and an agency target comparison |
@@ -55,10 +109,11 @@ The runner dispatches only these 11 jobs. It never discovers and executes arbitr
 
 ## Settings that affect results
 
-- **Scope.** GTFS is required. Supply one TIDES stop-visits CSV and one trips-performed CSV for observations. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
+- **Scope.** GTFS is required. Supply a pair of TIDES files or the raw CLEVER exports described above. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
 - **Holidays.** GTFS determines scheduled service, including date exceptions. The TIDES scripts infer a separate Holiday category when regular service is replaced. Add dates to the optional `holidays.txt` if you want a date in that category even when ordinary service runs. Dates in this file also label the service-hours calendar. That report uses weekday/weekend labels otherwise, so add any dates you want explicitly labeled Holiday there. The runner disables the automatic federal holiday list for hours. The calendar inspector retains its own federal holiday reference for QA. No listed date is dropped or assigned a different schedule.
 - **Route lists.** One route per line. `route_key` in `agency_settings.txt` sets how each line is read. `auto`, the default and the value used when the key is missing, matches `route_id` or `route_short_name` and rejects a line that matches more than one route. `route_id` and `route_short_name` match only that field, and a short name can select several route IDs. Each run writes `route_lists.csv` with every entry, its status (`matched`, `no match` or `ambiguous`) and the matched route IDs and short names. [How route lists reach each report](#how-route-lists-reach-each-report) shows what each report receives. Event routes stay in service unless `exclude_events = true`. The express list is resolved and passed to GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
 - **Schedule tables.** Where exclusions apply, the runner saves `schedule_tables.zip` for calendar, hours and interlining. It contains only the tables these tools need. Never publish it as a GTFS feed. If excluded trips share blocks with retained trips, check the blocked reports before using block-based results. The other filtered jobs use native route selectors.
+- **Internal operating work.** List internal routes in `non_revenue_routes.txt` and repeat only the routes to retain in hours in `operating_non_revenue_routes.txt`. These must occupy isolated, continuous blocks. Inspect `hours/operating_non_revenue_by_date.csv` for recorded movements. These durations do not establish pay.
 - **TODS.** Supply a matching TODS 2.1 movement supplement folder or ZIP. Only use `tods_movements_complete = true` when every pull-out, pull-in and deadhead is present. Shared block IDs alone cannot prove completeness. Without confirmation, total vehicle and non-revenue hours stay blank. A configured invalid supplement blocks hours instead of falling back silently.
 - **OTP.** The 85% target is a performance benchmark. The child script retains its default scoring window and timepoint rules. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
 - **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Use a compatible unzipped demographics shapefile with SHX, DBF and PRJ files. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.

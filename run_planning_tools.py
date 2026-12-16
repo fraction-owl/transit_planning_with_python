@@ -3,7 +3,8 @@
 Paste the entire file into one cell. Set PROJECT_FOLDER below if the kernel
 starts outside the extracted package. Run the cell once for all configured
 reports. Keep scripts, planning_settings and the individual feed ZIPs on disk.
-The supplied settings automatically select six GTFS reports.
+Set clever_folder in input_paths.txt to convert nested CLEVER exports before OTP.
+Stop Visit Events enables OTP. Ridership requires separate APC-equipped TIDES.
 
 Each run has a new output folder. In a notebook, run_folder, run_summary
 and exit_code remain available in later cells. The terminal also supports
@@ -35,12 +36,10 @@ from typing import Any, Generator, Iterator, List, Optional, Sequence
 # CONFIGURATION
 # =============================================================================
 # === BEGIN CONFIG ===
-# Notebook users can usually leave all three settings as supplied.
-# If needed, paste the folder containing scripts AND planning_settings below.
-# Example on Windows: PROJECT_FOLDER = r"G:\projects\Connector_macro_runner"
+# Set PROJECT_FOLDER to the repository containing scripts and planning_settings.
 PROJECT_FOLDER = r""
-VALIDATE_ONLY = False  # True checks inputs without generating full reports.
-ONLY_JOBS = ""  # Blank uses the settings. Examples: "archive" or "headways,hours".
+VALIDATE_ONLY = False
+ONLY_JOBS = ""  # Blank uses the settings. Examples: "otp" or "headways,hours".
 
 # Paths below are relative to the project folder unless absolute.
 SETTINGS_DIR = Path("planning_settings")
@@ -58,9 +57,6 @@ _PASTED = __name__ == "__main__" and (_IN_KERNEL or not _SCRIPT) and not _FILE_R
 REPO_DIR = Path(_SCRIPT).resolve().parent if _SCRIPT and not _PASTED else Path.cwd()
 if PROJECT_FOLDER.strip():
     REPO_DIR = Path(PROJECT_FOLDER).expanduser()
-elif _PASTED and not (REPO_DIR / "scripts").is_dir():
-    if (REPO_DIR / "Connector_macro_runner" / "scripts").is_dir():
-        REPO_DIR = REPO_DIR / "Connector_macro_runner"
 
 LOG = logging.getLogger("planning")
 DEFAULTS = {
@@ -83,6 +79,8 @@ DEFAULTS = {
         "gtfs_historical": "",
         "gtfs_expected_periods": "",
         "tods": "",
+        "clever_folder": "",
+        "clever_crosswalk": "",
         "stop_visits": "",
         "trips_performed": "",
         "proposed_gtfs": "",
@@ -93,6 +91,7 @@ DEFAULTS = {
     },
     "run_settings": {
         "archive_operating_days": "1111111",
+        "clever_routes": "",
         "profiles": "auto",
         "include": "",
         "exclude": "",
@@ -157,11 +156,14 @@ GUIDE = {
 # Choose gtfs (legacy) or gtfs_current. Only gtfs_current accepts a one-feed parent folder.
 # gtfs_historical is a folder of prior feeds. gtfs_expected_periods is an optional CSV.
 # Keep the current feed outside the historical folder. The archive job checks both.
+# For raw CLEVER exports use clever_folder and leave both TIDES paths blank.
+# clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
 # qa, scheduled, operations, ridership, spatial, coverage, changes, history
+# clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # archive_operating_days = required weekdays, Monday first (1111100 for weekdays only).
 # include and exclude take comma-separated job names. Use --list to see them.
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
@@ -232,6 +234,9 @@ SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
 # Settings files written before a key existed fall back to its default.
 OPTIONAL_SETTINGS = {
     "archive_operating_days",
+    "clever_folder",
+    "clever_crosswalk",
+    "clever_routes",
     "route_key",
     "gtfs",
     "gtfs_current",
@@ -261,7 +266,10 @@ def templates(folder: Path, sample: bool = False) -> None:
                 stop_visits="../sample_data/tides/stop_visits.csv",
                 trips_performed="../sample_data/tides/trips_performed.csv",
             )
-        files[name] = GUIDE[name] + "".join(f"{k} = {v}\n" for k, v in settings.items())
+        files[name] = GUIDE[name] + "".join(
+            f'{k} = ""\n' if k.startswith("clever_") and not v else f"{k} = {v}\n"
+            for k, v in settings.items()
+        )
     for name in LISTS:
         files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
     files[OPERATING] = (
@@ -430,7 +438,9 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
         profiles.update(("qa", "scheduled"))
         if cfg.get("gtfs_historical") or cfg.get("gtfs_expected_periods"):
             profiles.add("history")
-        if cfg["stop_visits"] or cfg["trips_performed"]:
+        if cfg.get("clever_folder"):
+            profiles.add("operations")
+        elif cfg["stop_visits"] or cfg["trips_performed"]:
             profiles.update(("operations", "ridership"))
         if cfg["demographics"]:
             profiles.add("coverage")
@@ -1081,6 +1091,8 @@ def arguments(
             "all_day",
             "time_period",
         ]
+        if name == "otp" and cfg.get("converted_routes"):
+            args += ["--routes-include", *split(cfg["converted_routes"])]
         if cfg["period_start"]:
             args += ["--start-date", cfg["period_start"], "--end-date", cfg["period_end"]]
         for d in inv.holidays:
@@ -1312,8 +1324,87 @@ def save_summary(path: Path, reports: list[Report]) -> None:
     temp.replace(path)
 
 
+def prepare_clever(
+    root: Path,
+    source: Path,
+    run: Path,
+    cfg: dict[str, str],
+    selected: list[str],
+    validate: bool,
+    commands: dict[str, list[str]],
+) -> Report:
+    """Convert to a new run folder and enable only supported downstream reports."""
+    destination = run / "clever"
+    python = cfg["python_exe"] or child_python()
+    cmd = [
+        python,
+        str(root / "scripts" / "conversion_tools" / "clever_to_tides.py"),
+        "--folder",
+        str(source),
+        "--output",
+        str(destination),
+        "--gtfs",
+        cfg["gtfs"],
+        "--start",
+        cfg["period_start"],
+        "--end",
+        cfg["period_end"],
+    ]
+    if cfg["clever_routes"]:
+        cmd.extend(["--routes", *split(cfg["clever_routes"])])
+    if cfg["clever_crosswalk"]:
+        cmd.extend(["--crosswalk", cfg["clever_crosswalk"]])
+    commands["clever"] = cmd
+    report = Report("clever", "READY", str(source))
+    LOG.info("Reading CLEVER exports in %s", source)
+    if cfg["trips_performed"] or cfg["stop_visits"]:
+        report.status = "BLOCKED"
+        report.detail = "Choose CLEVER or existing TIDES inputs. Clear the unused paths."
+        cfg["trips_performed"] = cfg["stop_visits"] = ""
+    elif "period" in setting_problems(cfg):
+        report.status = "BLOCKED"
+        report.detail = setting_problems(cfg)["period"]
+    else:
+        execute(report, cmd, destination, cfg)
+        receipt = destination / "conversion.json"
+        if receipt.is_file():
+            try:
+                report.detail = json.loads(receipt.read_text(encoding="utf-8"))["detail"]
+            except (OSError, ValueError, KeyError) as exc:
+                report.status = "FAILED"
+                report.detail = f"Cannot read conversion.json: {exc}"
+    if report.status == "SUCCESS":
+        cfg["trips_performed"] = str(destination / "trips_performed.csv")
+        if (destination / "stop_visits.csv").is_file():
+            cfg["stop_visits"] = str(destination / "stop_visits.csv")
+            with (destination / "route_coverage.csv").open(encoding="utf-8-sig", newline="") as fh:
+                cfg["converted_routes"] = ",".join(
+                    row["route_id"]
+                    for row in csv.DictReader(fh)
+                    if int(row["trips_with_timepoints"])
+                )
+        elif (
+            "auto" in split(cfg["profiles"])
+            and "otp" not in split(cfg["include"])
+            and "otp" in selected
+            and not cfg.get("explicit_otp")
+        ):
+            selected.remove("otp")
+        if validate:
+            report.status = "READY"
+    LOG.info("clever | %s | %s", report.status, report.detail)
+    LOG.info("CLEVER timepoint exports have no APC counts. Ridership requires separate TIDES.")
+    return report
+
+
 def run_batch(
-    root: Path, folder: Path, cfg: dict[str, str], selected: list[str], output: Path, validate: bool
+    root: Path,
+    folder: Path,
+    cfg: dict[str, str],
+    selected: list[str],
+    output: Path,
+    validate: bool,
+    source: Optional[Path] = None,
 ) -> int:
     """Plan first, then run only eligible tools. Preserve all independent successes."""
     global run_folder
@@ -1336,12 +1427,18 @@ def run_batch(
     )
     reports: list[Report] = []
     commands: dict[str, list[str]] = {}
+    conversion = None
+    if source is not None:
+        cfg = cfg.copy()
+        selected = selected.copy()
+        conversion = prepare_clever(root, source, run, cfg, selected, validate, commands)
     audit: dict[str, Any] = dict(
         timestamp=now.isoformat(),
         repo=str(root),
         settings=cfg,
         source="pasted notebook cell" if _PASTED else str(_SCRIPT),
         jobs=selected,
+        clever_folder=str(source) if source else None,
         validate_only=validate,
         commands=commands,
     )
@@ -1414,6 +1511,8 @@ def run_batch(
             reports.append(
                 Report(name, "BLOCKED" if issues else "READY", " | ".join(issues + notes))
             )
+    if conversion is not None:
+        reports.insert(0, conversion)
     try:
         if _PASTED:
             # The edited cell can differ from the .py file on disk.
@@ -1429,10 +1528,10 @@ def run_batch(
             block = "\n" + "".join(f"{key} = {value!r}\n" for key, value in values.items())
         else:
             src = Path(_SCRIPT) if _SCRIPT else root / "run_planning_tools.py"
-            source = src.read_text(encoding="utf-8") if src.is_file() else ""
-            block = source.partition("# === BEGIN CONFIG ===")[2].partition("# === END CONFIG ===")[
-                0
-            ]
+            script_text = src.read_text(encoding="utf-8") if src.is_file() else ""
+            block = script_text.partition("# === BEGIN CONFIG ===")[2].partition(
+                "# === END CONFIG ==="
+            )[0]
         sidecar.write_text(
             "# === BEGIN CONFIG ==="
             + block
@@ -1539,7 +1638,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--validate-only",
         action="store_true",
         default=VALIDATE_ONLY,
-        help="Write a plan without running the analyses",
+        help="Check inputs including archive validation and raw CLEVER conversion",
     )
     return parser
 
@@ -1574,6 +1673,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             cfg = settings_from(folder)
             selected = selection(cfg, args.only)
+            source = None
+            if cfg["clever_folder"] and "otp" in selected:
+                source = Path(cfg["clever_folder"])
+                if args.only:
+                    cfg["explicit_otp"] = "true"
             output = args.output_dir or (
                 Path(cfg["output_dir"]) if cfg["output_dir"] else root / OUTPUT_DIR
             )
@@ -1586,7 +1690,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 LOG.error("Settings: %s. Use --init for missing files.", exc)
             return 2
         try:
-            return run_batch(root, folder, cfg, selected, output, args.validate_only)
+            return run_batch(root, folder, cfg, selected, output, args.validate_only, source)
         except ERRORS as exc:
             LOG.error("Run failed: %s", exc)
             return 1
@@ -1640,8 +1744,20 @@ def show_notebook_results(folder: Path) -> Any:
     with summary.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     for row in rows:
-        if row["status"] == "FAILED":
-            sys.stdout.write(f"{row['job']} failed. {row['detail']}\n")
+        if row["status"] in ("FAILED", "BLOCKED"):
+            sys.stdout.write(f"{row['job']} {row['status']}. {row['detail']}\n")
+        if int(row["warnings"] or 0):
+            log = folder / row["folder"] / "console.log"
+            if log.is_file():
+                warnings = [
+                    line.strip()
+                    for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if "WARNING" in line.upper()
+                ]
+                for warning in warnings[:6]:
+                    sys.stdout.write(f"{row['job']} | {warning}\n")
+                if len(warnings) > 6:
+                    sys.stdout.write(f"Additional warnings in {log}\n")
     issues = folder / "archive" / "archive_issues.csv"
     if issues.is_file():
         with issues.open(encoding="utf-8-sig", newline="") as handle:
