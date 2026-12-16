@@ -39,7 +39,7 @@ Jupyter Notebook is a powerful tool for running Python scripts in an interactive
 ## 🏡 Option B: Setting Up Python on a Home Computer
 
 1. **Download and Install Python**
-   - Visit the [official Python website](https://www.python.org/downloads/) and download Python 3.12 or later.
+   - Visit the [official Python website](https://www.python.org/downloads/) and download Python 3.12 or 3.13. Python 3.14 and later can't install the required libraries yet.
    - During installation, ensure you check the option to **"Add Python to PATH"**. This step is crucial for the command-line tools to work correctly.
 
 2. **Install JupyterLab and Required Libraries**

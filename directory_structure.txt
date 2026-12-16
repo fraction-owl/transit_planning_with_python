@@ -138,15 +138,6 @@ transit_planning_with_python/
 │   │   ├── route_stops_exporter.py
 │   │   ├── route_transfer_calculator.py
 │   │   └── scheduled_service_hours.py
-│   ├── modeling/
-│   │   ├── monthly_ridership_model.py
-│   │   ├── orchestrator_jobs_private.json
-│   │   ├── orchestrator_jobs_public.json
-│   │   ├── orchestrator_jobs_public.local.json
-│   │   ├── prep_features_private.py
-│   │   ├── prep_features_public.py
-│   │   ├── ridership_ml_model.py
-│   │   └── route_performance_model.py
 │   ├── national_data_tools/
 │   │   ├── clean_eia_gas_prices.py
 │   │   ├── clean_fred_unrate.py
@@ -390,7 +381,6 @@ transit_planning_with_python/
 │   ├── test_mock_ntd_dc.py
 │   ├── test_mock_tides_dc.py
 │   ├── test_mock_tods_dc.py
-│   ├── test_monthly_ridership_model.py
 │   ├── test_network_helpers.py
 │   ├── test_ntd_anchor_builder.py
 │   ├── test_ntd_monthly_summary.py
@@ -404,16 +394,12 @@ transit_planning_with_python/
 │   ├── test_pipeline_contracts.py
 │   ├── test_points_of_interest_coverage_arcpy.py
 │   ├── test_points_of_interest_coverage_gpd.py
-│   ├── test_prep_features_private_orchestrator.py
-│   ├── test_prep_features_public_orchestrator.py
 │   ├── test_printable_block_schedules.py
 │   ├── test_private_shuttle_coverage_by_route_gpd.py
 │   ├── test_ridership_by_hour.py
 │   ├── test_ridership_from_tides.py
-│   ├── test_ridership_ml_model.py
 │   ├── test_route_length_by_district_gtfs_zip.py
 │   ├── test_route_list_loaders.py
-│   ├── test_route_performance_model.py
 │   ├── test_route_redundancy_profile_gpd.py
 │   ├── test_route_stops_exporter.py
 │   ├── test_route_transfer_calculator.py

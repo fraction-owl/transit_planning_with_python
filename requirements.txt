@@ -10,18 +10,19 @@
 # plus pulp) are capped at the newest release that still supports ArcGIS Pro's
 # Python 3.9 (see dev_tools/audit_python_floor.py). Open-source-only packages
 # (geopandas stack, rapidfuzz, requests, scikit-learn) are not capped.
+# Python 3.13: the capped numpy and scipy have no 3.13 installers, so on 3.13
+# pip installs the oldest release that has one (the python_version >= "3.13"
+# lines). On Python 3.12 nothing changes.
+# Python 3.14 and later can't install this file yet: fiona has no Windows
+# installer for them.
 # -----------------------------------------------------------------------------
 
 # Core Data Science Libraries (also listed in requirements_arcpro.txt)
 pandas==2.3.3                # Data manipulation and analysis
-numpy==2.0.2                 # Numerical computing
-scipy==1.13.1                # Scientific computing and optimization
-
-# Machine Learning (open-source stack only — NOT bundled with ArcGIS Pro)
-# Required by scripts/modeling/ridership_ml_model.py (random-forest + gradient-
-# boosting ridership models). The linear ridership_regression_model.py needs
-# none of this and still runs on the bare ArcGIS Pro numpy/scipy stack.
-scikit-learn==1.9.1          # Tree-ensemble ridership models + model selection
+numpy==2.0.2; python_version < "3.13"    # Numerical computing
+numpy==2.1.3; python_version >= "3.13"   # First numpy series with Python 3.13 installers
+scipy==1.13.1; python_version < "3.13"   # Scientific computing and optimization
+scipy==1.14.1; python_version >= "3.13"  # First scipy with Python 3.13 installers
 
 # Network Analysis (also listed in requirements_arcpro.txt)
 networkx==3.2.1              # Graph and network analysis

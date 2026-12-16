@@ -4,8 +4,7 @@ Private employer, university, hospital, and residential shuttles overlap public 
 markets, but agencies rarely hold them in analysis-ready form — the typical source is a
 hand-maintained spreadsheet with partial addresses and coordinates, blank rows, and
 free-text notes. This script turns that registry into three products so planners can
-see where private shuttles run and the modeling pipeline can test whether they move
-ridership.
+see where private shuttles run.
 
 Outputs
 -------
@@ -25,11 +24,9 @@ Outputs
 
 With a GTFS folder, it also writes ``private_shuttle_coverage_by_route.csv``: per
 ``route_id``, the shuttle sites inside the route's catchment (``shuttle_sites_served``)
-and the transit-feeder subset (``shuttle_feeder_sites_served``). Registered in
-``scripts/modeling/orchestrator_jobs_public.json``, it joins the ridership anchor so
-``monthly_ridership_model.py`` and ``ridership_ml_model.py`` can test whether shuttle
-presence helps explain route-level ridership. Set ``ACTIVE_AS_OF`` (or ``--as-of``) to
-the anchor's period to count only shuttles active then; unknown dates count as active.
+and the transit-feeder subset (``shuttle_feeder_sites_served``). Set ``ACTIVE_AS_OF``
+(or ``--as-of``) to a date to count only shuttles active then; unknown dates count as
+active.
 
 Typical usage
 -------------
@@ -125,8 +122,7 @@ WRITE_POI_LAYER = True
 POI_LAYER_FILENAME = "Private_Shuttle_Stops.shp"
 POI_ID_COLUMN = "NAME"
 
-# Output filenames. The coverage name matches the orchestrator registry's
-# private_shuttle_coverage_by_route.csv entry.
+# Output filenames.
 CLEAN_CSV_NAME = "private_shuttles_clean.csv"
 NEEDS_GEOCODING_CSV_NAME = "private_shuttles_needs_geocoding.csv"
 COVERAGE_CSV_NAME = "private_shuttle_coverage_by_route.csv"
@@ -137,7 +133,7 @@ ROUTE_FILTER: list[str] = []  # only these route_id values; empty = all
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 # Count only shuttles active on this date (e.g. "2026-06-01" — match it to the
-# ridership anchor's period). None counts every site regardless of its dates;
+# ridership period you compare against). None counts every site regardless of its dates;
 # sites with an unknown start or end date are always treated as active.
 ACTIVE_AS_OF: str | None = None
 

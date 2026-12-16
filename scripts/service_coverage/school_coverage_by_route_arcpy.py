@@ -3,15 +3,13 @@
 ArcPy port of ``school_coverage_by_route_gpd.py`` for environments running
 ArcGIS Pro's bundled Python (no geopandas/shapely). Like the geopandas
 version, it is an intermediate ("prep") script: it turns a point layer of
-schools into a single, route-keyed feature table that the modeling pipeline
-(``scripts/modeling/prep_features_public.py`` → ``monthly_ridership_model.py``)
-can join onto the ridership anchor by ``route_id``.
+schools into a single, route-keyed feature table that can be joined to
+route-level ridership by ``route_id``.
 
 It buffers each route's stops (a simple fixed-radius catchment is intentional
 for now) and, for every route, counts the schools whose point falls inside the
 catchment and sums their enrollment. The result is one row per route_id with
-``schools_served`` and ``enrollment_served`` — the exact columns the
-orchestrator registry already describes for ``school_coverage_by_route.csv``.
+``schools_served`` and ``enrollment_served``.
 
 Inputs
 ------
@@ -108,7 +106,7 @@ ROUTE_FILTER: List[str] = []
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 
-# Output filename — matches the orchestrator registry's school_coverage_by_route.csv.
+# Output filename.
 OUTPUT_CSV_NAME = "school_coverage_by_route.csv"
 
 # Projected spatial reference (WKID) used for buffering and the point-in-polygon

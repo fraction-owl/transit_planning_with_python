@@ -1,8 +1,7 @@
-"""Compute route-level GTFS supply & competition features (PART A feature generator).
+"""Compute route-level GTFS supply & competition features.
 
-This is a feature-generation script for the cross-sectional route boardings model
-(engine 1). It reads a GTFS feed directly (haversine distances; GeoPandas only for the
-CBD layer) and emits one row per route for ``route_performance_model.py`` (PART B).
+It reads a GTFS feed directly (haversine distances; GeoPandas only for the CBD layer)
+and emits one row per route.
 
 Features produced (one row per route, keyed on ``route_id`` = GTFS route_short_name):
 
@@ -78,9 +77,8 @@ CONFIG_END_MARKER: Final[str] = "# === END CONFIG ==="
 # =============================================================================
 # === BEGIN CONFIG ===
 
-# Root folder for this run's inputs. Standalone, point it at the analysis
-# request's input folder; under the orchestrator, this is the directory
-# prep_features_public drops the feed/data into. Phase-2 inputs (WMATA feed, Metro
+# Root folder for this run's inputs. Point it at the analysis request's input
+# folder. Phase-2 inputs (WMATA feed, Metro
 # shapefile, service-type file) live here as siblings of the GTFS feed.
 INPUT_DIR: Final[Path] = Path(r"Path\To\Your\Input_Folder")  # <<< EDIT ME
 
@@ -99,12 +97,12 @@ ANALYSIS_WEEKDAY: Final[str] = "tuesday"  # <<< EDIT ME
 # on any schedule; otherwise 0). Leave as None to skip the column.
 CBD_PATH: Final[Optional[Path]] = None
 
-# Where the feature CSV and run log are written (the bundle dir PART B reads).
+# Where the feature CSV and run log are written.
 OUTPUT_DIR: Final[Path] = Path(r"Path\To\Your\prepped_features")  # <<< EDIT ME
 OUTPUT_CSV_NAME: Final[str] = "gtfs_route_features.csv"
 
-# Name of the join-key column written to the output. The NTD anchor in PART B
-# keys on "route_id" whose values are public route numbers (e.g. 101), which is
+# Name of the join-key column written to the output. NTD ridership tables
+# key on "route_id" whose values are public route numbers (e.g. 101), which is
 # GTFS route_short_name — so we surface route_short_name under this name.
 ROUTE_KEY_OUT: Final[str] = "route_id"
 
@@ -127,8 +125,7 @@ LOG_LEVEL: int = logging.INFO
 def _canonical_key(series: pd.Series) -> pd.Series:
     """Normalize a join-key column so this output matches the NTD anchor reliably.
 
-    Kept BYTE-IDENTICAL to the copy in route_performance_model.py / prep_features_public.py:
-    collapse to a trimmed, upper-cased, space-free string and strip a single
+    Collapse to a trimmed, upper-cased, space-free string and strip a single
     trailing ``.0`` — the same folding as ntd_anchor_builder's normalise_route,
     so an anchor keyed ``RT5`` matches this output keyed ``"Rt 5"``.
     """
@@ -1042,7 +1039,7 @@ def write_run_log(
     cbd_line = f"{cbd_path}  sha256={_sha256_file(cbd_path)}" if cbd_path else "(none)"
     lines = [
         "=" * 72,
-        "GTFS ROUTE FEATURE EXTRACTION RUN LOG (PART A)",
+        "GTFS ROUTE FEATURE EXTRACTION RUN LOG",
         "=" * 72,
         f"Run timestamp:   {dt.datetime.now().isoformat(timespec='seconds')}",
         f"GTFS feed:       {gtfs_dir}",
@@ -1079,8 +1076,8 @@ def run(
     """Build the route-level GTFS feature table and write it to ``output_dir``.
 
     Unset args fall back to the config block at the top of this file, so both
-    ``m.GTFS_PATH = ...; m.run()`` after a plain import and the orchestrator's
-    ``--gtfs-path/--output-dir`` invocation work from the same body.
+    ``m.GTFS_PATH = ...; m.run()`` after a plain import and a
+    ``--gtfs-path/--output-dir`` command-line invocation work from the same body.
     """
     logging.basicConfig(
         level=LOG_LEVEL,
@@ -1137,7 +1134,7 @@ def run(
     if templates:
         # Each frequencies.txt row repeats a template trip; counting the template
         # once would understate trips, revenue hours and miles, so stop rather
-        # than write misleading model inputs.
+        # than write misleading features.
         listed = ", ".join(templates[:5]) + (", ..." if len(templates) > 5 else "")
         raise ValueError(
             f"{len(templates)} selected trip(s) ({listed}) are frequency-based trips in "
@@ -1288,8 +1285,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Compute route-level GTFS supply & competition features (Part A feature "
-            "generator). Defaults come from the CONFIGURATION block at the top of this file."
+            "Compute route-level GTFS supply & competition features. "
+            "Defaults come from the CONFIGURATION block at the top of this file."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )

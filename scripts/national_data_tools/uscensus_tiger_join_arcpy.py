@@ -284,8 +284,8 @@ def _dedupe_extracted_zip_members(paths: Sequence[str]) -> list[str]:
     """Drop loose '*-Data.csv' files that duplicate a '-Data.csv' member of a ZIP.
 
     ``_read_csv_any`` reads a Census ZIP's '-Data.csv' member directly, so when
-    the same archive has also been unzipped in place — which the feature-prep
-    orchestrator does by default, and a human may do manually — the scanned root
+    the same archive has also been unzipped in place — as a person or a calling
+    script may do — the scanned root
     holds both the ``*.zip`` and the extracted ``*-Data.csv``. Bucketing both
     would concatenate the identical table twice (duplicate GEO_ID rows). A loose
     CSV is treated as redundant only when its base name matches a member of a ZIP

@@ -154,7 +154,7 @@ def test_discover_census_files_drops_in_place_zip_extraction(tmp_path: Path) -> 
     content = "GEO_ID,val\n1400000US11001000100,5\n"
     zip_path = tmp_path / "ACSST5Y2024.S0801_20260613T122436.zip"
     _write_zip_csv(zip_path, "ACSST5Y2024.S0801-Data.csv", content)
-    # Mimic prep_features_public.extract_zips: unzip into a <stem>/ sibling folder.
+    # Unzip into a <stem>/ sibling folder, as a person or calling script may do.
     extracted = tmp_path / zip_path.stem / "ACSST5Y2024.S0801-Data.csv"
     extracted.parent.mkdir(parents=True)
     extracted.write_text(content, encoding="utf-8")
@@ -185,7 +185,7 @@ def test_discover_census_files_dedupes_real_s0801_fixture(tmp_path: Path) -> Non
     zip_copy = census / src.name
     zip_copy.write_bytes(src.read_bytes())
     with zipfile.ZipFile(zip_copy) as zf:
-        zf.extractall(census / src.stem)  # in-place extraction, as the orchestrator does
+        zf.extractall(census / src.stem)  # in-place extraction
 
     result = discover_census_files(census, {"COMMUTE": ("S0801",)})
     assert len(result["COMMUTE"]) == 1

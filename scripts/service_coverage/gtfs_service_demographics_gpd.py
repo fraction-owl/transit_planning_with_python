@@ -2189,12 +2189,11 @@ def do_route_by_route_analysis(
     Exports:
       - Per route_short_name R: a shapefile R_service_buffer_data.shp.
       - One combined ``service_demographics_by_route.csv`` keyed on ``route_id``
-        (one row per route_id) — the table the feature bundle / monthly_ridership_model.py
-        consume. The route identity lives in a real column here, not just the
-        filename, so the orchestrator can join it onto the ridership anchor. A
+        (one row per route_id). The route identity lives in a real column here,
+        not just the filename, so it can be joined to route-level ridership. A
         ``service_type`` column labels each route ``"express"`` (its route_id is
-        in ``express_route_ids``) or ``"local"`` so the model can fit the two
-        differently, and an ``express_direction`` column records
+        in ``express_route_ids``) or ``"local"`` so the two can be analyzed
+        separately, and an ``express_direction`` column records
         ``"unidirectional"``, ``"bidirectional"``, or ``""``.
 
     Express routes (route_id in *express_route_ids*) get access-mode accounting
@@ -2235,7 +2234,7 @@ def do_route_by_route_analysis(
     os.makedirs(output_dir, exist_ok=True)
 
     # Map each route_short_name back to its route_id(s) so the combined summary
-    # below is keyed on route_id (what monthly_ridership_model.py joins on). A short name that
+    # below is keyed on route_id (what route-level ridership joins on). A short name that
     # maps to several route_ids yields one summary row per route_id.
     short_to_route_ids = (
         final_routes_df.groupby("route_short_name")["route_id"].apply(list).to_dict()
@@ -2358,7 +2357,7 @@ def do_route_by_route_analysis(
         # Accumulate this route's totals into one combined, route_id-keyed table
         # written after the loop. The per-route Excel and blocking plt.show() are
         # intentionally gone: the combined CSV supersedes the former, and the
-        # latter stalls headless subprocess runs under the orchestrator.
+        # latter stalls headless subprocess runs.
         for route_id in route_id_list:
             rid = str(route_id)
             if rid in uni_set:
@@ -2377,8 +2376,7 @@ def do_route_by_route_analysis(
                 }
             )
 
-    # Write one combined, route_id-keyed CSV for the bundle. prep_features_public.py
-    # collects this; monthly_ridership_model.py joins it onto the ridership anchor by route_id.
+    # Write one combined, route_id-keyed CSV.
     if summary_records:
         summary_df = pd.DataFrame(summary_records)
         csv_path = os.path.join(output_dir, "service_demographics_by_route.csv")
@@ -3522,8 +3520,8 @@ def run(
         raise
     except Exception:
         # Re-raise after logging: a swallowed error here exits 0 and looks
-        # identical to "legitimately produced nothing" to the prep_features_public
-        # orchestrator, which is what hid a missing-demographics-input chain.
+        # identical to "legitimately produced nothing" to a calling script or
+        # pipeline, which is what once hid a missing-demographics-input chain.
         logging.error("Analysis terminated due to an error", exc_info=True)
         raise
 
@@ -3839,7 +3837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # run() already logged which service_ids exist; a configuration error.
         return 2
     except Exception:
-        # run() already logged the traceback; exit non-zero so the orchestrator
+        # run() already logged the traceback; exit non-zero so a calling process
         # records a real failure instead of "produced no tables".
         return 1
     return 0

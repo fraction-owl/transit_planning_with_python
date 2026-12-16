@@ -537,10 +537,15 @@ def check_periods(path: Path) -> None:
 
 @lru_cache(maxsize=4096)
 def service_day(value: str) -> str:
-    """Normalize common TIDES date formats for the visit-to-trip check."""
+    """Normalize common TIDES date formats for the visit-to-trip check.
+
+    A time after the date, as database exports write it (``2026-01-05 00:00:00`` or
+    ``2026-01-05T00:00:00``), is ignored, as the TIDES scripts ignore it.
+    """
+    day = value.strip().replace("T", " ").split(" ")[0]
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y%m%d"):
         try:
-            return dt.datetime.strptime(value, fmt).strftime("%Y%m%d")
+            return dt.datetime.strptime(day, fmt).strftime("%Y%m%d")
         except ValueError:
             continue
     raise ValueError(f"Invalid TIDES service_date {value!r}")

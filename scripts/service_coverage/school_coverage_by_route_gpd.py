@@ -1,17 +1,15 @@
-"""Roll school counts and total enrollment up to GTFS routes for modeling joins.
+"""Roll school counts and total enrollment up to GTFS routes.
 
 This is an intermediate ("prep") script in the same spirit as
 ``points_of_interest_coverage_gpd.py`` and the route-level output of
 ``gtfs_service_demographics_gpd.py``: it turns a point layer of schools into a
-single, route-keyed feature table that the modeling pipeline
-(``scripts/modeling/prep_features_public.py`` → ``monthly_ridership_model.py``) can join onto the
-ridership anchor by ``route_id``.
+single, route-keyed feature table that can be joined to route-level ridership
+by ``route_id``.
 
 It buffers each route's stops (a simple fixed-radius catchment is intentional
 for now) and, for every route, counts the schools whose point falls inside the
 catchment and sums their enrollment. The result is one row per route_id with
-``schools_served`` and ``enrollment_served`` — the exact columns the orchestrator
-registry already describes for ``school_coverage_by_route.csv``.
+``schools_served`` and ``enrollment_served``.
 
 Inputs
 ------
@@ -110,7 +108,7 @@ ROUTE_FILTER: list[str] = []
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 
-# Output filename — matches the orchestrator registry's school_coverage_by_route.csv.
+# Output filename.
 OUTPUT_CSV_NAME = "school_coverage_by_route.csv"
 
 # Projected CRS used for buffering and the spatial join.

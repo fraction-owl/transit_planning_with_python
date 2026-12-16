@@ -50,8 +50,8 @@ Outputs:
       shortest feasible wait observed.
 
 Defaults come from the CONFIGURATION block; ``--gtfs-path`` / ``--output-dir`` /
-``--day`` / ``--service-date`` / ``--log-level`` override them, so the script can run standalone or
-under the prep_features_public.py orchestrator.
+``--day`` / ``--service-date`` / ``--log-level`` override them, so the script can run from a
+notebook or the command line.
 
 Typical usage:
     Update the paths in the CONFIGURATION block (or pass the CLI flags above)
@@ -1529,7 +1529,7 @@ def build_output_tables(
     Returns:
         A ``(summary, detail)`` tuple. The summary has one row per target route
         (including targets with zero transfers), keyed on ``route_id`` so it can
-        be joined downstream (e.g. by the prep_features_public.py orchestrator);
+        be joined to other route-level tables;
         the detail has one row per (target, connector) pair.
     """
     summary_rows: list[dict[str, object]] = []
