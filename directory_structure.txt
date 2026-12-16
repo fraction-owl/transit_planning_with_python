@@ -47,7 +47,6 @@ transit_planning_with_python/
 │   │       ├── dc_2024.zip
 │   │       └── dc_2025.zip
 │   ├── ntd/
-│   │   ├── ntd_monthly_config_example.txt
 │   │   ├── ntd_ridership_by_route_2024_01_jan.xlsx
 │   │   ├── ntd_ridership_by_route_2024_02_feb.xlsx
 │   │   ├── ntd_ridership_by_route_2024_03_mar.xlsx
@@ -168,7 +167,6 @@ transit_planning_with_python/
 │   │   ├── district_ridership_share_gpd.py
 │   │   ├── load_factor_monitor.py
 │   │   ├── ntd_anchor_builder.py
-│   │   ├── ntd_monthly_summary.py
 │   │   ├── ntd_monthly_trends_export.py
 │   │   ├── ridership_by_hour.py
 │   │   ├── ridership_from_tides.py
@@ -310,7 +308,6 @@ transit_planning_with_python/
 │   │   ├── mock_ntd_dc.zip
 │   │   ├── mock_tods_dc.zip
 │   │   ├── non_revenue_routes.txt
-│   │   ├── ntd_monthly_config_example.txt
 │   │   ├── ntd_monthly_multi_month.csv
 │   │   ├── output_road_shps_dc.zip
 │   │   ├── private_shuttles_sample.csv
@@ -393,7 +390,6 @@ transit_planning_with_python/
 │   ├── test_monthly_ridership_model.py
 │   ├── test_network_helpers.py
 │   ├── test_ntd_anchor_builder.py
-│   ├── test_ntd_monthly_summary.py
 │   ├── test_ntd_monthly_trends_export.py
 │   ├── test_open_gtfs_file.py
 │   ├── test_otp_by_route.py

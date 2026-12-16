@@ -1,62 +1,65 @@
-"""Subset and summarize NTD monthly ridership for selected routes (config-driven).
+"""Summarize NTD monthly ridership for every route and chart trends for selected routes.
 
-Workbooks are discovered by scanning DATA_ROOT (matching ntd_anchor_builder.py): each
-file is assumed to hold a single worksheet, and its month/year are parsed from the
-filename (full or 3-letter month, 4-digit year, in any order or separator). The script
-filters to configured routes and exports per-route monthly Weekday/Saturday/Sunday
-totals and per-day averages, with trend plots.
+Workbooks are found by scanning DATA_ROOT: each file's month and year come from its
+name (full or 3-letter month, 4-digit year, in any order or separator). The run stops
+rather than guess when two files name the same month, a workbook has several sheets
+and WORKBOOK_SHEET is unset, a workbook lacks a required column, or its MTH_YR column
+names another month. Files whose names give no month are skipped with a warning.
 
-It logs warnings for a requested month with no workbook, a missing workbook file, a
-missing or partly blank route-month-service period (its totals understate the month),
-ridership of 0 while DAYS > 0 (possible localized outage), and negative MTH_BOARD or
-DAYS. It can optionally prompt for manual fixes to MTH_BOARD and/or DAYS.
+Blank, partly blank, zero and negative entries are flagged and left out of the route
+summaries, the decline flags and the year-over-year (YoY) math. PROMPT_FOR_FIXES can
+prompt for corrections to the ROUTES entries.
 
 Inputs:
-    - DATA_ROOT: monthly NTD ridership workbooks with ROUTE_NAME,
-      SERVICE_PERIOD, MTH_BOARD, and DAYS columns.
+    - DATA_ROOT: monthly NTD workbooks with ROUTE_NAME, SERVICE_PERIOD, MTH_BOARD and
+      DAYS. MTH_REV_HOURS, MTH_PASS_MILES, ASCH_TRIPS and REV_MILES fill the service
+      and productivity columns when every workbook has them.
+    - ROUTES_FILE and HOLIDAYS_FILE (optional): .txt lists, one entry per line.
     - SERVICE_CHANGES_CSV (optional): the service_changes.csv written by
-      scripts/field_tools/gtfs_service_change_dates.py; run that script on your GTFS
-      feed archive first to mark each change date on the plots.
+      scripts/field_tools/gtfs_service_change_dates.py, marked on the route charts.
 
 Outputs:
-    Per route (folder: OUTPUT_ROOT/route_<ROUTE>/):
-    - monthly_long.csv (month x service_period rows)
-    - monthly_wide.csv (one row per month; totals + averages columns)
-    - outage_flags.csv
-    - yoy_percent_change.csv (per-day-average YoY metrics; when enabled)
-    - plots/monthly_totals.png and plots/daily_averages.png
-    - plots/yoy_percent_change.png (when enabled): one panel per service period with
-      raw YoY points, a rolling-mean line, and an optional systemwide comparison. The
-      weekday series can drop holidays from its day count (see HOLIDAYS).
-
-    Combined (folder: OUTPUT_ROOT/_combined/): all_routes_monthly_long.csv,
-    all_routes_monthly_wide.csv, all_routes_outage_flags.csv and
-    all_routes_yoy_percent_change.csv, the per-route tables stacked across routes.
-
-    Plus ntd_route_trends_runlog.txt in OUTPUT_ROOT: a run-log sidecar
-    capturing the verbatim CONFIGURATION block.
+    Every route (OUTPUT_ROOT/):
+    - DetailedAllPeriods_for_plotting.csv and MonthlySheets.xlsx: every workbook row,
+      with derived columns and the row's flags in DATA_FLAGS.
+    - RouteLevelSummary_{Combined,Weekday,Saturday,Sunday}.xlsx: one row per route.
+    - outage_flags.csv: flagged entries, and months a route skipped between months
+      it reported.
+    - NegativeTrendFlags.txt: routes (and SYSTEMWIDE) whose latest month fell at least
+      DECLINE_THRESHOLD_PCT below their trailing average.
+    - <label>/ for each TIME_WINDOWS entry: that span's detailed CSV and summaries.
+    Each route in ROUTES (OUTPUT_ROOT/route_<ROUTE>/):
+    - monthly_long.csv, monthly_wide.csv, outage_flags.csv, yoy_percent_change.csv.
+    - plots/monthly_totals.png, plots/daily_averages.png and
+      plots/yoy_percent_change.png: one YoY panel per service period, with a rolling
+      line and an optional systemwide comparison band.
+    - OUTPUT_ROOT/_combined/: those route tables stacked across ROUTES.
+    Plus ntd_route_trends_runlog.txt: the CONFIGURATION block, the workbooks read and
+    skipped, and each month's service days.
 
 Typical usage:
-    Update the paths in the CONFIGURATION section and run from a shell, ArcGIS
-    Pro's Python window, or a Jupyter notebook.
+    Update the CONFIGURATION section and run from a shell, ArcGIS Pro's Python
+    window, or a Jupyter notebook.
 
 Notes:
     Service change markers are the dates gtfs_service_change_dates.py found in the GTFS
     calendars, when the weekly service pattern changes across the system. They are not
-    confirmed changes to the plotted route, and a pick that changes only trip times
-    under the same service_ids is missed. A lasting change shows in the YoY points for
-    about 12 months, until both years compared fall after it.
+    confirmed changes to the plotted route. A lasting change shows in the YoY points
+    for about 12 months, until both years compared fall after it. Corrections typed at
+    the PROMPT_FOR_FIXES prompts reach the ROUTES folders and the systemwide line, not
+    the all-route tables.
 """
 
 from __future__ import annotations
 
 import calendar
 import logging
+import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -82,6 +85,10 @@ OUTPUT_ROOT: Final[Path] = Path(r"Path\To\Your\Output_Folder")
 # DATA_ROOT.rglob if the monthly files live in dated subfolders.
 WORKBOOK_GLOB: Final[str] = "*.xlsx"
 
+# Sheet to read in every workbook. None reads each workbook's only sheet, and the run
+# stops at a workbook with more than one rather than guess which holds the data.
+WORKBOOK_SHEET: Final[str | None] = None
+
 # Requested overall date range (inclusive month starts), as "Mon-YYYY".
 #
 # Leave either bound BLANK ("") to make it dynamic: an empty START_MONTH starts
@@ -92,8 +99,12 @@ WORKBOOK_GLOB: Final[str] = "*.xlsx"
 START_MONTH: Final[str] = ""
 END_MONTH: Final[str] = ""
 
-# Route subset.
+# Routes that get their own folder of monthly tables and charts (route_<ROUTE>/).
+# Every route in the workbooks is in the all-route tables either way. ROUTES_FILE
+# adds the routes in a .txt file, one per line ("#" starts a comment). Leave both
+# empty to write no route folders.
 ROUTES: Final[list[str]] = ["101", "202", "303"]
+ROUTES_FILE: Final[str | None] = None  # e.g. r"C:\Data\trend_routes.txt"
 
 # Service periods expected.
 SERVICE_PERIODS: Final[list[str]] = ["Weekday", "Saturday", "Sunday"]
@@ -150,13 +161,14 @@ SYSTEMWIDE_MISSING_SHARE_WARN_PCT: Final[float] = 5.0
 SYSTEMWIDE_BAND_PCT: Final[float] = 10.0
 
 # Routes whose normalised name matches this (case-insensitive) regex are dropped
-# before the systemwide aggregation, guarding against subtotal / grand-total /
-# non-fixed-route rows that would otherwise double-count. The per-route subset is
-# unaffected (it is filtered to ROUTES). Set to "" to disable the guard.
+# before the systemwide aggregation (the comparison line and the SYSTEMWIDE decline
+# flags), guarding against subtotal / grand-total / non-fixed-route rows that would
+# otherwise double-count. The route tables are unaffected. Set to "" to disable.
 SYSTEMWIDE_EXCLUDE_ROUTES_REGEX: Final[str] = r"^(TOTAL|TOTALS|SYSTEM|SYSTEMWIDE|ALL|GRANDTOTAL)$"
 
-# Weekday holidays to subtract from the WEEKDAY service-day count before its YoY is
-# computed (mirrors ntd_monthly_summary.py). NTD counts a holiday weekday as an
+# Weekday holidays to subtract from the WEEKDAY service-day count: in the weekday YoY
+# math, and in the DAYS_EX_HOLIDAYS and DAILY_AVG_EX_HOLIDAYS columns the weekday
+# route summaries gain. NTD counts a holiday weekday as an
 # ordinary weekday service day even though ridership is atypically low, biasing
 # the weekday average. Only the day count is adjusted: the holidays' own
 # boardings stay in MTH_BOARD, so the result is the month's boardings per
@@ -170,7 +182,38 @@ SYSTEMWIDE_EXCLUDE_ROUTES_REGEX: Final[str] = r"^(TOTAL|TOTALS|SYSTEM|SYSTEMWIDE
 # it across EVERY year you load, e.g.:
 #     datetime(2024, 1, 1),    # New Year's Day
 #     datetime(2024, 7, 4),    # Independence Day
+# HOLIDAYS_FILE adds the dates in a .txt file, one YYYY-MM-DD per line ("#" starts a
+# comment), such as planning_settings_example/holidays.txt. A date in both counts once.
 HOLIDAYS: Final[list[datetime]] = []
+HOLIDAYS_FILE: Final[str | None] = None  # e.g. r"C:\Data\holidays.txt"
+
+# -----------------------------------------------------------------------------
+#  All-route summaries
+# -----------------------------------------------------------------------------
+
+# Spans to summarize in their own OUTPUT_ROOT/<label>/ folder, as label -> (first
+# day, last day) in YYYY-MM-DD, covering whole months. Labels use letters, digits,
+# "_" and "-", and may not start with "route_". Leave empty for no window folders.
+TIME_WINDOWS: Final[Mapping[str, tuple[str, str]]] = {
+    # "FY2025": ("2024-07-01", "2025-06-30"),
+}
+
+# NegativeTrendFlags.txt lists each route (and SYSTEMWIDE) whose latest month fell at
+# least DECLINE_THRESHOLD_PCT below its mean over the DECLINE_BASELINE_MONTHS before,
+# in weekday average boardings or boardings per revenue hour, trip or revenue mile.
+# At least DECLINE_MIN_COVERAGE (a fraction) of the baseline months need data, and
+# with DECLINE_REQUIRE_TWO_MONTHS the month before the latest must also be below it.
+DECLINE_BASELINE_MONTHS: Final[int] = 12
+DECLINE_MIN_COVERAGE: Final[float] = 0.75
+DECLINE_THRESHOLD_PCT: Final[float] = 10.0
+DECLINE_REQUIRE_TWO_MONTHS: Final[bool] = True
+
+# Months to leave out of the decline flags, as "Mon-YYYY" -> "*" for every route or a
+# list of routes (a detour, a strike, a fare-free month).
+EXCLUDE_FROM_DECLINE_FLAGS: Final[Mapping[str, str | Sequence[str]]] = {
+    # "Mar-2025": "*",
+    # "Jun-2025": ["101", "202"],
+}
 
 # -----------------------------------------------------------------------------
 #  Service change markers
@@ -195,6 +238,24 @@ REQUIRE_RUN_LOG: bool = True
 
 # Required columns for this simplified workflow.
 REQUIRED_COLS: Final[list[str]] = ["ROUTE_NAME", "SERVICE_PERIOD", "MTH_BOARD", "DAYS"]
+# Columns that fill the service and productivity columns of the all-route tables.
+# A workbook without one leaves those columns blank for its month.
+OPTIONAL_COLS: Final[list[str]] = ["MTH_REV_HOURS", "MTH_PASS_MILES", "ASCH_TRIPS", "REV_MILES"]
+
+# Data-quality flags: the all-route outage_flags.csv shares the route tables' columns.
+FLAGS_FILENAME: Final[str] = "outage_flags.csv"
+FLAG_COLUMNS: Final[list[str]] = ["route", "period", "service_period", "flag", "mth_board", "days"]
+# Flag for a route with no entry in a month between months it reported.
+MISSING_FLAG: Final[str] = "missing_service_period"
+# Column added to the detailed outputs: the row's entry flags, blank when clean.
+DATA_FLAGS_COLUMN: Final[str] = "DATA_FLAGS"
+# Flagged entries listed per flag in the log; the rest are counted.
+MAX_LOGGED_ENTRIES: Final[int] = 10
+# Folder names Windows reserves, refused as TIME_WINDOWS labels.
+_RESERVED_NAMES: Final[frozenset[str]] = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10))}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
 # Month-token lookup (full names and 3-letter abbreviations -> month number),
 # plus a regex that finds any of them as a whole word, longest-first.
@@ -226,6 +287,30 @@ _SP_STYLE: Final[dict[str, dict[str, str]]] = {
     "Saturday": {"marker": "s", "color": "tab:orange"},
     "Sunday": {"marker": "^", "color": "tab:green"},
 }
+
+
+class SettingsError(ValueError):
+    """A CONFIGURATION value the run cannot use."""
+
+
+class WorkbookError(ValueError):
+    """A workbook the run would have to guess about to use."""
+
+
+class WorkbookScan(NamedTuple):
+    """Workbooks found under DATA_ROOT, and the files skipped for unparseable names."""
+
+    workbooks: dict[str, Path]
+    skipped: list[Path]
+
+
+class TimeWindow(NamedTuple):
+    """One TIME_WINDOWS entry: an inclusive span of whole months."""
+
+    label: str
+    start: datetime
+    end: datetime
+
 
 # =============================================================================
 # HELPERS
@@ -329,37 +414,44 @@ def parse_filename_period(filename: str) -> str | None:
     return datetime(int(years[0]), month_num, 1).strftime("%b-%Y")
 
 
-def discover_workbooks(data_root: Path) -> dict[str, Path]:
+def discover_workbooks(data_root: Path) -> WorkbookScan:
     """Scan ``data_root`` and map each ``Mon-YYYY`` period to its workbook.
 
-    Skips Excel lock files (``~$*``), warns on filenames whose month/year cannot
-    be parsed, and warns on (then ignores) any second file that maps to a period
-    already claimed, keeping the first by sorted name.
+    Skips Excel lock files (``~$*``) and warns on filenames whose month/year cannot
+    be parsed. Two files naming the same month stop the run, since either could be
+    the revised one.
 
     Args:
         data_root: Folder to scan using :data:`WORKBOOK_GLOB`.
 
     Returns:
-        Mapping of period key -> workbook path.
+        The period key -> workbook path mapping, and the files skipped.
+
+    Raises:
+        WorkbookError: If two or more files name the same month.
     """
-    found: dict[str, Path] = {}
+    claims: dict[str, list[Path]] = {}
+    skipped: list[Path] = []
     for path in sorted(data_root.glob(WORKBOOK_GLOB)):
         if path.name.startswith("~$"):
             continue
         period = parse_filename_period(path.name)
         if period is None:
-            logging.warning("Could not parse month/year from filename: %s", path.name)
+            logging.warning("Could not parse month/year from filename; skipping: %s", path.name)
+            skipped.append(path)
             continue
-        if period in found:
-            logging.warning(
-                "Duplicate workbook for %s: keeping '%s', ignoring '%s'.",
-                period,
-                found[period].name,
-                path.name,
-            )
-            continue
-        found[period] = path
-    return found
+        claims.setdefault(period, []).append(path)
+    duplicates = {p: paths for p, paths in claims.items() if len(paths) > 1}
+    if duplicates:
+        listed = "; ".join(
+            f"{p}: {', '.join(path.name for path in paths)}"
+            for p, paths in sorted(duplicates.items(), key=lambda item: parse_month(item[0]))
+        )
+        raise WorkbookError(
+            f"More than one workbook names the same month ({listed}). Move or rename all "
+            f"but one per month in {data_root}."
+        )
+    return WorkbookScan({p: paths[0] for p, paths in claims.items()}, skipped)
 
 
 def periods_in_range(
@@ -383,41 +475,240 @@ def periods_in_range(
 
 
 # =============================================================================
+# SETTINGS
+# =============================================================================
+
+
+def read_list_file(path_text: str | None, setting: str) -> list[str]:
+    """Return the entries of a .txt list: one per line, ``#`` starts a comment.
+
+    Blank lines are skipped. ``None`` or a blank path returns no entries.
+
+    Raises:
+        SettingsError: If the path is set but the file cannot be read. A missing
+            list would change the results without saying so.
+    """
+    if not path_text or not str(path_text).strip():
+        return []
+    path = Path(str(path_text).strip())
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError as exc:
+        raise SettingsError(f"{setting} '{path}' cannot be read: {exc}") from exc
+    entries = [line.split("#", 1)[0].strip() for line in lines]
+    entries = [entry for entry in entries if entry]
+    logging.info(
+        "Read %d entr%s from %s '%s'.",
+        len(entries),
+        "y" if len(entries) == 1 else "ies",
+        setting,
+        path,
+    )
+    return entries
+
+
+def resolve_routes() -> list[str]:
+    """ROUTES and the routes in ROUTES_FILE, normalised, in order, without repeats."""
+    routes = (normalise_route(r) for r in [*ROUTES, *read_list_file(ROUTES_FILE, "ROUTES_FILE")])
+    return list(dict.fromkeys(r for r in routes if r))
+
+
+def parse_iso_date(value: str, context: str) -> datetime:
+    """Parse a strict ``YYYY-MM-DD`` date, naming the setting on failure."""
+    text = str(value).strip()
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            raise ValueError("not YYYY-MM-DD")
+        return datetime.strptime(text, "%Y-%m-%d")
+    except ValueError as exc:
+        raise SettingsError(f"{context}: invalid date {text!r}; use YYYY-MM-DD.") from exc
+
+
+def resolve_holidays() -> list[datetime]:
+    """HOLIDAYS and the dates in HOLIDAYS_FILE, each once, oldest first."""
+    from_file = [
+        parse_iso_date(entry, f"HOLIDAYS_FILE '{HOLIDAYS_FILE}'")
+        for entry in read_list_file(HOLIDAYS_FILE, "HOLIDAYS_FILE")
+    ]
+    days = {datetime(d.year, d.month, d.day) for d in [*HOLIDAYS, *from_file]}
+    return sorted(days)
+
+
+def parse_time_windows(windows: Mapping[str, tuple[str, str]]) -> list[TimeWindow]:
+    """Validate TIME_WINDOWS: safe, distinct folder labels spanning whole months."""
+    parsed: list[TimeWindow] = []
+    seen: set[str] = set()
+    for label, span in windows.items():
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", label)
+            or label.upper() in _RESERVED_NAMES
+            or label.casefold().startswith("route_")
+            or label.casefold() in seen
+        ):
+            raise SettingsError(
+                f"TIME_WINDOWS: label {label!r} is not a safe folder name, is reserved, starts "
+                "with 'route_', or repeats another label."
+            )
+        seen.add(label.casefold())
+        try:
+            start_text, end_text = span
+        except (TypeError, ValueError) as exc:
+            raise SettingsError(
+                f"TIME_WINDOWS {label}: use (first day, last day), e.g. ('2024-07-01', "
+                "'2025-06-30')."
+            ) from exc
+        start = parse_iso_date(start_text, f"TIME_WINDOWS {label}")
+        end = parse_iso_date(end_text, f"TIME_WINDOWS {label}")
+        if start > end:
+            raise SettingsError(f"TIME_WINDOWS {label}: the first day is after the last.")
+        if start.day != 1 or end.day != calendar.monthrange(end.year, end.month)[1]:
+            raise SettingsError(
+                f"TIME_WINDOWS {label}: use whole months (a month's first day to a month's "
+                "last day)."
+            )
+        parsed.append(TimeWindow(label, start, end))
+    return parsed
+
+
+def parse_decline_exclusions(
+    exclusions: Mapping[str, str | Sequence[str]],
+) -> dict[str, str | frozenset[str]]:
+    """Validate EXCLUDE_FROM_DECLINE_FLAGS: ``Mon-YYYY`` -> ``"*"`` or normalised routes."""
+    parsed: dict[str, str | frozenset[str]] = {}
+    for month, routes in exclusions.items():
+        try:
+            key = format_month(parse_month(month))
+        except ValueError as exc:
+            raise SettingsError(
+                f"EXCLUDE_FROM_DECLINE_FLAGS: {month!r} is not a 'Mon-YYYY' month."
+            ) from exc
+        if isinstance(routes, str):
+            if routes.strip() != "*":
+                raise SettingsError(
+                    f"EXCLUDE_FROM_DECLINE_FLAGS {month}: use '*' or a list of routes, e.g. "
+                    "['101']."
+                )
+            parsed[key] = "*"
+            continue
+        normalised = frozenset(r for r in (normalise_route(x) for x in routes) if r)
+        if not normalised:
+            raise SettingsError(f"EXCLUDE_FROM_DECLINE_FLAGS {month}: list at least one route.")
+        parsed[key] = normalised
+    return parsed
+
+
+def check_decline_settings() -> None:
+    """Raise SettingsError when a DECLINE_* value is out of range."""
+    if (
+        DECLINE_BASELINE_MONTHS < 1
+        or not 0 < DECLINE_MIN_COVERAGE <= 1
+        or not 0 < DECLINE_THRESHOLD_PCT <= 100
+    ):
+        raise SettingsError(
+            "Decline flags need DECLINE_BASELINE_MONTHS >= 1, 0 < DECLINE_MIN_COVERAGE <= 1 "
+            "and 0 < DECLINE_THRESHOLD_PCT <= 100."
+        )
+
+
+# =============================================================================
 # IO + TRANSFORM
 # =============================================================================
 
 
-def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
-    """Read one workbook's only sheet and return normalized rows (unfiltered)."""
-    if not path.exists():
-        logging.warning("Workbook missing on disk: %s (period=%s)", path, period)
-        return pd.DataFrame()
+def mth_yr_periods(values: pd.Series) -> tuple[set[str], list[str]]:
+    """Read the months named in a workbook's MTH_YR column.
 
+    A date cell gives its month; text gives a month when it holds one month name
+    and one 4-digit year (e.g. ``"January 2024"``). Numeric dates such as
+    ``"01/02/2024"`` are not read, since day and month order vary.
+
+    Returns:
+        The ``Mon-YYYY`` keys found, and the distinct values that named no month.
+    """
+    found: set[str] = set()
+    unread: list[str] = []
+    for value in values.dropna().unique():
+        if isinstance(value, datetime):  # also pd.Timestamp
+            found.add(format_month(value))
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        key = parse_filename_period(text)
+        if key is None:
+            unread.append(text)
+        else:
+            found.add(key)
+    return found, unread
+
+
+def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
+    """Read one month's workbook and return its normalized rows (unfiltered).
+
+    Reads WORKBOOK_SHEET, or the workbook's only sheet when that is ``None``. Rows
+    with a blank ROUTE_NAME are dropped with a warning. MTH_BOARD, DAYS and any
+    :data:`OPTIONAL_COLS` present are converted to numbers.
+
+    Raises:
+        WorkbookError: If the file cannot be read, WORKBOOK_SHEET is ``None`` and it
+            has more than one sheet, the named sheet is missing, a required column is
+            missing, or its MTH_YR column names a month other than ``period``.
+    """
     try:
-        # sheet_name=0 reads the single worksheet regardless of its name.
-        df = pd.read_excel(path, sheet_name=0)
-    except Exception:
-        logging.exception("Failed to read workbook: %s (period=%s)", path, period)
-        return pd.DataFrame()
+        with pd.ExcelFile(path) as book:
+            sheets = [str(s) for s in book.sheet_names]
+            if WORKBOOK_SHEET is None and len(sheets) != 1:
+                raise WorkbookError(
+                    f"{path.name} has {len(sheets)} sheets ({', '.join(sheets)}); set "
+                    "WORKBOOK_SHEET to the one with the ridership."
+                )
+            sheet = sheets[0] if WORKBOOK_SHEET is None else WORKBOOK_SHEET
+            if sheet not in sheets:
+                raise WorkbookError(
+                    f"{path.name} has no sheet {sheet!r} (it has {', '.join(sheets)})."
+                )
+            df = book.parse(sheet)
+    except WorkbookError:
+        raise
+    except Exception as exc:  # any read failure stops the run the same way
+        raise WorkbookError(f"{path.name} ({period}) could not be read: {exc}") from exc
 
     df = normalise_columns(df)
 
     missing = [c for c in REQUIRED_COLS if c not in df.columns]
     if missing:
-        logging.warning(
-            "Workbook missing required columns (period=%s file=%s): %s",
-            period,
-            path.name,
-            ", ".join(missing),
+        raise WorkbookError(
+            f"{path.name} ({period}) lacks required column(s): {', '.join(missing)}."
         )
-        return pd.DataFrame()
 
-    out = df.copy()
+    if "MTH_YR" in df.columns:
+        named, unread = mth_yr_periods(df["MTH_YR"])
+        if named - {period}:
+            raise WorkbookError(
+                f"{path.name}: its name says {period} but its MTH_YR column says "
+                f"{', '.join(sorted(named, key=parse_month))}. Rename the file or check its "
+                "contents."
+            )
+        if unread:
+            logging.warning(
+                "%s: MTH_YR value(s) %s name no month; the month check used the filename only.",
+                path.name,
+                ", ".join(repr(v) for v in unread[:3]),
+            )
+
+    blank_route = df["ROUTE_NAME"].isna() | df["ROUTE_NAME"].astype(str).str.strip().eq("")
+    if blank_route.any():
+        logging.warning(
+            "%s: dropped %d row(s) with a blank ROUTE_NAME (totals or notes rows?).",
+            path.name,
+            int(blank_route.sum()),
+        )
+    out = df[~blank_route].copy()
     out["ROUTE_NAME"] = out["ROUTE_NAME"].apply(normalise_route)
     out["SERVICE_PERIOD"] = out["SERVICE_PERIOD"].apply(normalise_service_period)
     # Converted after normalise_columns so a "Mth Board" header is caught too;
     # text such as "1,234" becomes a number and anything unparseable is blank.
-    for col in ("MTH_BOARD", "DAYS"):
+    for col in ("MTH_BOARD", "DAYS", *(c for c in OPTIONAL_COLS if c in out.columns)):
         out[col] = out[col].map(safe_float).astype(float)
 
     out["period"] = period
@@ -428,11 +719,14 @@ def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
 def load_raw(workbooks: dict[str, Path], periods: list[str]) -> pd.DataFrame:
     """Load all months in `periods`, filtered to configured service periods.
 
-    Every route is retained (not just ROUTES) so the systemwide comparison can
-    be derived from the same read; the route subset is filtered downstream.
+    Every route is retained (not just ROUTES) for the all-route tables and the
+    systemwide comparison; the route subset is filtered downstream. Each of
+    :data:`OPTIONAL_COLS` is always present, blank for the months whose workbook
+    lacks it, after one warning per column naming those months.
     """
     frames: list[pd.DataFrame] = []
     sp_set = set(SERVICE_PERIODS)
+    lacking: dict[str, list[str]] = {}
 
     for period in periods:
         path = workbooks.get(period)
@@ -441,16 +735,32 @@ def load_raw(workbooks: dict[str, Path], periods: list[str]) -> pd.DataFrame:
         df = read_month_workbook(period, path)
         if df.empty:
             continue
+        for col in OPTIONAL_COLS:
+            if col not in df.columns:
+                lacking.setdefault(col, []).append(period)
 
         df = df[df["SERVICE_PERIOD"].isin(sp_set)].copy()
 
         frames.append(df)
         logging.info("Loaded %s: %d rows kept", period, len(df))
 
-    if not frames:
-        return pd.DataFrame(columns=[*REQUIRED_COLS, "period", "period_dt"])
+    for col, months in lacking.items():
+        logging.warning(
+            "%s is missing from %d workbook(s) (%s); the all-route columns built from it "
+            "are blank for those months.",
+            col,
+            len(months),
+            ", ".join(months[:6]) + (", ..." if len(months) > 6 else ""),
+        )
 
-    return pd.concat(frames, ignore_index=True)
+    if not frames:
+        return pd.DataFrame(columns=[*REQUIRED_COLS, *OPTIONAL_COLS, "period", "period_dt"])
+
+    raw = pd.concat(frames, ignore_index=True)
+    for col in OPTIONAL_COLS:
+        if col not in raw.columns:
+            raw[col] = float("nan")
+    return raw
 
 
 def load_service_change_dates(
@@ -542,9 +852,9 @@ def aggregate_entries(raw: pd.DataFrame) -> pd.DataFrame:
 def entry_flags(board: Any, days: Any, missing_value_rows: Any) -> list[str]:
     """Return the data-quality flags for one aggregated entry (empty if clean).
 
-    Shared by :func:`flag_outages` and the systemwide baseline so both apply
-    the same rules. ntd_monthly_summary.py holds a copy, so both scripts flag
-    the same entries. Change the two together.
+    Shared by :func:`flag_outages`, :func:`flag_entries` and the systemwide
+    baseline, so the route tables, the all-route tables and the comparison line
+    leave out the same entries.
     """
     has_board = not pd.isna(board)
     has_days = not pd.isna(days)
@@ -569,16 +879,20 @@ def entry_flags(board: Any, days: Any, missing_value_rows: Any) -> list[str]:
 def aggregate_monthly_long(
     raw: pd.DataFrame,
     expected_months: list[datetime],
+    routes: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame, set[tuple[str, datetime, str]]]:
     """Aggregate raw rows to monthly-long and reindex to a full grid.
+
+    ``routes`` are the grid's routes; ``None`` uses ROUTES.
 
     Returns:
         monthly_long: one row per (route, period_dt, service_period)
         observed_keys: set of (route, period_dt, service_period) observed in raw aggregates
     """
+    routes = list(ROUTES if routes is None else routes)
     if raw.empty:
         idx = pd.MultiIndex.from_product(
-            [ROUTES, expected_months, SERVICE_PERIODS],
+            [routes, expected_months, SERVICE_PERIODS],
             names=["route", "period_dt", "service_period"],
         )
         monthly_long = idx.to_frame(index=False)
@@ -597,7 +911,7 @@ def aggregate_monthly_long(
     )
 
     idx = pd.MultiIndex.from_product(
-        [ROUTES, expected_months, SERVICE_PERIODS],
+        [routes, expected_months, SERVICE_PERIODS],
         names=["route", "period_dt", "service_period"],
     )
     monthly_long = (
@@ -864,7 +1178,7 @@ def to_wide(monthly_long: pd.DataFrame) -> pd.DataFrame:
 
 
 def weekday_holiday_counts(holidays: list[datetime]) -> dict[str, int]:
-    """Count weekday holidays per ``Mon-YYYY`` month (matches ntd_monthly_summary).
+    """Count weekday holidays per ``Mon-YYYY`` month.
 
     Holidays falling on a Saturday or Sunday are ignored, since the adjustment
     only applies to the weekday service-day denominator.
@@ -949,7 +1263,7 @@ def rolling_mean_yoy(yoy: pd.Series) -> pd.Series:
 def month_service_days(days: pd.Series) -> float:
     """The month's service days for one service period: the most common ``DAYS``.
 
-    Matches ``summarize_service_days`` in ntd_monthly_summary.py. The most
+    Also used by :func:`summarize_service_days`. The most
     frequently reported count ignores routes with partial-month service, and a
     tie goes to the larger (full-month) count rather than to whichever route
     happens to be listed first.
@@ -979,8 +1293,7 @@ def find_reporting_gaps(entries: pd.DataFrame) -> pd.DataFrame:
     ``entries`` is the output of :func:`aggregate_entries`. A route with entries
     for a service period in earlier and later months but none in a month between
     them is missing that month; a route that started or ended is not. Only months
-    with at least one entry are checked. ntd_monthly_summary.py holds a copy, so
-    both scripts find the same gaps. Change the two together.
+    with at least one entry are checked.
 
     Returns:
         One row per gap: ``route``, ``service_period`` and ``period_dt``.
@@ -1035,16 +1348,14 @@ def compute_systemwide_perday_by_sp(
         entries = pd.concat([entries, fixes], ignore_index=True).drop_duplicates(keys, keep="last")
     for col in ("mth_board", "days"):
         entries[col] = pd.to_numeric(entries[col], errors="coerce")
-    if SYSTEMWIDE_EXCLUDE_ROUTES_REGEX.strip():
-        pat = re.compile(SYSTEMWIDE_EXCLUDE_ROUTES_REGEX, re.IGNORECASE)
-        excluded = entries["route"].astype(str).str.fullmatch(pat)
-        if excluded.any():
-            logging.info(
-                "Systemwide guard excluded %d row(s) for routes: %s",
-                int(excluded.sum()),
-                ", ".join(sorted(entries.loc[excluded, "route"].astype(str).unique())),
-            )
-        entries = entries[~excluded]
+    excluded = excluded_from_systemwide(entries["route"])
+    if excluded.any():
+        logging.info(
+            "Systemwide guard excluded %d row(s) for routes: %s",
+            int(excluded.sum()),
+            ", ".join(sorted(entries.loc[excluded, "route"].astype(str).unique())),
+        )
+    entries = entries[~excluded]
     if entries.empty:
         return {}
 
@@ -1161,6 +1472,637 @@ def compute_route_change(
     out.insert(0, "route", route)
     out.insert(2, "period", out["period_dt"].apply(format_month))
     return out
+
+
+# =============================================================================
+# ALL-ROUTE TABLES
+# =============================================================================
+
+
+def safe_div(
+    numerator: float | int,
+    denominator: float | int,
+    precision: int = 1,
+) -> float | None:
+    """Divide with protective zero handling."""
+    try:
+        # NumPy scalars divide by zero without raising ZeroDivisionError
+        # (they warn and yield nan/inf), so guard the denominator explicitly.
+        if pd.isna(numerator) or pd.isna(denominator) or denominator == 0:
+            return None
+        result = round(numerator / denominator, precision)
+    except (ZeroDivisionError, TypeError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def safe_div_vec(a: pd.Series, b: pd.Series, precision: int = 1) -> pd.Series:
+    """Vectorised safe_div for Series."""
+    result = a.astype(float) / b.astype(float)
+    result = result.replace([float("inf"), float("-inf")], float("nan"))
+    return result.round(precision)
+
+
+def calculate_derived_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Append trip- and mileage-based indicators to *df*."""
+    df = df.copy()
+    df["TOTAL_TRIPS"] = df["ASCH_TRIPS"] * df["DAYS"]
+    df["BOARDS_PER_HOUR"] = safe_div_vec(df["MTH_BOARD"], df["MTH_REV_HOURS"])
+    df["MTH_REV_MILES"] = df["REV_MILES"] * df["DAYS"]
+    df["PASSENGERS_PER_TRIP"] = safe_div_vec(df["MTH_BOARD"], df["TOTAL_TRIPS"])
+    df["PASSENGERS_PER_MILE"] = safe_div_vec(df["MTH_BOARD"], df["MTH_REV_MILES"], 3)
+
+    df["TOTAL_TRIPS"] = df["TOTAL_TRIPS"].round(1)
+    df["BOARDS_PER_HOUR"] = df["BOARDS_PER_HOUR"].round(1)
+    df["PASSENGERS_PER_TRIP"] = df["PASSENGERS_PER_TRIP"].round(1)
+    df["PASSENGERS_PER_MILE"] = df["PASSENGERS_PER_MILE"].round(3)
+    return df
+
+
+def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
+    """List the flagged route-month-service period entries, one row per flag.
+
+    Rows are summed to entries with :func:`aggregate_entries` and checked with
+    :func:`entry_flags`. Months a route skipped between months it reported
+    (:func:`find_reporting_gaps`) are added as ``missing_service_period`` with
+    blank values. ``mth_board`` and ``days`` are the entry's sums. Rows are
+    sorted by route, month and service period.
+    """
+    if all_data.empty:
+        return pd.DataFrame(columns=FLAG_COLUMNS)
+    entries = aggregate_entries(all_data)
+    rows = [
+        {
+            "route": route,
+            "period_dt": period_dt,
+            "service_period": service_period,
+            "flag": flag,
+            "mth_board": board,
+            "days": days,
+        }
+        for route, period_dt, service_period, board, days, missing_rows in zip(
+            entries["route"],
+            entries["period_dt"],
+            entries["service_period"],
+            entries["mth_board"],
+            entries["days"],
+            entries["missing_value_rows"],
+        )
+        for flag in entry_flags(board, days, missing_rows)
+    ]
+    gaps = find_reporting_gaps(entries)
+    rows += [
+        {
+            "route": route,
+            "period_dt": period_dt,
+            "service_period": service_period,
+            "flag": MISSING_FLAG,
+            "mth_board": float("nan"),
+            "days": float("nan"),
+        }
+        for route, service_period, period_dt in zip(
+            gaps["route"], gaps["service_period"], gaps["period_dt"]
+        )
+    ]
+    if not rows:
+        return pd.DataFrame(columns=FLAG_COLUMNS)
+    flags = pd.DataFrame(rows).sort_values(
+        ["route", "period_dt", "service_period"], kind="stable", ignore_index=True
+    )
+    flags["period"] = flags["period_dt"].map(format_month)
+    return flags[FLAG_COLUMNS]
+
+
+def mark_flagged_rows(all_data: pd.DataFrame, flags: pd.DataFrame) -> pd.DataFrame:
+    """Add a DATA_FLAGS column: the row's entry flags joined by ", ", blank if clean.
+
+    Every row of a flagged entry is marked, because the summaries leave out the
+    whole entry, as the route tables' YoY math does.
+    """
+    if flags.empty:
+        return all_data.assign(**{DATA_FLAGS_COLUMN: ""})
+    keys = ["ROUTE_NAME", "period", "SERVICE_PERIOD"]
+    joined = (
+        flags.groupby(["route", "period", "service_period"], sort=False)["flag"]
+        .agg(", ".join)
+        .rename(DATA_FLAGS_COLUMN)
+        .rename_axis(keys)
+        .reset_index()
+    )
+    out = all_data.merge(joined, on=keys, how="left", validate="many_to_one")
+    out[DATA_FLAGS_COLUMN] = out[DATA_FLAGS_COLUMN].fillna("")
+    return out
+
+
+def is_no_service(flags: pd.DataFrame) -> pd.Series:
+    """Mark flag rows whose entry has zero DAYS and no boardings (no service).
+
+    The systemwide comparison leaves these entries out without a warning, since
+    they usually mean the route did not run that day type.
+    """
+    return flags["days"].eq(0) & flags["mth_board"].fillna(0).eq(0)
+
+
+def count_flagged_entries(flags: pd.DataFrame, periods: Iterable[str]) -> tuple[int, int]:
+    """Count the flagged entries in *periods*, other than no-service entries.
+
+    Returns:
+        The entries left out of the summaries, and the entries missing between
+        months the route reported (``missing_service_period``).
+    """
+    if flags.empty:
+        return 0, 0
+    keys = ["route", "period", "service_period"]
+    in_periods = flags[flags["period"].isin(set(periods)) & ~is_no_service(flags)]
+    missing = in_periods["flag"].eq(MISSING_FLAG)
+    left_out = len(in_periods.loc[~missing, keys].drop_duplicates())
+    return left_out, len(in_periods.loc[missing, keys].drop_duplicates())
+
+
+def log_flags(flags: pd.DataFrame) -> None:
+    """Log the flagged entries, one warning per flag.
+
+    No-service entries (see :func:`is_no_service`) are counted in one INFO line.
+    """
+    if flags.empty:
+        logging.info("No data-quality flags in the all-route tables.")
+        return
+    keys = ["route", "period", "service_period"]
+    no_service = is_no_service(flags)
+    idle = len(flags.loc[no_service, keys].drop_duplicates())
+    if idle:
+        logging.info(
+            "No-service entries (zero DAYS, no boardings) left out of the summaries: %d.", idle
+        )
+    problems = flags[~no_service]
+    for flag, grp in problems.groupby("flag", sort=False):
+        listed = [" ".join(map(str, key)) for key in grp[keys].itertuples(index=False)]
+        more = len(listed) - MAX_LOGGED_ENTRIES
+        what = (
+            "absent between months the route reported"
+            if flag == MISSING_FLAG
+            else "left out of the summaries"
+        )
+        logging.warning(
+            "%s entries %s: %d (%s%s).",
+            flag,
+            what,
+            len(listed),
+            "; ".join(listed[:MAX_LOGGED_ENTRIES]),
+            f"; and {more} more" if more > 0 else "",
+        )
+    if not problems.empty:
+        logging.warning("Each flagged entry's boardings and days are in %s.", FLAGS_FILENAME)
+
+
+def route_level_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Create a per-route performance table.
+
+    Sums skip blanks, and a column with no values for a route stays blank rather
+    than 0 (e.g. MTH_REV_HOURS when no workbook has it).
+    """
+    sum_cols = [
+        "MTH_BOARD",
+        "DAYS",
+        "MTH_REV_HOURS",
+        "MTH_PASS_MILES",
+        "MTH_REV_MILES",
+        "TOTAL_TRIPS",
+    ]
+    totals = df.groupby("ROUTE_NAME")[sum_cols].sum(min_count=1).reset_index()
+
+    totals["BOARDS_PER_HOUR"] = safe_div_vec(totals["MTH_BOARD"], totals["MTH_REV_HOURS"])
+    totals["PASSENGERS_PER_TRIP"] = safe_div_vec(totals["MTH_BOARD"], totals["TOTAL_TRIPS"])
+    totals["PASSENGERS_PER_MILE"] = safe_div_vec(totals["MTH_BOARD"], totals["MTH_REV_MILES"], 3)
+    totals["DAILY_AVG"] = safe_div_vec(totals["MTH_BOARD"], totals["DAYS"])
+
+    return totals.sort_values("ROUTE_NAME", ignore_index=True)
+
+
+def with_weekday_ex_holiday_columns(
+    weekday_summary: pd.DataFrame,
+    weekday_df: pd.DataFrame,
+    holiday_counts: dict[str, int],
+) -> pd.DataFrame:
+    """Append holiday-free weekday columns to a weekday route summary.
+
+    *weekday_summary* is the output of :func:`route_level_summary` for the
+    weekday subset; *weekday_df* is that same subset (filtered to
+    ``SERVICE_PERIOD == "Weekday"``). Adds two columns:
+
+    * ``DAYS_EX_HOLIDAYS`` — weekday service days minus the weekday holidays that
+      fell in the months each route operated.
+    * ``DAILY_AVG_EX_HOLIDAYS`` — boardings over those holiday-free days.
+
+    The summary is returned unchanged when no weekday holiday falls inside the
+    covered months, so the extra columns appear only when they carry information.
+    """
+    if weekday_df.empty or not holiday_counts:
+        return weekday_summary
+
+    # Holidays removed per route: sum over each route's distinct service months.
+    removed = (
+        weekday_df.drop_duplicates(["ROUTE_NAME", "period"])
+        .assign(_hol=lambda d: d["period"].map(holiday_counts).fillna(0).astype(float))
+        .groupby("ROUTE_NAME")["_hol"]
+        .sum()
+    )
+    if removed.sum() == 0:
+        return weekday_summary
+
+    out = weekday_summary.merge(
+        removed.rename("_removed").reset_index(), on="ROUTE_NAME", how="left"
+    )
+    out["_removed"] = out["_removed"].fillna(0)
+    out["DAYS_EX_HOLIDAYS"] = (out["DAYS"] - out["_removed"]).clip(lower=0)
+    out["DAILY_AVG_EX_HOLIDAYS"] = safe_div_vec(out["MTH_BOARD"], out["DAYS_EX_HOLIDAYS"])
+    return out.drop(columns="_removed")
+
+
+def write_route_summaries(
+    data: pd.DataFrame, out_dir: Path, holiday_counts: dict[str, int]
+) -> None:
+    """Write RouteLevelSummary_{Combined,Weekday,Saturday,Sunday}.xlsx into *out_dir*.
+
+    The weekday file also gets the holiday-free columns of
+    :func:`with_weekday_ex_holiday_columns`.
+    """
+    subsets = {"Combined": data} | {
+        sp: data[data["SERVICE_PERIOD"] == sp] for sp in ("Weekday", "Saturday", "Sunday")
+    }
+    for label, subset in subsets.items():
+        out = route_level_summary(subset)
+        if label == "Weekday":
+            out = with_weekday_ex_holiday_columns(out, subset, holiday_counts)
+        with pd.ExcelWriter(out_dir / f"RouteLevelSummary_{label}.xlsx") as xw:
+            out.to_excel(xw, sheet_name=f"{label}_Route_Level", index=False)
+
+
+def excluded_from_systemwide(routes: pd.Series) -> pd.Series:
+    """Mark the routes SYSTEMWIDE_EXCLUDE_ROUTES_REGEX drops from systemwide figures."""
+    if not SYSTEMWIDE_EXCLUDE_ROUTES_REGEX.strip():
+        return pd.Series(False, index=routes.index)
+    pat = re.compile(SYSTEMWIDE_EXCLUDE_ROUTES_REGEX, re.IGNORECASE)
+    return routes.astype(str).str.fullmatch(pat).fillna(False).astype(bool)
+
+
+def summarize_service_days(
+    all_data: pd.DataFrame,
+    periods: Sequence[str],
+    holiday_counts: dict[str, int] | None = None,
+) -> pd.DataFrame:
+    """Build one systemwide row per month of reported service-day counts.
+
+    The Weekday/Saturday/Sunday columns hold :func:`month_service_days` of the
+    reported ``DAYS`` for that service period, the number of service days filed
+    for the month (0 when none). They are also the denominators of the
+    SYSTEMWIDE daily averages in :func:`build_monthly_timeseries`. ``Holidays``
+    is the number of weekday holidays configured for that month.
+    """
+    rows: list[dict[str, Any]] = []
+    for period in periods:
+        dfp = all_data[all_data["period"] == period]
+        row: dict[str, Any] = {"period": period}
+        for service_period in SERVICE_PERIODS:
+            days = dfp.loc[dfp["SERVICE_PERIOD"] == service_period, "DAYS"].dropna()
+            row[service_period] = int(month_service_days(days)) if not days.empty else 0
+        row["Holidays"] = int((holiday_counts or {}).get(period, 0))
+        rows.append(row)
+    return pd.DataFrame(rows, columns=pd.Index(["period", *SERVICE_PERIODS, "Holidays"]))
+
+
+_TIMESERIES_COLUMNS: Final[list[str]] = [
+    "period",
+    "route",
+    "total_ridership",
+    "weekday_avg",
+    "saturday_avg",
+    "sunday_avg",
+    "revenue_hours",
+    "trips",
+    "revenue_miles",
+    "pph",
+    "ppt",
+    "ppm",
+]
+
+
+def build_monthly_timeseries(all_data: pd.DataFrame, periods: Sequence[str]) -> pd.DataFrame:
+    """Convert the unflagged rows into the monthly time series used for decline flags.
+
+    The result has one row per (period, route) plus a *SYSTEMWIDE* row per
+    period, with the columns of :data:`_TIMESERIES_COLUMNS`.
+
+    SYSTEMWIDE leaves out the routes matching SYSTEMWIDE_EXCLUDE_ROUTES_REGEX. Its
+    daily averages divide each day type's total boardings by the month's service
+    days from :func:`summarize_service_days`. Summing ``DAYS`` across routes would
+    instead give boardings per route-day, because every route reports the same
+    calendar days.
+    """
+    # 1. Aggregate to (period, route, service_period)
+    group_cols = ["period", "ROUTE_NAME", "SERVICE_PERIOD"]
+    agg = all_data.groupby(group_cols, as_index=False).agg(
+        {
+            "MTH_BOARD": "sum",
+            "DAYS": "sum",
+            "MTH_REV_HOURS": "sum",
+            "TOTAL_TRIPS": "sum",
+            "MTH_REV_MILES": "sum",
+        }
+    )
+
+    def _sum_pair(dfsub: pd.DataFrame, daytype: str) -> tuple[float, float]:
+        row = dfsub.loc[dfsub["SERVICE_PERIOD"] == daytype]
+        if not row.empty:
+            return float(row["MTH_BOARD"].iloc[0]), float(row["DAYS"].iloc[0])
+        return 0.0, 0.0
+
+    rows: list[dict[str, Any]] = []
+    for (period, route), grp in agg.groupby(["period", "ROUTE_NAME"]):
+        tr = grp["MTH_BOARD"].sum()
+        hrs = grp["MTH_REV_HOURS"].sum()
+        trips = grp["TOTAL_TRIPS"].sum()
+        miles = grp["MTH_REV_MILES"].sum()
+
+        wd_b, wd_d = _sum_pair(grp, "Weekday")
+        sa_b, sa_d = _sum_pair(grp, "Saturday")
+        su_b, su_d = _sum_pair(grp, "Sunday")
+
+        rows.append(
+            {
+                "period": period,
+                "route": route,
+                "total_ridership": tr,
+                "weekday_avg": safe_div(wd_b, wd_d),
+                "saturday_avg": safe_div(sa_b, sa_d),
+                "sunday_avg": safe_div(su_b, su_d),
+                "revenue_hours": hrs,
+                "trips": trips,
+                "revenue_miles": miles,
+                "pph": safe_div(tr, hrs),
+                "ppt": safe_div(tr, trips),
+                "ppm": safe_div(tr, miles, 3),
+            }
+        )
+
+    df_time = pd.DataFrame(rows, columns=pd.Index(_TIMESERIES_COLUMNS))
+
+    # 2. Add systemwide rows
+    sys_data = all_data[~excluded_from_systemwide(all_data["ROUTE_NAME"])]
+    sys_agg = agg[~excluded_from_systemwide(agg["ROUTE_NAME"])]
+    sys_time = df_time[~excluded_from_systemwide(df_time["route"])]
+    service_days = summarize_service_days(sys_data, periods).set_index("period").to_dict("index")
+    sys_rows: list[dict[str, Any]] = []
+    for period in periods:
+        dfp = sys_time[sys_time["period"] == period]
+        tr = dfp["total_ridership"].sum()
+        hrs = dfp["revenue_hours"].sum()
+        trips = dfp["trips"].sum()
+        miles = dfp["revenue_miles"].sum()
+        days = service_days[period]
+
+        in_period = sys_agg["period"] == period
+        sys_rows.append(
+            {
+                "period": period,
+                "route": "SYSTEMWIDE",
+                "total_ridership": tr,
+                **{
+                    f"{sp.lower()}_avg": safe_div(
+                        sys_agg.loc[
+                            in_period & (sys_agg["SERVICE_PERIOD"] == sp), "MTH_BOARD"
+                        ].sum(),
+                        days[sp],
+                    )
+                    for sp in ("Weekday", "Saturday", "Sunday")
+                },
+                "revenue_hours": hrs,
+                "trips": trips,
+                "revenue_miles": miles,
+                "pph": safe_div(tr, hrs),
+                "ppt": safe_div(tr, trips),
+                "ppm": safe_div(tr, miles, 3),
+            }
+        )
+
+    return pd.concat([df_time, pd.DataFrame(sys_rows)], ignore_index=True)
+
+
+def _is_excluded(period: str, route: str, exclusions: Mapping[str, str | frozenset[str]]) -> bool:
+    """Return True if (*period*, *route*) is in EXCLUDE_FROM_DECLINE_FLAGS."""
+    spec = exclusions.get(period)
+    if spec is None:  # period not excluded
+        return False
+    if spec == "*":  # whole system excluded
+        return True
+    return route in spec  # route-specific exclusion
+
+
+def detect_negative_trends(
+    df_time: pd.DataFrame,
+    timeline: Sequence[str],
+    exclusions: Mapping[str, str | frozenset[str]],
+) -> pd.DataFrame:
+    """Flag routes whose latest month fell below their trailing baseline.
+
+    ``timeline`` is every month from the first to the last with data, so a
+    missing month is a gap rather than compressed time. The baseline is the
+    DECLINE_BASELINE_MONTHS before the latest month (see the CONFIGURATION
+    notes). ``exclusions`` is the parsed EXCLUDE_FROM_DECLINE_FLAGS.
+
+    Returns one row per flagged route and metric.
+    """
+    window = DECLINE_BASELINE_MONTHS
+    flags: list[dict[str, Any]] = []
+
+    metrics = ["weekday_avg", "pph", "ppt", "ppm"]
+    periods = list(timeline)
+
+    for route, grp in df_time.groupby("route"):
+        grp = grp.set_index("period").reindex(periods)  # align to master timeline
+        excl_mask = pd.Series(
+            [_is_excluded(p, str(route), exclusions) for p in periods], index=grp.index
+        )
+
+        for metric in metrics:
+            vals = pd.to_numeric(grp[metric], errors="coerce").mask(excl_mask)
+
+            if vals.notna().sum() < window + 1:
+                continue  # not enough data overall
+
+            latest = vals.iloc[-1]
+            prev = vals.iloc[-2]
+
+            # Rolling baseline excludes latest month
+            baseline_window = vals.iloc[-(window + 1) : -1]
+            valid_fraction = baseline_window.notna().mean()
+
+            if pd.isna(latest) or valid_fraction < DECLINE_MIN_COVERAGE:
+                continue  # insufficient baseline
+
+            baseline_mean = baseline_window.mean(skipna=True)
+            pct_change = 100 * (latest - baseline_mean) / baseline_mean
+
+            # Optionally require previous month below baseline too
+            prev_ok = not DECLINE_REQUIRE_TWO_MONTHS or (not pd.isna(prev) and prev < baseline_mean)
+
+            if pct_change <= -DECLINE_THRESHOLD_PCT and prev_ok:
+                flags.append(
+                    {
+                        "route": route,
+                        "metric": metric,
+                        "latest_value": latest,
+                        "baseline_mean": baseline_mean,
+                        "pct_change": pct_change,
+                        "window_months": int(baseline_window.notna().sum()),
+                    }
+                )
+
+    return pd.DataFrame(flags)
+
+
+def write_trend_log(df_flags: pd.DataFrame, output_dir: Path) -> Path:
+    """Write a plain-text summary of flagged routes. Return the file path."""
+    out_path = output_dir / "NegativeTrendFlags.txt"
+
+    if df_flags.empty:
+        logging.info("No negative trends detected.")
+        # create/overwrite an empty file to avoid downstream errors
+        out_path.write_text("# No negative trends detected.\n", encoding="utf-8")
+        return out_path
+
+    lines: list[str] = []
+    header = (
+        f"# Routes flagged for negative trends\n# Generated {datetime.now():%Y-%m-%d %H:%M}\n\n"
+    )
+    lines.append(header)
+
+    for route, grp in df_flags.groupby("route"):
+        lines.append(f"Route {route}:")
+        for _, row in grp.iterrows():
+            lines.append(
+                f"  • {row['metric']} ↓ {abs(row['pct_change']):.1f}% "
+                f"(latest = {row['latest_value']:.1f}, "
+                f"baseline = {row['baseline_mean']:.1f})"
+            )
+        lines.append("")  # blank line between routes
+
+    out_path.write_text("\n".join(lines), encoding="utf-8")
+    logging.info("Trend log written → %s", out_path)
+    return out_path
+
+
+def slice_for_window(df: pd.DataFrame, window: TimeWindow) -> pd.DataFrame:
+    """Return rows in *df* whose month-start date falls inside *window*."""
+    if "period_dt" not in df.columns:
+        df = df.assign(period_dt=pd.to_datetime(df["period"].map(parse_month), errors="coerce"))
+    mask = (df["period_dt"] >= window.start) & (df["period_dt"] <= window.end)
+    return df.loc[mask].copy()
+
+
+def export_time_window(
+    tw: TimeWindow,
+    all_data: pd.DataFrame,
+    outage_flags: pd.DataFrame,
+    holiday_counts: dict[str, int],
+) -> None:
+    """Write one TIME_WINDOWS folder: the span's detailed CSV and route summaries."""
+    subset = slice_for_window(all_data, tw)
+    if subset.empty:
+        logging.info(
+            "%s: no rows inside %s → %s",
+            tw.label,
+            tw.start.strftime("%Y-%m-%d"),
+            tw.end.strftime("%Y-%m-%d"),
+        )
+        return
+
+    w_dir = OUTPUT_ROOT / tw.label
+    w_dir.mkdir(parents=True, exist_ok=True)
+    expected = (tw.end.year - tw.start.year) * 12 + tw.end.month - tw.start.month + 1
+    available = subset["period"].nunique()
+    if available < expected:
+        logging.warning("%s is partial: %d of %d months available.", tw.label, available, expected)
+
+    # Raw slice, flagged rows included.
+    detail_name = f"detailed_{tw.label}_for_plotting.csv"
+    subset.drop(columns="period_dt").to_csv(w_dir / detail_name, index=False)
+    left_out, missing = count_flagged_entries(outage_flags, subset["period"].unique())
+    if left_out:
+        logging.warning(
+            "%s: flagged entries left out of the summaries: %d; see %s in %s.",
+            tw.label,
+            left_out,
+            DATA_FLAGS_COLUMN,
+            detail_name,
+        )
+    if missing:
+        logging.warning(
+            "%s: entries absent between months the route reported: %d; those routes' "
+            "totals understate the window. See %s.",
+            tw.label,
+            missing,
+            FLAGS_FILENAME,
+        )
+
+    write_route_summaries(subset[subset[DATA_FLAGS_COLUMN] == ""], w_dir, holiday_counts)
+    logging.info("%s: %d rows → %s", tw.label, len(subset), w_dir)
+
+
+def export_all_routes(
+    raw_all: pd.DataFrame,
+    periods: Sequence[str],
+    holiday_counts: dict[str, int],
+    windows: Sequence[TimeWindow],
+    exclusions: Mapping[str, str | frozenset[str]],
+) -> pd.DataFrame | None:
+    """Write the all-route tables into OUTPUT_ROOT (see the module docstring).
+
+    Flagged entries stay in the detailed outputs, named in DATA_FLAGS, and are
+    left out of the route summaries, the decline flags and the service-day counts.
+    Manual fixes from PROMPT_FOR_FIXES do not reach these tables.
+
+    Returns:
+        The service-day counts of :func:`summarize_service_days` for the run log,
+        or ``None`` when there were no rows to summarize.
+    """
+    if raw_all.empty:
+        logging.warning("No workbook rows to summarize; the all-route tables were not written.")
+        return None
+
+    all_data = calculate_derived_columns(raw_all)
+    outage_flags = flag_entries(all_data)
+    outage_flags.to_csv(OUTPUT_ROOT / FLAGS_FILENAME, index=False)
+    log_flags(outage_flags)
+    all_data = mark_flagged_rows(all_data, outage_flags)
+    summary_data = all_data[all_data[DATA_FLAGS_COLUMN] == ""]
+
+    present = [p for p in periods if p in set(all_data["period"])]
+    detailed = all_data.drop(columns="period_dt")
+    detailed.to_csv(OUTPUT_ROOT / "DetailedAllPeriods_for_plotting.csv", index=False)
+    with pd.ExcelWriter(OUTPUT_ROOT / "MonthlySheets.xlsx") as xw:
+        for period in present:
+            detailed[detailed["period"] == period].to_excel(xw, sheet_name=period, index=False)
+    logging.info("Detailed CSV and monthly workbook exported.")
+
+    if summary_data.empty:
+        logging.warning(
+            "Every entry is flagged (see %s); no route summaries or decline flags were written.",
+            FLAGS_FILENAME,
+        )
+    else:
+        write_route_summaries(summary_data, OUTPUT_ROOT, holiday_counts)
+        logging.info("Route-level summaries exported.")
+        timeline = [
+            format_month(m) for m in month_range(parse_month(present[0]), parse_month(present[-1]))
+        ]
+        ts = build_monthly_timeseries(summary_data, present)
+        write_trend_log(detect_negative_trends(ts, timeline, exclusions), OUTPUT_ROOT)
+
+    for tw in windows:
+        export_time_window(tw, all_data, outage_flags, holiday_counts)
+
+    return summarize_service_days(summary_data, present, holiday_counts)
 
 
 # =============================================================================
@@ -1446,8 +2388,47 @@ def resolve_source_file() -> Path | None:
         return None
 
 
-def write_run_log(output_dir: Path) -> bool:
+def run_details(
+    scan: WorkbookScan,
+    periods: Sequence[str],
+    routes: Sequence[str],
+    holidays: Sequence[datetime],
+    service_days: pd.DataFrame | None,
+) -> list[str]:
+    """Run-log lines naming what this run read, for checking against another source."""
+    rule = "-" * 72
+    lines = [rule, "WORKBOOKS READ", rule]
+    lines += [f"{period}: {scan.workbooks[period]}" for period in periods]
+    if scan.skipped:
+        lines += ["", "Skipped (no month and year in the name):"]
+        lines += [f"  {path}" for path in scan.skipped]
+    lines += [
+        "",
+        rule,
+        "RESOLVED LISTS",
+        rule,
+        f"Routes with their own folder ({len(routes)}): {', '.join(routes) or '(none)'}",
+        f"Holidays ({len(holidays)}): "
+        + (", ".join(d.strftime("%Y-%m-%d") for d in holidays) or "(none)"),
+    ]
+    if service_days is not None and not service_days.empty:
+        lines += [
+            "",
+            rule,
+            "SERVICE-DAY COUNTS PER MONTH",
+            rule,
+            "Weekday/Saturday/Sunday = most commonly reported DAYS per month, unflagged rows.",
+            "Holidays = holidays falling on a weekday in the month.",
+            "",
+            service_days.to_string(index=False),
+        ]
+    return lines
+
+
+def write_run_log(output_dir: Path, details: Sequence[str] = ()) -> bool:
     """Write a run log of the configuration block into *output_dir*.
+
+    ``details`` (see :func:`run_details`) are appended after the block.
 
     Returns:
         ``True`` if the log was written successfully, ``False`` otherwise.
@@ -1478,6 +2459,7 @@ def write_run_log(output_dir: Path) -> bool:
         "CONFIGURATION (verbatim from source)",
         "-" * 72,
         config_text,
+        *details,
         "=" * 72,
     ]
 
@@ -1490,17 +2472,79 @@ def write_run_log(output_dir: Path) -> bool:
         return False
 
 
+def export_routes(
+    routes: Sequence[str],
+    raw_all: pd.DataFrame,
+    expected_months: list[datetime],
+    available_months: set[datetime],
+    holiday_counts: dict[str, int],
+    change_dates: Sequence[datetime],
+) -> None:
+    """Write the route_<ROUTE>/ folders and OUTPUT_ROOT/_combined/ for *routes*."""
+    raw = raw_all[raw_all["ROUTE_NAME"].isin(set(routes))].copy()
+
+    monthly_long, observed_keys = aggregate_monthly_long(raw, expected_months, routes)
+    flags = flag_outages(monthly_long, expected_months, observed_keys, available_months)
+
+    monthly_long, fixed_keys = apply_manual_fixes(monthly_long, flags)
+
+    # Recompute flags after manual edits (so exports reflect final used values).
+    # Entries the user filled in count as observed, so they are not flagged
+    # missing again and excluded from the YoY math.
+    flags = flag_outages(
+        monthly_long, expected_months, observed_keys | fixed_keys, available_months
+    )
+
+    wide = to_wide(monthly_long)
+
+    # Percent-change analytics (per-day-average basis, per service period).
+    change_by_route: dict[str, pd.DataFrame] = {}
+    if EXPORT_CHANGE_CHARTS:
+        cleaned_long = clean_daily_avg(monthly_long, flags)
+        systemwide_by_sp: dict[str, pd.Series] | None = None
+        if INCLUDE_SYSTEMWIDE_COMPARISON:
+            is_fixed = [
+                key in fixed_keys
+                for key in zip(
+                    monthly_long["route"], monthly_long["period_dt"], monthly_long["service_period"]
+                )
+            ]
+            systemwide_by_sp = compute_systemwide_perday_by_sp(
+                raw_all, holiday_counts, monthly_long[is_fixed]
+            )
+        for route in routes:
+            change_by_route[route] = compute_route_change(
+                route, cleaned_long, systemwide_by_sp, expected_months, holiday_counts
+            )
+
+    for route in routes:
+        export_route(route, monthly_long, wide, flags, change_by_route.get(route), change_dates)
+
+    combined_dir = OUTPUT_ROOT / "_combined"
+    combined_dir.mkdir(parents=True, exist_ok=True)
+    monthly_long.to_csv(combined_dir / "all_routes_monthly_long.csv", index=False)
+    wide.to_csv(combined_dir / "all_routes_monthly_wide.csv", index=False)
+    flags.to_csv(combined_dir / "all_routes_outage_flags.csv", index=False)
+    if change_by_route:
+        pd.concat(change_by_route.values(), ignore_index=True).to_csv(
+            combined_dir / "all_routes_yoy_percent_change.csv", index=False
+        )
+    else:
+        (combined_dir / "all_routes_yoy_percent_change.csv").unlink(missing_ok=True)
+
+
 # =============================================================================
 # MAIN
 # =============================================================================
 
 
 def main() -> int:
-    """Run the end-to-end subset workflow.
+    """Run the end-to-end workflow.
 
     Returns:
-        Process exit code: 0 on success, 1 on failure, 2 if required
-        CONFIGURATION values are still placeholders.
+        Process exit code: 0 on success, 1 on failure (including a workbook the
+        run would have to guess about), 2 if a CONFIGURATION value is still a
+        placeholder or cannot be used.
     """
     logging.basicConfig(
         level=LOG_LEVEL,
@@ -1515,6 +2559,16 @@ def main() -> int:
             "File paths are still set to their defaults. Update DATA_ROOT and "
             "OUTPUT_ROOT in the CONFIGURATION section before running."
         )
+        return 2
+
+    try:
+        routes = resolve_routes()
+        holidays = resolve_holidays()
+        windows = parse_time_windows(TIME_WINDOWS)
+        exclusions = parse_decline_exclusions(EXCLUDE_FROM_DECLINE_FLAGS)
+        check_decline_settings()
+    except SettingsError as exc:
+        logging.error("Configuration error: %s", exc)
         return 2
 
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -1532,7 +2586,12 @@ def main() -> int:
         return 1
 
     logging.info("Discovering workbooks under %s", DATA_ROOT)
-    workbooks = discover_workbooks(DATA_ROOT)
+    try:
+        scan = discover_workbooks(DATA_ROOT)
+    except WorkbookError as exc:
+        logging.error("%s", exc)
+        return 1
+    workbooks = scan.workbooks
     if not workbooks:
         logging.warning("No workbooks matched '%s' under %s.", WORKBOOK_GLOB, DATA_ROOT)
     else:
@@ -1562,68 +2621,39 @@ def main() -> int:
     else:
         logging.info("Processing %d period(s): %s..%s", len(periods), start_label, end_label)
 
-    # Read every route once; the route subset and the systemwide comparison are
-    # both derived from this single read.
-    raw_all = load_raw(workbooks, periods)
-    raw = raw_all[raw_all["ROUTE_NAME"].isin(set(ROUTES))].copy()
+    # Read every route once; the all-route tables, the route subset and the
+    # systemwide comparison are all derived from this single read.
+    try:
+        raw_all = load_raw(workbooks, periods)
+    except WorkbookError as exc:
+        logging.error("%s", exc)
+        return 1
 
-    monthly_long, observed_keys = aggregate_monthly_long(raw, expected_months)
-    flags = flag_outages(monthly_long, expected_months, observed_keys, available_months)
-
-    monthly_long, fixed_keys = apply_manual_fixes(monthly_long, flags)
-
-    # Recompute flags after manual edits (so exports reflect final used values).
-    # Entries the user filled in count as observed, so they are not flagged
-    # missing again and excluded from the YoY math.
-    flags = flag_outages(
-        monthly_long, expected_months, observed_keys | fixed_keys, available_months
-    )
-
-    wide = to_wide(monthly_long)
-
-    # Percent-change analytics (per-day-average basis, per service period).
-    change_by_route: dict[str, pd.DataFrame] = {}
-    if EXPORT_CHANGE_CHARTS:
-        cleaned_long = clean_daily_avg(monthly_long, flags)
-        holiday_counts = weekday_holiday_counts(HOLIDAYS)
-        if holiday_counts:
-            logging.info(
-                "Weekday holidays removed from the day count for %d month(s); "
-                "their boardings stay in the total.",
-                len(holiday_counts),
-            )
-        systemwide_by_sp: dict[str, pd.Series] | None = None
-        if INCLUDE_SYSTEMWIDE_COMPARISON:
-            is_fixed = [
-                key in fixed_keys
-                for key in zip(
-                    monthly_long["route"], monthly_long["period_dt"], monthly_long["service_period"]
-                )
-            ]
-            systemwide_by_sp = compute_systemwide_perday_by_sp(
-                raw_all, holiday_counts, monthly_long[is_fixed]
-            )
-        for route in ROUTES:
-            change_by_route[route] = compute_route_change(
-                route, cleaned_long, systemwide_by_sp, expected_months, holiday_counts
-            )
-
-    for route in ROUTES:
-        export_route(route, monthly_long, wide, flags, change_by_route.get(route), change_dates)
-
-    combined_dir = OUTPUT_ROOT / "_combined"
-    combined_dir.mkdir(parents=True, exist_ok=True)
-    monthly_long.to_csv(combined_dir / "all_routes_monthly_long.csv", index=False)
-    wide.to_csv(combined_dir / "all_routes_monthly_wide.csv", index=False)
-    flags.to_csv(combined_dir / "all_routes_outage_flags.csv", index=False)
-    if change_by_route:
-        pd.concat(change_by_route.values(), ignore_index=True).to_csv(
-            combined_dir / "all_routes_yoy_percent_change.csv", index=False
+    holiday_counts = weekday_holiday_counts(holidays)
+    if holiday_counts:
+        logging.info(
+            "Weekday holidays removed from the weekday day count for %d month(s); "
+            "their boardings stay in the total.",
+            len(holiday_counts),
         )
-    else:
-        (combined_dir / "all_routes_yoy_percent_change.csv").unlink(missing_ok=True)
 
-    if not write_run_log(OUTPUT_ROOT) and REQUIRE_RUN_LOG:
+    service_days = export_all_routes(raw_all, periods, holiday_counts, windows, exclusions)
+    details = run_details(scan, periods, routes, holidays, service_days)
+
+    if not routes:
+        logging.info("ROUTES and ROUTES_FILE list no routes; no route folders were written.")
+    else:
+        unmatched = sorted(set(routes) - set(raw_all["ROUTE_NAME"]))
+        if unmatched:
+            logging.warning(
+                "Route(s) in ROUTES/ROUTES_FILE found in no workbook in range: %s",
+                ", ".join(unmatched),
+            )
+        export_routes(
+            routes, raw_all, expected_months, available_months, holiday_counts, change_dates
+        )
+
+    if not write_run_log(OUTPUT_ROOT, details) and REQUIRE_RUN_LOG:
         logging.error(
             "Run log could not be written. Set REQUIRE_RUN_LOG = False to "
             "suppress this error when a sidecar file is genuinely impossible."

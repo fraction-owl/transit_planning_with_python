@@ -1,4 +1,5 @@
 import logging
+from contextlib import ExitStack
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -916,7 +917,7 @@ def test_main_integration(fixture_df: pd.DataFrame, tmp_path: Path) -> None:
     with (
         patch.object(mod, "SERVICE_CHANGES_CSV", changes_csv),
         patch.object(mod, "draw_service_changes", wraps=mod.draw_service_changes) as draw,
-        patch.object(mod, "discover_workbooks", return_value=test_workbooks),
+        patch.object(mod, "discover_workbooks", return_value=mod.WorkbookScan(test_workbooks, [])),
         patch.object(mod, "START_MONTH", "Dec-2025"),
         patch.object(mod, "END_MONTH", "Feb-2026"),
         patch.object(mod, "ROUTES", ["101", "202"]),
@@ -954,3 +955,859 @@ def test_main_integration(fixture_df: pd.DataFrame, tmp_path: Path) -> None:
     assert (combined / "all_routes_monthly_long.csv").exists()
     assert (combined / "all_routes_monthly_wide.csv").exists()
     assert (combined / "all_routes_outage_flags.csv").exists()
+
+
+# ---------------------------------------------------------------------------
+# Workbook discovery and reading safeguards
+# ---------------------------------------------------------------------------
+
+
+def _write_sheet(path: Path, frame: pd.DataFrame, sheet: str = "Sheet1") -> Path:
+    frame.to_excel(path, sheet_name=sheet, index=False)
+    return path
+
+
+def _month_rows(**overrides: list[object]) -> pd.DataFrame:
+    rows: dict[str, list[object]] = {
+        "ROUTE_NAME": ["101"],
+        "SERVICE_PERIOD": ["Weekday"],
+        "MTH_BOARD": [1000],
+        "DAYS": [20],
+    }
+    rows.update(overrides)
+    return pd.DataFrame(rows)
+
+
+def test_discover_workbooks_skips_unparseable_names_and_lock_files(tmp_path: Path) -> None:
+    for name in ("ntd_2024_jan.xlsx", "Feb 2024.xlsx", "summary.xlsx", "~$ntd_2024_mar.xlsx"):
+        (tmp_path / name).write_bytes(b"")
+    scan = mod.discover_workbooks(tmp_path)
+    assert scan.workbooks == {
+        "Jan-2024": tmp_path / "ntd_2024_jan.xlsx",
+        "Feb-2024": tmp_path / "Feb 2024.xlsx",
+    }
+    assert scan.skipped == [tmp_path / "summary.xlsx"]
+
+
+def test_discover_workbooks_stops_when_two_files_name_one_month(tmp_path: Path) -> None:
+    for name in ("Ridership May 2024.xlsx", "Ridership May 2024 (revised).xlsx", "Jun 2024.xlsx"):
+        (tmp_path / name).write_bytes(b"")
+    with pytest.raises(mod.WorkbookError, match=r"May-2024: .*\(revised\)\.xlsx, .*May 2024\.xlsx"):
+        mod.discover_workbooks(tmp_path)
+
+
+def test_read_month_workbook_stops_on_several_sheets_unless_one_is_named(tmp_path: Path) -> None:
+    path = tmp_path / "Jan 2024.xlsx"
+    with pd.ExcelWriter(path) as xw:
+        _month_rows().to_excel(xw, sheet_name="Ridership", index=False)
+        pd.DataFrame({"note": ["x"]}).to_excel(xw, sheet_name="Notes", index=False)
+    with pytest.raises(mod.WorkbookError, match="2 sheets"):
+        mod.read_month_workbook("Jan-2024", path)
+    with patch.object(mod, "WORKBOOK_SHEET", "Ridership"):
+        assert mod.read_month_workbook("Jan-2024", path)["MTH_BOARD"].tolist() == [1000.0]
+    with (
+        patch.object(mod, "WORKBOOK_SHEET", "Data"),
+        pytest.raises(mod.WorkbookError, match="no sheet 'Data'"),
+    ):
+        mod.read_month_workbook("Jan-2024", path)
+
+
+def test_read_month_workbook_stops_on_missing_required_column(tmp_path: Path) -> None:
+    path = _write_sheet(tmp_path / "Jan 2024.xlsx", _month_rows().drop(columns="DAYS"))
+    with pytest.raises(mod.WorkbookError, match="lacks required column.*DAYS"):
+        mod.read_month_workbook("Jan-2024", path)
+
+
+def test_read_month_workbook_stops_on_unreadable_file(tmp_path: Path) -> None:
+    path = tmp_path / "Jan 2024.xlsx"
+    path.write_text("not a workbook")
+    with pytest.raises(mod.WorkbookError, match="could not be read"):
+        mod.read_month_workbook("Jan-2024", path)
+
+
+@pytest.mark.parametrize("mth_yr", ["February 2024", datetime(2024, 2, 1)])
+def test_read_month_workbook_stops_when_mth_yr_names_another_month(
+    tmp_path: Path, mth_yr: object
+) -> None:
+    path = _write_sheet(tmp_path / "Jan 2024.xlsx", _month_rows(MTH_YR=[mth_yr]))
+    with pytest.raises(mod.WorkbookError, match="name says Jan-2024 but its MTH_YR.*Feb-2024"):
+        mod.read_month_workbook("Jan-2024", path)
+
+
+def test_read_month_workbook_accepts_matching_and_warns_on_unread_mth_yr(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _write_sheet(tmp_path / "Jan 2024.xlsx", _month_rows(MTH_YR=["January 2024"]))
+    assert len(mod.read_month_workbook("Jan-2024", path)) == 1
+    path = _write_sheet(tmp_path / "Jan 2024.xlsx", _month_rows(MTH_YR=["01/2024"]))
+    with caplog.at_level(logging.WARNING):
+        assert len(mod.read_month_workbook("Jan-2024", path)) == 1
+    assert "'01/2024' name no month" in caplog.text
+
+
+def test_read_month_workbook_drops_blank_route_rows(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    rows = _month_rows(
+        ROUTE_NAME=[101, None, " "],
+        SERVICE_PERIOD=["Weekday"] * 3,
+        MTH_BOARD=[2200, 50, 0],
+        DAYS=[22] * 3,
+    )
+    path = _write_sheet(tmp_path / "Jul 2024.xlsx", rows)
+    with caplog.at_level(logging.WARNING):
+        df = mod.read_month_workbook("Jul-2024", path)
+    assert df["ROUTE_NAME"].tolist() == ["101"]
+    assert "dropped 2 row(s) with a blank ROUTE_NAME" in caplog.text
+
+
+def test_load_raw_blanks_optional_columns_a_workbook_lacks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    jan = _write_sheet(tmp_path / "Jan 2024.xlsx", _month_rows(MTH_REV_HOURS=["50"]))
+    feb = _write_sheet(tmp_path / "Feb 2024.xlsx", _month_rows())
+    with caplog.at_level(logging.WARNING):
+        raw = mod.load_raw({"Jan-2024": jan, "Feb-2024": feb}, ["Jan-2024", "Feb-2024"])
+    assert set(mod.OPTIONAL_COLS) <= set(raw.columns)
+    assert raw["MTH_REV_HOURS"].iloc[0] == 50.0
+    assert pd.isna(raw["MTH_REV_HOURS"].iloc[1])
+    assert "MTH_REV_HOURS is missing from 1 workbook(s) (Feb-2024)" in caplog.text
+    assert "ASCH_TRIPS is missing from 2 workbook(s) (Jan-2024, Feb-2024)" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# Settings: list files, routes, holidays, time windows, decline exclusions
+# ---------------------------------------------------------------------------
+
+
+def test_read_list_file_skips_comments_and_blank_lines(tmp_path: Path) -> None:
+    path = tmp_path / "routes.txt"
+    path.write_text("# trend routes\n101\n\n 202  # inline comment\n", encoding="utf-8")
+    assert mod.read_list_file(str(path), "ROUTES_FILE") == ["101", "202"]
+    assert mod.read_list_file(None, "ROUTES_FILE") == []
+    assert mod.read_list_file("  ", "ROUTES_FILE") == []
+
+
+def test_read_list_file_stops_on_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(mod.SettingsError, match="ROUTES_FILE .* cannot be read"):
+        mod.read_list_file(str(tmp_path / "missing.txt"), "ROUTES_FILE")
+
+
+def test_resolve_routes_unions_normalises_and_dedupes(tmp_path: Path) -> None:
+    path = tmp_path / "routes.txt"
+    path.write_text("202\n303.0\n101\n", encoding="utf-8")
+    with patch.object(mod, "ROUTES", ["101", " 202 "]), patch.object(mod, "ROUTES_FILE", str(path)):
+        assert mod.resolve_routes() == ["101", "202", "303"]
+
+
+def test_resolve_holidays_unions_and_counts_each_date_once(tmp_path: Path) -> None:
+    path = tmp_path / "holidays.txt"
+    path.write_text("# Optional additional Holiday dates\n2024-07-04\n2024-11-28\n", "utf-8")
+    with (
+        patch.object(mod, "HOLIDAYS", [datetime(2024, 7, 4)]),
+        patch.object(mod, "HOLIDAYS_FILE", str(path)),
+    ):
+        holidays = mod.resolve_holidays()
+    assert holidays == [datetime(2024, 7, 4), datetime(2024, 11, 28)]
+    assert mod.weekday_holiday_counts(holidays) == {"Jul-2024": 1, "Nov-2024": 1}
+
+
+def test_resolve_holidays_rejects_a_bad_date(tmp_path: Path) -> None:
+    path = tmp_path / "holidays.txt"
+    path.write_text("07/04/2024\n", encoding="utf-8")
+    with (
+        patch.object(mod, "HOLIDAYS_FILE", str(path)),
+        pytest.raises(mod.SettingsError, match="'07/04/2024'; use YYYY-MM-DD"),
+    ):
+        mod.resolve_holidays()
+
+
+def test_parse_time_windows_reads_whole_month_spans() -> None:
+    assert mod.parse_time_windows({"FY25": ("2024-07-01", "2025-06-30")}) == [
+        mod.TimeWindow("FY25", datetime(2024, 7, 1), datetime(2025, 6, 30))
+    ]
+
+
+@pytest.mark.parametrize(
+    "windows",
+    [
+        {"../FY25": ("2024-07-01", "2025-06-30")},
+        {"CON": ("2024-07-01", "2025-06-30")},
+        {"route_101": ("2024-07-01", "2025-06-30")},
+        {"FY25": ("2024-07-01", "2025-06-30"), "fy25": ("2024-07-01", "2025-06-30")},
+        {"FY25": ("2024-07-02", "2025-06-30")},
+        {"FY25": ("2024-07-01", "2025-06-29")},
+        {"FY25": ("2025-07-01", "2024-06-30")},
+        {"FY25": ("2024-07-01",)},
+        {"FY25": ("07/01/2024", "2025-06-30")},
+    ],
+)
+def test_parse_time_windows_rejects_unsafe_or_partial_windows(windows: dict) -> None:
+    with pytest.raises(mod.SettingsError):
+        mod.parse_time_windows(windows)
+
+
+def test_parse_decline_exclusions() -> None:
+    assert mod.parse_decline_exclusions({"Mar-2025": "*", "jun-2025": ["101", "202.0"]}) == {
+        "Mar-2025": "*",
+        "Jun-2025": frozenset({"101", "202"}),
+    }
+    for bad in ({"March 2025": "*"}, {"Mar-2025": "101"}, {"Mar-2025": []}):
+        with pytest.raises(mod.SettingsError):
+            mod.parse_decline_exclusions(bad)
+
+
+# ---------------------------------------------------------------------------
+# All-route tables: flags, derived columns, summaries
+# ---------------------------------------------------------------------------
+
+
+def _entry_rows(*rows: tuple[str, str, str, float | None, float | None]) -> pd.DataFrame:
+    frame = pd.DataFrame(
+        list(rows), columns=["ROUTE_NAME", "period", "SERVICE_PERIOD", "MTH_BOARD", "DAYS"]
+    ).astype({"MTH_BOARD": float, "DAYS": float})
+    frame["period_dt"] = [mod.parse_month(p) for p in frame["period"]]
+    return frame
+
+
+def _flag_set(flags: pd.DataFrame) -> set[tuple[str, str, str, str]]:
+    return set(zip(flags["route"], flags["period"], flags["service_period"], flags["flag"]))
+
+
+def test_flag_entries_flags_blank_zero_and_negative_entries() -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("101", "Jul-2024", "Sunday", 0.0, 0.0),
+        ("202", "Jul-2024", "Weekday", 0.0, 22.0),
+        ("202", "Aug-2024", "Weekday", None, 22.0),
+        ("303", "Aug-2024", "Saturday", -10.0, 4.0),
+    )
+    flags = mod.flag_entries(data)
+    assert list(flags.columns) == mod.FLAG_COLUMNS
+    assert _flag_set(flags) == {
+        ("101", "Jul-2024", "Sunday", "zero_days"),
+        ("202", "Jul-2024", "Weekday", "zero_ridership_nonzero_days"),
+        ("202", "Aug-2024", "Weekday", "incomplete_entry"),
+        ("303", "Aug-2024", "Saturday", "negative_boardings"),
+    }
+
+
+def test_flag_entries_sums_an_entrys_rows_before_checking() -> None:
+    """A zero row beside a nonzero row passes; a blank row flags its whole entry."""
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 1000.0, 10.0),
+        ("101", "Jul-2024", "Weekday", 0.0, 12.0),
+        ("202", "Jul-2024", "Weekday", 1000.0, 10.0),
+        ("202", "Jul-2024", "Weekday", None, 12.0),
+    )
+    flags = mod.flag_entries(data)
+    assert flags[["route", "flag", "mth_board", "days"]].to_dict("records") == [
+        {"route": "202", "flag": "incomplete_entry", "mth_board": 1000.0, "days": 22.0}
+    ]
+
+
+def test_flag_entries_empty_input() -> None:
+    flags = mod.flag_entries(_entry_rows())
+    assert flags.empty
+    assert list(flags.columns) == mod.FLAG_COLUMNS
+
+
+def test_flag_entries_flags_months_missing_between_reported_months() -> None:
+    data = _entry_rows(
+        # 101 skips Aug for Weekday and Sunday, and reports Saturday only in Jul.
+        ("101", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("101", "Jul-2024", "Saturday", 400.0, 4.0),
+        ("101", "Jul-2024", "Sunday", 500.0, 5.0),
+        ("101", "Sep-2024", "Weekday", 2100.0, 21.0),
+        ("101", "Sep-2024", "Sunday", 400.0, 4.0),
+        # 202 starts in Aug and 303 ends in Aug: neither is missing.
+        ("202", "Aug-2024", "Weekday", 2200.0, 22.0),
+        ("202", "Sep-2024", "Weekday", 2100.0, 21.0),
+        ("303", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("303", "Aug-2024", "Weekday", 2200.0, 22.0),
+        # A flagged entry still counts as reported.
+        ("404", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("404", "Aug-2024", "Weekday", 0.0, 22.0),
+        ("404", "Sep-2024", "Weekday", 2100.0, 21.0),
+    )
+    flags = mod.flag_entries(data)
+    assert flags[["route", "period", "service_period", "flag"]].to_records(
+        index=False
+    ).tolist() == [
+        ("101", "Aug-2024", "Sunday", mod.MISSING_FLAG),
+        ("101", "Aug-2024", "Weekday", mod.MISSING_FLAG),
+        ("404", "Aug-2024", "Weekday", "zero_ridership_nonzero_days"),
+    ]
+    assert flags.loc[flags["flag"] == mod.MISSING_FLAG, ["mth_board", "days"]].isna().all().all()
+    # Nothing in the data matches a missing entry, so no row gains a flag from it.
+    marked = mod.mark_flagged_rows(data, flags)
+    assert (marked[mod.DATA_FLAGS_COLUMN] != "").sum() == 1
+
+
+def test_mark_flagged_rows_marks_every_row_of_a_flagged_entry() -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 1000.0, 10.0),
+        ("101", "Jul-2024", "Weekday", None, 12.0),
+        ("202", "Jul-2024", "Weekday", None, 0.0),
+        ("303", "Jul-2024", "Weekday", 500.0, 22.0),
+    )
+    marked = mod.mark_flagged_rows(data, mod.flag_entries(data))
+    assert marked[mod.DATA_FLAGS_COLUMN].tolist() == [
+        "incomplete_entry",
+        "incomplete_entry",
+        "incomplete_entry, zero_days",
+        "",
+    ]
+    pd.testing.assert_frame_equal(marked.drop(columns=mod.DATA_FLAGS_COLUMN), data)
+
+
+def test_mark_flagged_rows_without_flags_adds_blank_column() -> None:
+    data = _entry_rows(("101", "Jul-2024", "Weekday", 1000.0, 10.0))
+    marked = mod.mark_flagged_rows(data, mod.flag_entries(data))
+    assert marked[mod.DATA_FLAGS_COLUMN].tolist() == [""]
+
+
+def test_count_flagged_entries_skips_no_service_and_other_periods() -> None:
+    flags = mod.flag_entries(
+        _entry_rows(
+            ("101", "Jul-2024", "Sunday", 0.0, 0.0),
+            ("202", "Jul-2024", "Weekday", 0.0, 22.0),
+            ("202", "Aug-2024", "Weekday", None, None),
+            ("303", "Jul-2024", "Weekday", 2200.0, 22.0),
+            ("303", "Sep-2024", "Weekday", 2100.0, 21.0),
+        )
+    )
+    assert mod.count_flagged_entries(flags, ["Jul-2024"]) == (1, 0)
+    assert mod.count_flagged_entries(flags, ["Jul-2024", "Aug-2024"]) == (2, 1)
+    assert mod.count_flagged_entries(flags.iloc[0:0], ["Jul-2024"]) == (0, 0)
+
+
+def test_log_flags_warns_per_flag_and_counts_no_service(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Sunday", 0.0, 0.0),
+        *[(str(route), "Jul-2024", "Weekday", 0.0, 22.0) for route in range(200, 212)],
+    )
+    with caplog.at_level(logging.INFO):
+        mod.log_flags(mod.flag_entries(data))
+    assert "No-service entries (zero DAYS, no boardings) left out of the summaries: 1." in (
+        caplog.text
+    )
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings[0].startswith(
+        "zero_ridership_nonzero_days entries left out of the summaries: 12 (200 Jul-2024 Weekday;"
+    )
+    assert warnings[0].endswith("; and 2 more).")
+    assert "101" not in warnings[0]
+    assert mod.FLAGS_FILENAME in warnings[-1]
+
+
+def test_log_flags_describes_missing_entries(caplog: pytest.LogCaptureFixture) -> None:
+    data = _entry_rows(
+        ("101", "Jul-2024", "Weekday", 2200.0, 22.0),
+        ("101", "Sep-2024", "Weekday", 2100.0, 21.0),
+        ("202", "Aug-2024", "Weekday", 2200.0, 22.0),
+    )
+    with caplog.at_level(logging.WARNING):
+        mod.log_flags(mod.flag_entries(data))
+    assert (
+        "missing_service_period entries absent between months the route reported: 1 "
+        "(101 Aug-2024 Weekday)."
+    ) in caplog.text
+
+
+def test_safe_div_guards_zero_and_blank() -> None:
+    assert mod.safe_div(10, 4) == 2.5
+    assert mod.safe_div(1, 3, precision=3) == pytest.approx(0.333)
+    assert mod.safe_div(10, 0) is None
+    assert mod.safe_div(float("nan"), 4) is None
+
+
+@pytest.fixture
+def single_row_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "ASCH_TRIPS": [72.0],
+            "DAYS": [22.0],
+            "MTH_BOARD": [6278.0],
+            "MTH_REV_HOURS": [803.0],
+            "REV_MILES": [520.0],
+        }
+    )
+
+
+def test_calculate_derived_columns(single_row_df: pd.DataFrame) -> None:
+    result = mod.calculate_derived_columns(single_row_df)
+    row = result.iloc[0]
+    assert row["TOTAL_TRIPS"] == pytest.approx(72 * 22)
+    assert row["BOARDS_PER_HOUR"] == pytest.approx(round(6278 / 803, 1))
+    assert row["MTH_REV_MILES"] == pytest.approx(520 * 22)
+    assert row["PASSENGERS_PER_TRIP"] == pytest.approx(round(6278 / (72 * 22), 1))
+    assert row["PASSENGERS_PER_MILE"] == pytest.approx(round(6278 / (520 * 22), 3))
+    assert set(single_row_df.columns) == {
+        "ASCH_TRIPS",
+        "DAYS",
+        "MTH_BOARD",
+        "MTH_REV_HOURS",
+        "REV_MILES",
+    }
+
+
+def test_calculate_derived_columns_zero_or_blank_hours_gives_nan(
+    single_row_df: pd.DataFrame,
+) -> None:
+    for hours in (0.0, float("nan")):
+        result = mod.calculate_derived_columns(single_row_df.assign(MTH_REV_HOURS=[hours]))
+        assert pd.isna(result["BOARDS_PER_HOUR"].iloc[0])
+
+
+def _route_rows(**overrides: list[object]) -> pd.DataFrame:
+    """Two weekday months for route 101 and one for route 202."""
+    base: dict[str, list[object]] = {
+        "ROUTE_NAME": ["202", "101", "101"],
+        "period": ["Jul-2024", "Jul-2024", "Aug-2024"],
+        "SERVICE_PERIOD": ["Weekday"] * 3,
+        "MTH_BOARD": [3000.0, 4400.0, 4400.0],
+        "DAYS": [22.0, 22.0, 20.0],
+        "MTH_REV_HOURS": [300.0, 400.0, 360.0],
+        "MTH_PASS_MILES": [9000.0, 10000.0, 9000.0],
+        "MTH_REV_MILES": [6000.0, 11000.0, 10000.0],
+        "TOTAL_TRIPS": [600.0, 1000.0, 900.0],
+    }
+    base.update(overrides)
+    return pd.DataFrame(base)
+
+
+def test_route_level_summary_sums_by_route_and_sorts() -> None:
+    result = mod.route_level_summary(_route_rows())
+    assert result["ROUTE_NAME"].tolist() == ["101", "202"]
+    row = result.iloc[0]
+    assert row["MTH_BOARD"] == 8800.0
+    assert row["DAYS"] == 42.0
+    assert row["DAILY_AVG"] == pytest.approx(round(8800 / 42, 1))
+    assert row["BOARDS_PER_HOUR"] == pytest.approx(round(8800 / 760, 1))
+    assert "service_type" not in result.columns
+
+
+def test_route_level_summary_leaves_a_column_no_workbook_had_blank() -> None:
+    nan = float("nan")
+    result = mod.route_level_summary(_route_rows(MTH_REV_HOURS=[nan, nan, nan]))
+    assert result["MTH_REV_HOURS"].isna().all()
+    assert result["BOARDS_PER_HOUR"].isna().all()
+
+
+def test_with_weekday_ex_holiday_columns_adds_adjusted_columns() -> None:
+    weekday_df = _route_rows()
+    summary = mod.route_level_summary(weekday_df)
+    # 3 weekday holidays across 101's two months → denominator 42 - 3 = 39.
+    result = mod.with_weekday_ex_holiday_columns(
+        summary, weekday_df, {"Jul-2024": 2, "Aug-2024": 1}
+    )
+    row = result[result["ROUTE_NAME"] == "101"].iloc[0]
+    assert row["DAYS_EX_HOLIDAYS"] == pytest.approx(39.0)
+    assert row["DAILY_AVG_EX_HOLIDAYS"] == pytest.approx(round(8800 / 39, 1))
+    assert row["DAILY_AVG"] == pytest.approx(round(8800 / 42, 1))
+    # Route 202 ran in July only.
+    assert result.loc[result["ROUTE_NAME"] == "202", "DAYS_EX_HOLIDAYS"].iloc[0] == 20.0
+
+
+@pytest.mark.parametrize("holiday_counts", [{}, {"Dec-2024": 2}])
+def test_with_weekday_ex_holiday_columns_unchanged_without_holidays_in_range(
+    holiday_counts: dict[str, int],
+) -> None:
+    weekday_df = _route_rows()
+    summary = mod.route_level_summary(weekday_df)
+    result = mod.with_weekday_ex_holiday_columns(summary, weekday_df, holiday_counts)
+    assert "DAYS_EX_HOLIDAYS" not in result.columns
+
+
+def test_summarize_service_days_uses_the_most_common_days() -> None:
+    df = pd.DataFrame(
+        {
+            "period": ["Jul-2024"] * 5,
+            "SERVICE_PERIOD": ["Weekday", "Weekday", "Weekday", "Saturday", "Sunday"],
+            "DAYS": [22.0, 22.0, 10.0, 4.0, 5.0],
+        }
+    )
+    result = mod.summarize_service_days(df, ["Jul-2024", "Aug-2024"], {"Jul-2024": 1})
+    assert list(result.columns) == ["period", "Weekday", "Saturday", "Sunday", "Holidays"]
+    assert result.iloc[0].tolist() == ["Jul-2024", 22, 4, 5, 1]
+    assert result.iloc[1].tolist() == ["Aug-2024", 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("days", [[10.0, 20.0], [20.0, 10.0]])
+def test_summarize_service_days_tie_goes_to_larger_count(days: list[float]) -> None:
+    df = pd.DataFrame({"period": ["Jul-2024"] * 2, "SERVICE_PERIOD": ["Weekday"] * 2, "DAYS": days})
+    assert mod.summarize_service_days(df, ["Jul-2024"])["Weekday"].iloc[0] == 20
+
+
+def _timeseries_input(routes: list[str], boards: list[float], days: list[float]) -> pd.DataFrame:
+    n = len(routes)
+    return pd.DataFrame(
+        {
+            "period": ["Jul-2024"] * n,
+            "ROUTE_NAME": routes,
+            "SERVICE_PERIOD": ["Weekday"] * n,
+            "MTH_BOARD": boards,
+            "DAYS": days,
+            "MTH_REV_HOURS": [100.0] * n,
+            "TOTAL_TRIPS": [200.0] * n,
+            "MTH_REV_MILES": [400.0] * n,
+        }
+    )
+
+
+def test_build_monthly_timeseries_route_rows() -> None:
+    result = mod.build_monthly_timeseries(
+        _timeseries_input(["101", "202"], [6600.0, 1000.0], [22.0, 22.0]), ["Jul-2024"]
+    )
+    assert list(result.columns) == mod._TIMESERIES_COLUMNS
+    row = result[result["route"] == "101"].iloc[0]
+    assert row["weekday_avg"] == pytest.approx(round(6600 / 22, 1))
+    assert row["pph"] == pytest.approx(66.0)
+    assert set(result["route"]) == {"101", "202", "SYSTEMWIDE"}
+
+
+def test_build_monthly_timeseries_systemwide_avgs_divide_by_month_service_days() -> None:
+    # Both routes run the same 20 weekdays, 4 Saturdays and 4 Sundays, so the
+    # systemwide averages divide by those counts, not by the summed route-days.
+    df = pd.DataFrame(
+        {
+            "period": ["Jul-2024"] * 6,
+            "ROUTE_NAME": ["101", "202"] * 3,
+            "SERVICE_PERIOD": ["Weekday"] * 2 + ["Saturday"] * 2 + ["Sunday"] * 2,
+            "MTH_BOARD": [2000.0, 4000.0, 400.0, 800.0, 300.0, 500.0],
+            "DAYS": [20.0, 20.0, 4.0, 4.0, 4.0, 4.0],
+            "MTH_REV_HOURS": [100.0] * 6,
+            "TOTAL_TRIPS": [200.0] * 6,
+            "MTH_REV_MILES": [400.0] * 6,
+        }
+    )
+    result = mod.build_monthly_timeseries(df, ["Jul-2024"])
+    row = result[result["route"] == "SYSTEMWIDE"].iloc[0]
+    assert row["weekday_avg"] == pytest.approx(6000 / 20)
+    assert row["saturday_avg"] == pytest.approx(1200 / 4)
+    assert row["sunday_avg"] == pytest.approx(800 / 4)
+
+
+def test_build_monthly_timeseries_systemwide_counts_partial_route_and_drops_totals() -> None:
+    # Route 303 ran 10 of the month's 20 weekdays: its boardings count toward the
+    # 20-day month. The TOTAL row is left out by SYSTEMWIDE_EXCLUDE_ROUTES_REGEX.
+    df = _timeseries_input(
+        ["101", "202", "303", "TOTAL"], [4000.0, 2000.0, 1000.0, 7000.0], [20.0, 20.0, 10.0, 20.0]
+    )
+    result = mod.build_monthly_timeseries(df, ["Jul-2024"])
+    row = result[result["route"] == "SYSTEMWIDE"].iloc[0]
+    assert row["weekday_avg"] == pytest.approx(7000 / 20)
+    assert row["total_ridership"] == 7000.0
+    assert "TOTAL" in set(result["route"])  # still a row of its own
+
+
+# ---------------------------------------------------------------------------
+# Decline flags
+# ---------------------------------------------------------------------------
+
+# 14 consecutive months: Jan-2024 .. Feb-2025.
+_TREND_PERIODS = [
+    mod.format_month(m) for m in mod.month_range(datetime(2024, 1, 1), datetime(2025, 2, 1))
+]
+
+
+def _trend_df(vals: list[float], route: str = "101") -> pd.DataFrame:
+    assert len(vals) == len(_TREND_PERIODS)
+    return pd.DataFrame(
+        {
+            "period": _TREND_PERIODS,
+            "route": [route] * len(_TREND_PERIODS),
+            "weekday_avg": vals,
+            "pph": [10.0] * len(_TREND_PERIODS),
+            "ppt": [5.0] * len(_TREND_PERIODS),
+            "ppm": [2.0] * len(_TREND_PERIODS),
+        }
+    )
+
+
+def test_detect_negative_trends_flags_large_decline() -> None:
+    # Baseline months 1-12 = 100, month 13 (prev) = 80, month 14 (latest) = 70
+    result = mod.detect_negative_trends(_trend_df([100.0] * 12 + [80.0, 70.0]), _TREND_PERIODS, {})
+    assert result[["route", "metric"]].to_records(index=False).tolist() == [("101", "weekday_avg")]
+    baseline = (11 * 100.0 + 80.0) / 12  # the 12 months before the latest
+    assert result["pct_change"].iloc[0] == pytest.approx(100 * (70.0 - baseline) / baseline)
+
+
+def test_detect_negative_trends_no_flag_below_threshold() -> None:
+    with patch.object(mod, "DECLINE_REQUIRE_TWO_MONTHS", False):
+        result = mod.detect_negative_trends(_trend_df([100.0] * 13 + [95.0]), _TREND_PERIODS, {})
+    assert result.empty
+
+
+def test_detect_negative_trends_require_two_months_blocks_single_month_drop() -> None:
+    df = _trend_df([100.0] * 13 + [70.0])
+    assert mod.detect_negative_trends(df, _TREND_PERIODS, {}).empty
+    with patch.object(mod, "DECLINE_REQUIRE_TWO_MONTHS", False):
+        assert not mod.detect_negative_trends(df, _TREND_PERIODS, {}).empty
+
+
+def test_detect_negative_trends_counts_missing_month_as_gap() -> None:
+    # Without Jun-2024, the 12-month baseline still spans that calendar month, so
+    # only 11 of its 12 months hold data and full coverage fails.
+    df = _trend_df([100.0] * 12 + [80.0, 70.0])
+    with patch.object(mod, "DECLINE_MIN_COVERAGE", 1.0):
+        assert not mod.detect_negative_trends(df, _TREND_PERIODS, {}).empty
+        gapped = df[df["period"] != "Jun-2024"]
+        assert mod.detect_negative_trends(gapped, _TREND_PERIODS, {}).empty
+
+
+@pytest.mark.parametrize("spec", ["*", frozenset({"101"})])
+def test_detect_negative_trends_honours_exclusions(spec: object) -> None:
+    df = _trend_df([100.0] * 12 + [80.0, 70.0])
+    assert mod.detect_negative_trends(df, _TREND_PERIODS, {"Feb-2025": spec}).empty
+    assert not mod.detect_negative_trends(df, _TREND_PERIODS, {"Feb-2025": frozenset({"9"})}).empty
+
+
+def test_write_trend_log(tmp_path: Path) -> None:
+    out = mod.write_trend_log(pd.DataFrame(), tmp_path)
+    assert out == tmp_path / "NegativeTrendFlags.txt"
+    assert "No negative trends" in out.read_text(encoding="utf-8")
+    flags = pd.DataFrame(
+        {
+            "route": ["101"],
+            "metric": ["weekday_avg"],
+            "latest_value": [75.0],
+            "baseline_mean": [100.0],
+            "pct_change": [-25.0],
+            "window_months": [12],
+        }
+    )
+    content = mod.write_trend_log(flags, tmp_path).read_text(encoding="utf-8")
+    assert "Route 101:" in content
+    assert "weekday_avg ↓ 25.0%" in content
+
+
+def test_slice_for_window_is_inclusive() -> None:
+    df = pd.DataFrame({"period": ["Jun-2024", "Jul-2024", "Jun-2025", "Jul-2025"]})
+    window = mod.TimeWindow("FY25", datetime(2024, 7, 1), datetime(2025, 6, 30))
+    assert set(mod.slice_for_window(df, window)["period"]) == {"Jul-2024", "Jun-2025"}
+    assert mod.slice_for_window(df.iloc[0:0], window).empty
+
+
+# ---------------------------------------------------------------------------
+# main(): all-route tables end to end
+# ---------------------------------------------------------------------------
+
+
+def _write_month_workbook(path: Path, boards_per_day: float) -> pd.DataFrame:
+    rows = pd.DataFrame(
+        [
+            {
+                "Route Name": route,
+                "Service Period": service_period,
+                "MTH_BOARD": boards_per_day * days,
+                "MTH_REV_HOURS": 10.0 * days,
+                "MTH_PASS_MILES": 4 * boards_per_day * days,
+                "ASCH_TRIPS": 50,
+                "DAYS": days,
+                "REV_MILES": 400.0,
+            }
+            for route in (101, 202)
+            for service_period, days in (("Weekday", 22), ("Saturday", 4), ("Sunday", 5))
+        ]
+    )
+    rows.to_excel(path, sheet_name="Sheet1", index=False)
+    return rows
+
+
+def _write_months(tmp_path: Path, *months: tuple[str, float]) -> Path:
+    folder = tmp_path / "workbooks"
+    folder.mkdir(exist_ok=True)
+    for name, boards in months:
+        _write_month_workbook(folder / f"ntd_{name}_2024.xlsx", boards)
+    return folder
+
+
+def _run_main(tmp_path: Path, **settings: object) -> int:
+    values: dict[str, object] = {
+        "DATA_ROOT": tmp_path / "workbooks",
+        "OUTPUT_ROOT": tmp_path / "out",
+        "START_MONTH": "",
+        "END_MONTH": "",
+        "ROUTES": ["101"],
+        "ROUTES_FILE": None,
+        "HOLIDAYS": [],
+        "HOLIDAYS_FILE": None,
+        "TIME_WINDOWS": {"FY25": ("2024-07-01", "2025-06-30")},
+        "SERVICE_CHANGES_CSV": None,
+        "PROMPT_FOR_FIXES": False,
+    }
+    values.update(settings)
+    with ExitStack() as stack:
+        for name, value in values.items():
+            stack.enter_context(patch.object(mod, name, value))
+        return mod.main()
+
+
+def test_main_writes_all_route_tables_and_route_folders(tmp_path: Path) -> None:
+    _write_months(tmp_path, ("jul", 100.0), ("aug", 90.0))
+    holidays = tmp_path / "holidays.txt"
+    holidays.write_text("2024-07-04\n", encoding="utf-8")
+    assert _run_main(tmp_path, HOLIDAYS_FILE=str(holidays)) == 0
+
+    out = tmp_path / "out"
+    for name in (
+        "DetailedAllPeriods_for_plotting.csv",
+        "MonthlySheets.xlsx",
+        "RouteLevelSummary_Combined.xlsx",
+        "RouteLevelSummary_Weekday.xlsx",
+        "RouteLevelSummary_Saturday.xlsx",
+        "RouteLevelSummary_Sunday.xlsx",
+        "NegativeTrendFlags.txt",
+        "outage_flags.csv",
+        "FY25/detailed_FY25_for_plotting.csv",
+        "FY25/RouteLevelSummary_Combined.xlsx",
+        "route_101/monthly_wide.csv",
+        "_combined/all_routes_monthly_long.csv",
+    ):
+        assert (out / name).exists(), name
+    assert not (out / "route_202").exists()
+    assert not list(out.rglob("AggByServiceType*"))
+    detail = pd.read_csv(out / "DetailedAllPeriods_for_plotting.csv")
+    assert "period_dt" not in detail.columns
+    assert len(detail) == 12
+    assert list(pd.read_excel(out / "MonthlySheets.xlsx", sheet_name=None)) == [
+        "Jul-2024",
+        "Aug-2024",
+    ]
+    weekday = pd.read_excel(out / "RouteLevelSummary_Weekday.xlsx", dtype={"ROUTE_NAME": str})
+    assert weekday["ROUTE_NAME"].tolist() == ["101", "202"]
+    # Jul 4 2024 is a Thursday, so the weekday summary gains holiday-free columns.
+    assert weekday["DAYS_EX_HOLIDAYS"].tolist() == [43, 43]
+    log = (out / "ntd_route_trends_runlog.txt").read_text(encoding="utf-8")
+    assert "Jul-2024: " in log and "ntd_jul_2024.xlsx" in log
+    assert "Routes with their own folder (1): 101" in log
+    assert "Holidays (1): 2024-07-04" in log
+    assert "SERVICE-DAY COUNTS PER MONTH" in log
+
+
+def test_main_flags_a_route_missing_between_reported_months(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = _write_months(tmp_path, ("jul", 100.0), ("aug", 90.0), ("sep", 95.0))
+    rows = pd.read_excel(folder / "ntd_aug_2024.xlsx")
+    sunday_202 = (rows["Route Name"] == 202) & (rows["Service Period"] == "Sunday")
+    rows[~sunday_202].to_excel(folder / "ntd_aug_2024.xlsx", sheet_name="Sheet1", index=False)
+
+    with caplog.at_level(logging.WARNING):
+        assert _run_main(tmp_path) == 0
+
+    out = tmp_path / "out"
+    flags = pd.read_csv(out / mod.FLAGS_FILENAME, dtype={"route": str})
+    assert _flag_set(flags) == {("202", "Aug-2024", "Sunday", mod.MISSING_FLAG)}
+    detail = pd.read_csv(out / "DetailedAllPeriods_for_plotting.csv")
+    assert len(detail) == 17
+    assert detail[mod.DATA_FLAGS_COLUMN].isna().all()
+    sunday = pd.read_excel(out / "RouteLevelSummary_Sunday.xlsx", dtype={"ROUTE_NAME": str})
+    assert dict(zip(sunday["ROUTE_NAME"], sunday["DAYS"])) == {"101": 15, "202": 10}
+    assert (
+        "missing_service_period entries absent between months the route reported: 1 "
+        "(202 Aug-2024 Sunday)."
+    ) in caplog.text
+    assert "FY25: entries absent between months the route reported: 1" in caplog.text
+    assert "FY25: flagged entries left out" not in caplog.text
+
+
+def test_main_flags_blank_and_zero_entries_and_leaves_them_out_of_summaries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    folder = _write_months(tmp_path, ("jul", 100.0), ("aug", 90.0))
+    aug = folder / "ntd_aug_2024.xlsx"
+    rows = pd.read_excel(aug)
+    rows["MTH_BOARD"] = rows["MTH_BOARD"].astype(float)
+    sunday_202 = (rows["Route Name"] == 202) & (rows["Service Period"] == "Sunday")
+    saturday_101 = (rows["Route Name"] == 101) & (rows["Service Period"] == "Saturday")
+    rows.loc[sunday_202, "MTH_BOARD"] = 0.0
+    rows.loc[saturday_101, "MTH_BOARD"] = float("nan")
+    rows.to_excel(aug, sheet_name="Sheet1", index=False)
+
+    with caplog.at_level(logging.WARNING):
+        assert _run_main(tmp_path) == 0
+
+    out = tmp_path / "out"
+    flags = pd.read_csv(out / mod.FLAGS_FILENAME, dtype={"route": str})
+    assert _flag_set(flags) == {
+        ("202", "Aug-2024", "Sunday", "zero_ridership_nonzero_days"),
+        ("101", "Aug-2024", "Saturday", "incomplete_entry"),
+    }
+    # The detailed outputs keep every row and name the flags.
+    for detail_path in (
+        out / "DetailedAllPeriods_for_plotting.csv",
+        out / "FY25" / "detailed_FY25_for_plotting.csv",
+    ):
+        detail = pd.read_csv(detail_path, dtype={"ROUTE_NAME": str})
+        assert len(detail) == 12
+        marked = detail[detail[mod.DATA_FLAGS_COLUMN].notna()]
+        assert set(zip(marked["ROUTE_NAME"], marked["SERVICE_PERIOD"])) == {
+            ("202", "Sunday"),
+            ("101", "Saturday"),
+        }
+    august = pd.read_excel(out / "MonthlySheets.xlsx", sheet_name="Aug-2024")
+    assert august[mod.DATA_FLAGS_COLUMN].notna().sum() == 2
+    # The summaries leave the flagged entries out: only July's days remain for them.
+    for summary_dir in (out, out / "FY25"):
+        sunday = pd.read_excel(
+            summary_dir / "RouteLevelSummary_Sunday.xlsx", dtype={"ROUTE_NAME": str}
+        )
+        assert dict(zip(sunday["ROUTE_NAME"], sunday["DAYS"])) == {"101": 10, "202": 5}
+        saturday = pd.read_excel(
+            summary_dir / "RouteLevelSummary_Saturday.xlsx", dtype={"ROUTE_NAME": str}
+        )
+        assert dict(zip(saturday["ROUTE_NAME"], saturday["DAYS"])) == {"101": 4, "202": 8}
+    assert "zero_ridership_nonzero_days entries left out of the summaries: 1" in caplog.text
+    assert "FY25: flagged entries left out of the summaries: 2" in caplog.text
+
+
+def test_main_with_no_routes_writes_only_the_all_route_tables(tmp_path: Path) -> None:
+    _write_months(tmp_path, ("jul", 100.0))
+    assert _run_main(tmp_path, ROUTES=[]) == 0
+    out = tmp_path / "out"
+    assert (out / "RouteLevelSummary_Combined.xlsx").exists()
+    assert not list(out.glob("route_*"))
+    assert not (out / "_combined").exists()
+
+
+def test_main_warns_about_routes_in_no_workbook(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write_months(tmp_path, ("jul", 100.0))
+    with caplog.at_level(logging.WARNING):
+        assert _run_main(tmp_path, ROUTES=["101", "999"]) == 0
+    assert "found in no workbook in range: 999" in caplog.text
+
+
+def test_main_stops_on_two_workbooks_for_one_month(tmp_path: Path) -> None:
+    folder = _write_months(tmp_path, ("jul", 100.0))
+    _write_month_workbook(folder / "ntd_jul_2024 (revised).xlsx", 100.0)
+    assert _run_main(tmp_path) == 1
+    assert not (tmp_path / "out" / "RouteLevelSummary_Combined.xlsx").exists()
+
+
+def test_main_stops_on_a_workbook_whose_mth_yr_disagrees(tmp_path: Path) -> None:
+    folder = _write_months(tmp_path, ("jul", 100.0))
+    rows = pd.read_excel(folder / "ntd_jul_2024.xlsx").assign(MTH_YR="August 2024")
+    rows.to_excel(folder / "ntd_jul_2024.xlsx", sheet_name="Sheet1", index=False)
+    assert _run_main(tmp_path) == 1
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"ROUTES_FILE": "missing_routes.txt"},
+        {"TIME_WINDOWS": {"route_x": ("2024-07-01", "2024-07-31")}},
+        {"EXCLUDE_FROM_DECLINE_FLAGS": {"Jul-2024": "101"}},
+        {"DECLINE_MIN_COVERAGE": 0.0},
+    ],
+)
+def test_main_returns_2_on_a_settings_error(tmp_path: Path, settings: dict) -> None:
+    _write_months(tmp_path, ("jul", 100.0))
+    assert _run_main(tmp_path, **settings) == 2
+    assert not (tmp_path / "out").exists()

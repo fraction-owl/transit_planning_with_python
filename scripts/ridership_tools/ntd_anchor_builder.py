@@ -22,7 +22,7 @@ days). For each of weekday / saturday / sunday the anchor emits:
                                  monthly total as average x service_days)
 
 Averaging is day-weighted (numerator summed over the in-range months, divided by
-the summed operating days), matching how ntd_monthly_summary.py derives its
+the summed operating days), matching how ntd_monthly_trends_export.py derives its
 DAILY_AVG. A service day a route never operates yields NaN averages and zero
 service_days (an honest "no service", not "ran empty"). The regression targets
 ``weekday_avg_ntd_boardings`` as its dependent variable; the saturday / sunday
@@ -36,7 +36,7 @@ catalogue is required.
 Output is a CSV written to OUTPUT_DIR / OUTPUT_FILENAME, plus a run-log sidecar.
 Point the regression's ANCHOR_PATH at the CSV.
 
-Measure conventions (kept consistent with ntd_monthly_summary.py):
+Measure conventions (kept consistent with ntd_monthly_trends_export.py):
     - boardings   = MTH_BOARD (already monthly), summed then averaged per day.
     - hours       = MTH_REV_HOURS (already monthly), summed then averaged per day.
     - revenue_miles = REV_MILES * DAYS, i.e. the monthly revenue-mile total,
@@ -406,7 +406,7 @@ def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
     out[_HOURS] = pd.to_numeric(df["MTH_REV_HOURS"], errors="coerce")
     out[_DAYS] = pd.to_numeric(df["DAYS"], errors="coerce")
     # Monthly revenue miles = per-day revenue miles * service days, matching
-    # ntd_monthly_summary's MTH_REV_MILES derivation.
+    # ntd_monthly_trends_export's MTH_REV_MILES derivation.
     out[_REVMILES] = pd.to_numeric(df["REV_MILES"], errors="coerce") * out[_DAYS]
     out["_period_key"] = period
     out["_period_ym"] = to_period_ym(period)

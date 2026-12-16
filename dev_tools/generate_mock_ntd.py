@@ -1,9 +1,9 @@
 """Generate monthly NTD ridership-by-route workbooks for Mock DC Transit.
 
 Writes one workbook per month in the route-level layout that
-``ntd_monthly_summary.py``, ``ntd_monthly_trends_export.py`` and
-``ntd_anchor_builder.py`` read: one row per route and service period (Weekday,
-Saturday, Sunday), with monthly totals and per-service-day averages.
+``ntd_monthly_trends_export.py`` and ``ntd_anchor_builder.py`` read: one row per
+route and service period (Weekday, Saturday, Sunday), with monthly totals and
+per-service-day averages.
 ``ROUTE_NAME`` holds the GTFS ``route_id``.
 
 Service supplied comes from the mock GTFS editions in
@@ -124,7 +124,7 @@ RANDOM_SEED: Final[int] = 42
 # applied to every service period from that month on.
 # - Route 40 rises. No script flags a rise; it shows in the year-over-year table
 #   and chart from ntd_monthly_trends_export.py, above the systemwide band.
-# - Route 10 falls in the last three months, so ntd_monthly_summary.py flags it:
+# - Route 10 falls in the last three months, so ntd_monthly_trends_export.py flags it:
 #   its last two months are more than 10% below the average of the 12 before.
 RIDERSHIP_CHANGES: Final[tuple[tuple[str, tuple[int, int], float], ...]] = (
     ("DC_R40", (2026, 3), 1.30),

@@ -10,7 +10,7 @@ Start with the task you need. Read the selected script's opening comments for in
 
 | I need to… | Start here | Main input |
 |---|---|---|
-| Summarize monthly ridership | [ntd_monthly_summary.py](scripts/ridership_tools/ntd_monthly_summary.py) | Monthly ridership workbooks |
+| Summarize monthly ridership | [ntd_monthly_trends_export.py](scripts/ridership_tools/ntd_monthly_trends_export.py) | Monthly ridership workbooks |
 | Answer a stop-ridership request | [data_request_by_stop_processor.py](scripts/ridership_tools/data_request_by_stop_processor.py) | Stop-ridership export |
 | Export timetables | [gtfs_schedule_exporter.py](scripts/gtfs_exports/gtfs_schedule_exporter.py) | GTFS |
 | Check service dates | [gtfs_calendar_inspector.py](scripts/gtfs_data_quality/gtfs_calendar_inspector.py) | GTFS |
@@ -99,7 +99,7 @@ Depending on the script, you can give it its settings in up to three ways:
 
 - **Edit the CONFIGURATION section** at the top of the script. Every script has one.
 - **Pass command-line flags.** About half the scripts (those that import `argparse`) also accept their settings as flags, so you can change inputs for one run without editing the file; see **Running from the Shell** below.
-- **Point to a settings file.** `ntd_monthly_summary.py` keeps its settings in a separate `.txt` file, named in its CONFIGURATION section or passed with `--config`, and can repeat an earlier run from its `_runlog.txt`. `bay_assignment_optimizer.py` accepts a JSON file of setting overrides with `--config`, and `ridership_from_tides.py` can read its time periods from a `.txt` file. Other scripts don't read settings from a file yet.
+- **Point to a settings file.** `bay_assignment_optimizer.py` accepts a JSON file of setting overrides with `--config`, `ridership_from_tides.py` can read its time periods from a `.txt` file, and `ntd_monthly_trends_export.py` can read its routes and holidays from `.txt` lists. Other scripts don't read settings from a file yet.
 
 ### 🐚 Running from the Shell (Command Line)
 

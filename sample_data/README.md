@@ -13,7 +13,6 @@ The GTFS, TODS, TIDES and NTD files are copies of fixtures in [`tests/fixtures/`
 | `tods/tods_current.zip` | TODS 2.1 supplements for `gtfs/current/dc_2026.zip`: garages, pull-outs, pull-backs and deadheads between trips. | Copy of `tests/fixtures/mock_tods_dc.zip` |
 | `tides/stop_visits.csv`, `tides/trips_performed.csv` | TIDES tables for a sample of service dates from January to March 2026 on routes 10, 20 and 30, plus the 50H loop on January 1. Pull-outs, pull-ins and deadheads carry the TODS trip IDs. | Copies of `tests/fixtures/stop_visits.csv` and `tests/fixtures/trips_performed.csv` |
 | `ntd/ntd_ridership_by_route_*.xlsx` | Monthly NTD ridership-by-route workbooks, one per month from January 2024 to December 2026. See [NTD workbooks](#ntd-workbooks). | Extracted from `tests/fixtures/mock_ntd_dc.zip` |
-| `ntd/ntd_monthly_config_example.txt` | Settings for `ntd_monthly_summary.py` that run it on those workbooks. | Edited from `tests/fixtures/ntd_monthly_config_example.txt` |
 
 The county FIPS list for the `uscensus_*` scripts is in [`planning_settings_example/county_fips.txt`](../planning_settings_example/county_fips.txt), and the time periods for `ridership_from_tides.py` and `otp_runtime_from_tides.py` (`TIME_PERIODS_FILE`) are in [`planning_settings_example/time_periods.txt`](../planning_settings_example/time_periods.txt). `python run_planning_tools.py --init` writes editable copies to `planning_settings/`.
 
@@ -33,15 +32,14 @@ Each workbook holds one row per route and service period (Weekday, Saturday, Sun
 - **Service** comes from the GTFS edition for the workbook's year. `DAYS` counts the dates the route ran. Revenue hours and miles are the scheduled trips' running time and distance, without layovers or deadheads. Only route 50H runs on the feeds' holidays, so the other routes' Weekday `DAYS` leave those dates out. A route and service period with no service has no row: route 20 has only Weekday rows, route 50H appears only in months with a holiday, route 15 appears only in 2024, route 40 only from 2025, and no route has Sunday rows in 2024.
 - **Boardings** are invented. They start from about the TIDES tables' average boardings per trip, change by year and season, and vary a few percent from month to month. They scale with scheduled trips, so route 30's weekday boardings rise with its 2025 frequency increase, and route 10's, by less, with its longer 2025 weekday span. In the year-over-year chart from `ntd_monthly_trends_export.py`, that puts route 30 above the systemwide band through 2025 and the other weekday routes below it. Route 15 has no year-over-year values, and route 40 has them only for 2026: neither ran in both 2024 and 2025.
 - **Events** are seeded for the scripts' checks to find. Service runs as scheduled through each.
-  - Route 10 boardings fall 20% from October 2026. `ntd_monthly_summary.py` lists route 10 in `NegativeTrendFlags.txt`.
+  - Route 10 boardings fall 20% from October 2026. `ntd_monthly_trends_export.py` lists route 10 in `NegativeTrendFlags.txt`.
   - Route 40 boardings rise 30% from March 2026. No script flags a rise. In the year-over-year chart and table from `ntd_monthly_trends_export.py`, route 40's rolling line passes above the systemwide band between April and July 2026, depending on the service period.
   - Route 20 reports zero weekday boardings for June 2025, an outage. `ntd_monthly_trends_export.py` flags it as `zero_ridership_nonzero_days`, and `ntd_anchor_builder.py --grain panel` drops that route and month.
 
 To try the scripts:
 
-- `ntd_monthly_summary.py`: pass `--config sample_data/ntd/ntd_monthly_config_example.txt`. Its output goes to `planning_runs/ntd_monthly_summary_sample/`, which Git ignores.
 - `ntd_anchor_builder.py`: pass `--data-root sample_data/ntd` and an `--output-dir` of your choice.
-- `ntd_monthly_trends_export.py`: set `DATA_ROOT` to `sample_data/ntd` and `ROUTES` to route IDs. For service change markers, run `gtfs_service_change_dates.py` on a folder holding all three GTFS ZIPs and point `SERVICE_CHANGES_CSV` at its `service_changes.csv`. The script flags each month and service period a route has no row for as `missing_service_period`.
+- `ntd_monthly_trends_export.py`: set `DATA_ROOT` to `sample_data/ntd`, `OUTPUT_ROOT` to a folder of your choice and `ROUTES` to the route IDs to chart. The all-route summaries cover every route either way. For service change markers, run `gtfs_service_change_dates.py` on a folder holding all three GTFS ZIPs and point `SERVICE_CHANGES_CSV` at its `service_changes.csv`. In each route's folder, the script flags each month and service period the route has no row for as `missing_service_period`.
 
 ## Seeded errors
 

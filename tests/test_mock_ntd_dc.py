@@ -21,7 +21,6 @@ import pandas as pd
 import pytest
 
 import scripts.ridership_tools.ntd_anchor_builder as anchor
-import scripts.ridership_tools.ntd_monthly_summary as summary
 import scripts.ridership_tools.ntd_monthly_trends_export as trends
 from dev_tools import generate_mock_ntd as gen
 
@@ -112,7 +111,7 @@ def test_routes_are_route_ids_in_that_years_feed(workbooks: dict) -> None:
 def test_columns_cover_what_the_ntd_scripts_read(workbooks: dict) -> None:
     needed = {
         *anchor.REQUIRED_COLS,
-        *summary.REQUIRED_NUMERIC_COLS,
+        *trends.OPTIONAL_COLS,
         *trends.REQUIRED_COLS,
         "ROUTE_NAME",
         "SERVICE_PERIOD",
@@ -238,42 +237,8 @@ def test_trends_export_shows_the_rise_above_the_systemwide_band(trends_combined:
         assert (route_40.loc[["Mar-2026", "Dec-2026"], f"{sp}_yoy_pct"] > 25).all(), sp
 
 
-def test_summary_flags_the_drop_and_nothing_else(ntd_dir: Path, tmp_path: Path) -> None:
-    periods = "\n".join(
-        f"{calendar.month_abbr[m]}-{y} = {gen.workbook_name(y, m)} | {gen.SHEET_NAME}"
-        for y, m in MONTHS
-    )
-    config_path = tmp_path / "ntd_monthly_config.txt"
-    config_path.write_text(
-        f"""[paths]
-data_root = {ntd_dir}
-output_dir = {tmp_path / "out"}
-
-[periods]
-{periods}
-
-[time_windows]
-[holidays]
-dates =
-[service_types]
-[corridors]
-
-[trend]
-rolling_window = 12
-min_coverage = 0.75
-decline_thresh_pct = 10.0
-require_two_months = true
-
-[exclude_data]
-
-[logging]
-level = INFO
-require_run_log = true
-""",
-        encoding="utf-8",
-    )
-    assert summary.main(config_path) == 0
-    text = (tmp_path / "out" / "NegativeTrendFlags.txt").read_text(encoding="utf-8")
+def test_trends_export_flags_the_drop_and_nothing_else(trends_combined: Path) -> None:
+    text = (trends_combined.parent / "NegativeTrendFlags.txt").read_text(encoding="utf-8")
     assert re.findall(r"^Route (\S+):$", text, flags=re.MULTILINE) == ["DC_R10"]
     for metric in ("weekday_avg", "pph", "ppt", "ppm"):
         assert f"{metric} ↓" in text

@@ -123,7 +123,7 @@ class FeatureTable(NamedTuple):
 
 # Anchor table: one row per observation, holding the dependent variable plus the
 # "service supplied" predictors (scheduled/revenue hours and revenue miles).
-# A route-level roll-up of the ntd_monthly_summary.py output is a natural fit.
+# A route-level roll-up of the ntd_monthly_trends_export.py route summaries is a natural fit.
 ANCHOR_PATH: Final[Path] = Path(r"Path\To\Your\ntd_route_panel.csv")
 ANCHOR_SHEET: Final[str | int] = 0  # worksheet name/index if ANCHOR_PATH is XLSX
 

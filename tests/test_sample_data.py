@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import zipfile
-from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-import scripts.ridership_tools.ntd_monthly_summary as ntd_summary
+import scripts.ridership_tools.ntd_monthly_trends_export as ntd_trends
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SAMPLE_DATA = REPO_ROOT / "sample_data"
@@ -33,10 +33,9 @@ COPIES = {
 # archive. Its last edition, dc_2026, is the current feed and is not repeated there.
 ARCHIVE = "mock_gtfs_dc_archive.zip"
 HISTORICAL = ("dc_2024", "dc_2025")
-# sample_data/ntd/ holds the workbooks of this fixture, plus a settings file.
+# sample_data/ntd/ holds the workbooks of this fixture.
 NTD_DIR = SAMPLE_DATA / "ntd"
 NTD_ZIP = "mock_ntd_dc.zip"
-NTD_CONFIG = NTD_DIR / "ntd_monthly_config_example.txt"
 
 
 @pytest.mark.parametrize(("copy", "original"), COPIES.items())
@@ -78,9 +77,8 @@ def _ntd_workbooks() -> dict[str, bytes]:
         return {Path(n).name: archive.read(n) for n in archive.namelist() if not n.endswith("/")}
 
 
-def test_ntd_folder_holds_the_fixture_workbooks_and_settings() -> None:
-    expected = sorted([*_ntd_workbooks(), NTD_CONFIG.name])
-    assert sorted(p.name for p in NTD_DIR.iterdir()) == expected
+def test_ntd_folder_holds_the_fixture_workbooks() -> None:
+    assert sorted(p.name for p in NTD_DIR.iterdir()) == sorted(_ntd_workbooks())
 
 
 def test_ntd_workbooks_match_fixture() -> None:
@@ -91,11 +89,16 @@ def test_ntd_workbooks_match_fixture() -> None:
         )
 
 
-def test_ntd_settings_example_runs_the_summary_on_every_workbook(tmp_path: Path) -> None:
-    config = ntd_summary.load_config(NTD_CONFIG)
-    assert config.data_root.resolve() == NTD_DIR.resolve()
-    assert sorted(spec.filename for spec in config.periods.values()) == sorted(_ntd_workbooks())
-    assert ntd_summary.run_analysis(replace(config, output_dir=tmp_path / "out")) == 0
-    # The sample's [trend] settings catch the drop seeded on route 10.
+def test_ntd_trends_export_reads_every_sample_workbook(tmp_path: Path) -> None:
+    scan = ntd_trends.discover_workbooks(NTD_DIR)
+    assert sorted(path.name for path in scan.workbooks.values()) == sorted(_ntd_workbooks())
+    assert scan.skipped == []
+    with (
+        patch.object(ntd_trends, "DATA_ROOT", NTD_DIR),
+        patch.object(ntd_trends, "OUTPUT_ROOT", tmp_path / "out"),
+        patch.object(ntd_trends, "ROUTES", []),
+    ):
+        assert ntd_trends.main() == 0
+    # The default decline settings catch the drop seeded on route 10.
     flags = (tmp_path / "out" / "NegativeTrendFlags.txt").read_text(encoding="utf-8")
     assert "Route DC_R10:" in flags
