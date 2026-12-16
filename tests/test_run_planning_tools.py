@@ -406,6 +406,23 @@ def test_feed_problem_blocks_every_job_with_its_reason(tmp_path: Path) -> None:
     assert all("duplicate route_id 'R1'" in r["detail"] for r in rows.values())
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026-01-05",
+        "1/5/2026",
+        "20260105",
+        "2026-01-05 00:00:00",
+        "2026-01-05T00:00:00",
+        "2026-01-05 00:00:00.000",
+        " 1/5/2026 0:00 ",
+    ],
+)
+def test_tides_dates_may_carry_a_time(value: str) -> None:
+    # Database exports often write a midnight time; the TIDES scripts ignore it too.
+    assert runner.service_day(value) == "20260105"
+
+
 def test_unreadable_tides_date_names_the_value() -> None:
     with pytest.raises(ValueError, match="Invalid TIDES service_date 'Jan 5 2026'"):
         runner.service_day("Jan 5 2026")
@@ -446,8 +463,8 @@ TIDES_VISITS = (
             "1 matched visits",
         ),
         (
-            "2026-01-05,A,DC_R10,,\n2027-01-04,B,DC_R99,,\n",
-            "2026-01-05,A,08:00,08:01,1,0,0\n",
+            "2026-01-05 00:00:00,A,DC_R10,,\n2027-01-04,B,DC_R99,,\n",
+            "2026-01-05 00:00:00,A,08:00,08:01,1,0,0\n",
             {},
             "1 matched visits | 1 observed dates outside GTFS range"
             " | TIDES route_ids absent from GTFS: ['DC_R99']",
