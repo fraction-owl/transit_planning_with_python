@@ -81,9 +81,12 @@ def test_poi_load_gtfs_tables_zip_matches_folder(
 ) -> None:
     if name.endswith("_arcpy"):
         monkeypatch.setitem(sys.modules, "arcpy", mock.MagicMock())
-        monkeypatch.delitem(sys.modules, name, raising=False)
-        module = importlib.import_module(name)
-        monkeypatch.delitem(sys.modules, name)
+        # Drop the stub-imported module afterwards so no later test sees it.
+        sys.modules.pop(name, None)
+        try:
+            module = importlib.import_module(name)
+        finally:
+            sys.modules.pop(name, None)
 
         def load(path: Path) -> Mapping[str, pd.DataFrame]:
             return module._load_gtfs_tables(path)
