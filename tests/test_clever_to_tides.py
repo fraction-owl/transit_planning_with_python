@@ -1,0 +1,154 @@
+"""Check nested exports, operating dates, coverage and verified trip IDs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from scripts.conversion_tools import clever_to_tides as conversion
+from scripts.conversion_tools import convert_to_tides_trips_performed as trips
+
+
+@pytest.fixture
+def feed(tmp_path: Path) -> Path:
+    gtfs = tmp_path / "gtfs"
+    gtfs.mkdir()
+    data = {
+        "feed_info": "feed_version\nF\n",
+        "calendar_dates": "service_id,date,exception_type\nW,20260105,1\n",
+        "trips": "route_id,trip_id,service_id,direction_id,shape_id,block_id\n"
+        "A-1,001,W,1,road,b\nB,002,W,0,loop,c\n",
+        "stop_times": "trip_id,stop_sequence,arrival_time,departure_time\n"
+        "001,1,24:10:00,24:10:00\n001,2,24:20:00,24:20:00\n"
+        "002,1,09:10:00,09:10:00\n002,2,09:20:00,09:20:00\n",
+    }
+    for name, text in data.items():
+        (gtfs / (name + ".txt")).write_text(text, encoding="utf-8")
+    return gtfs
+
+
+def runtime() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "Vehicle": ["01", "02"],
+            "Route": ["A-1 - Terminal", "B - Loop"],
+            "Direction": ["N", "S"],
+            "TripID": ["100", "200"],
+            "Block": ["b", "c"],
+            "Trip Type": ["Revenue", "Revenue"],
+            "Scheduled Start Time": ["1/6/2026 00:10", "1/5/2026 09:10"],
+            "Scheduled Finish Time": ["1/6/2026 00:20", "1/5/2026 09:20"],
+            "Actual Start Time": ["1/6/2026 00:11", "1/5/2026 09:11"],
+            "Actual Finish Time": ["1/6/2026 00:21", "1/5/2026 09:21"],
+        }
+    )
+
+
+def test_nested_overlap_runtime_only_route_and_actual_fallback(tmp_path: Path, feed: Path) -> None:
+    raw = tmp_path / "raw"
+    out = tmp_path / "out"
+    for part in ("one", "two"):
+        folder = raw / part / "csv"
+        folder.mkdir(parents=True)
+        runtime().to_csv(folder / "runtime.csv", index=False)
+    (raw / "timepoints.csv").write_text(
+        "Date,Trip,Route,Direction,Vehicle,Timepoint Order,Timepoint ID,Actual Time,"
+        "Arrival Time,Departure Time,Scheduled Passing Time\n"
+        "1/5/2026,00:10 100,A-1 - Terminal,N,01,1,X,1/6/2026 00:11,,,1/6/2026 00:10\n"
+        ",,,,,,,,,,\n",
+        encoding="utf-8",
+    )
+    args = [
+        "--folder",
+        str(raw),
+        "--gtfs",
+        str(feed),
+        "--output",
+        str(out),
+        "--start",
+        "2026-01-05",
+        "--end",
+        "2026-01-05",
+    ]
+    assert conversion.main(args) == 0
+    actual = pd.read_csv(out / "trips_performed.csv", dtype=str)
+    visits = pd.read_csv(out / "stop_visits.csv", dtype=str)
+    assert list(actual.trip_id_scheduled) == ["001", "002"]
+    assert set(actual.service_date) == {"2026-01-05"}
+    assert list(visits.trip_id_performed) == [actual.trip_id_performed.iloc[0]]
+    assert visits.actual_arrival_time.iloc[0].endswith("00:11:00")
+    assert list(pd.read_csv(out / "route_coverage.csv").scope) == ["OTP + runtime", "Runtime only"]
+    assert (out / "trips_performed_runlog.txt").exists()
+    assert conversion.main(args) == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["block", "time", "ambiguous", "removed", "wrong_version", "crosswalk"]
+)
+def test_reconciliation_evidence(tmp_path: Path, feed: Path, case: str) -> None:
+    raw = runtime().iloc[[0]].copy()
+    crosswalk = tmp_path / "lookup.csv"
+    version = "old" if case == "wrong_version" else "F"
+    crosswalk.write_text(
+        "feed_version,route,tsde_trip_id,gtfs_service_id,gtfs_trip_id,gtfs_block_id\n"
+        f"{version},A-1,100,W,001,b\n",
+        encoding="utf-8",
+    )
+    if case == "block":
+        raw["Block"] = "wrong"
+    if case == "time":
+        raw["TripID"] = "001"
+        raw["Scheduled Start Time"] = "1/6/2026 00:09"
+    if case == "removed":
+        (feed / "calendar_dates.txt").write_text("service_id,date,exception_type\nW,20260105,2\n")
+        (feed / "calendar.txt").write_text(
+            "service_id,monday,start_date,end_date\nW,1,20260101,20260131\n"
+        )
+    if case in ("ambiguous", "wrong_version", "crosswalk"):
+        with (feed / "trips.txt").open("a") as f:
+            f.write("A-1,003,W,0,other,b\n")
+        with (feed / "stop_times.txt").open("a") as f:
+            f.write("003,1,24:10:00,24:10:00\n003,2,24:20:00,24:20:00\n")
+    prior = trips.convert_to_tides(raw)
+    matched = trips.convert_to_tides_with_gtfs(
+        raw,
+        gtfs_path=feed,
+        audit_dir=tmp_path,
+        crosswalk_path=crosswalk if case in ("wrong_version", "crosswalk") else None,
+    )
+    assert list(prior.trip_id_performed) == list(matched.trip_id_performed)
+    assert matched.trip_id_scheduled.iloc[0] == ("001" if case == "crosswalk" else "")
+    assert matched.direction_id.iloc[0] == ("1" if case == "crosswalk" else "")
+
+
+def test_runtime_only_and_missing_vehicle(tmp_path: Path, feed: Path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = runtime()
+    rows.loc[1, "Vehicle"] = ""
+    rows.to_csv(raw / "events.csv", index=False)
+    dest = tmp_path / "runtime_only"
+    args = ["--folder", str(raw), "--gtfs", str(feed), "--output", str(dest)]
+    assert conversion.main(args) == 0
+    assert pd.read_csv(dest / "source_files.csv").vehicle_blank_in_window.sum() == 1
+    assert len(pd.read_csv(dest / "trips_performed.csv")) == 1
+    assert not (dest / "stop_visits.csv").exists()
+
+
+def test_zero_gtfs_matches_fails_with_audit(tmp_path: Path, feed: Path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    runtime().assign(Block="wrong").to_csv(raw / "events.csv", index=False)
+    dest = tmp_path / "check"
+    assert conversion.main(["--folder", str(raw), "--gtfs", str(feed), "--output", str(dest)]) == 1
+    audit = pd.read_csv(dest / "trip_match_audit.csv")
+    assert audit.gtfs_trip_id.isna().all()
+    assert set(audit.method) == {"block_conflict"}
+
+
+def test_reject_frequency_templates(tmp_path: Path, feed: Path) -> None:
+    (feed / "frequencies.txt").write_text("trip_id,headway_secs\n001,1200\n")
+    with pytest.raises(ValueError, match="frequencies"):
+        trips.convert_to_tides_with_gtfs(runtime(), feed)

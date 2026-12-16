@@ -247,7 +247,7 @@ def parse_route_short(route_text: pd.Series) -> pd.Series:
     # CLEVER default format
     """
     s = normalize_text(route_text).fillna("")
-    left = s.str.split("-", n=1, expand=True)[0].astype("string").str.strip()
+    left = s.str.split(r"\s+[-–—]\s*|[-–—]\s+", n=1, expand=True)[0].astype("string").str.strip()
     digits = left.str.extract(r"^\s*([0-9A-Za-z]+)\s*$")[0]
     return digits.fillna(left).replace({"": pd.NA}).astype("string")
 
@@ -268,11 +268,15 @@ def normalize_dt_series(series: pd.Series) -> pd.Series:
 
 def parse_dt(series: pd.Series, *, col_name: str) -> pd.Series:
     """Parse datetime series robustly; logs count of unparseable values."""
-    dt = pd.to_datetime(
-        normalize_dt_series(series),
-        errors="coerce",
-    )
-    bad = int(dt.isna().sum())
+    values = normalize_dt_series(series)
+    if int(pd.__version__.split(".")[0]) >= 2:
+        dt = pd.to_datetime(values, errors="coerce", format="mixed")
+    else:
+        dt = pd.to_datetime(values, errors="coerce")
+    bad = int((values.notna() & dt.isna()).sum())
+    missing = int(values.isna().sum())
+    if missing:
+        logging.info("%d blank %s values before time fallback.", missing, col_name)
     if bad:
         logging.warning("Failed to parse %d values in %r.", bad, col_name)
     return dt
@@ -510,7 +514,8 @@ def warn_duplicate_sequences(
 
 def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
     """Convert an AVL stop visit export to TIDES stop_visits.csv."""
-    df = df.dropna(how="all").copy()
+    nonblank = df.astype("string").apply(lambda column: column.str.strip().fillna("").ne(""))
+    df = df.loc[nonblank.any(axis=1)].copy()
     warn_missing_columns(df)
 
     out = pd.DataFrame(index=df.index)

@@ -55,6 +55,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from pathlib import Path
+from zipfile import ZipFile
 
 import pandas as pd
 
@@ -199,7 +200,7 @@ def parse_route_id_from_route_text(route_series: pd.Series) -> pd.Series:
     # CLEVER default format: "301 - Telegraph Rd" -> "301"
     """
     route_text = route_series.astype("string").fillna("").str.strip()
-    left = route_text.str.split("-", n=1, expand=True)[0].str.strip()
+    left = route_text.str.split(r"\s+[-–—]\s*|[-–—]\s+", n=1, expand=True)[0].str.strip()
 
     # Prefer a 1–4 digit token when present; otherwise keep the left token.
     digits = left.str.extract(r"^\s*([0-9]{1,4})\s*$")[0]
@@ -525,6 +526,285 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
             bad = out.loc[out[req].isna()].head(10)
             raise ValueError(f"Nulls found in required column '{req}'. Sample:\n{bad}")
 
+    return out
+
+
+def convert_to_tides_with_gtfs(
+    df: pd.DataFrame,
+    gtfs_path: Path,
+    *,
+    audit_dir: Path | None = None,
+    crosswalk_path: Path | None = None,
+    report_dates: tuple[str, str] | None = None,
+) -> pd.DataFrame:
+    """Keep the performed key from CLEVER and resolve only the GTFS schedule fields.
+
+    The standalone raw converter retains the source TripID. The paired converter
+    calls this function when GTFS is available so both tables use the same AVL key.
+    """
+    out = convert_to_tides(df).drop_duplicates().reset_index(drop=True)
+    if report_dates and all(report_dates):
+        if report_dates[0] > report_dates[1]:
+            raise ValueError("Reporting start must precede the end date.")
+        out = out.loc[out.service_date.between(*report_dates)].copy()
+    if out.empty:
+        return out
+    return reconcile(out, gtfs_path, audit_dir, crosswalk_path, report_dates)
+
+
+def active_days(cal: pd.DataFrame, exceptions: pd.DataFrame, day: str) -> set[str]:
+    """Apply both weekday rules and service-date overrides."""
+    stamp = pd.Timestamp(day)
+    key = stamp.strftime("%Y%m%d")
+    weekday = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[
+        stamp.weekday()
+    ]
+    ids = set()
+    if not cal.empty:
+        enabled = cal.start_date.le(key) & cal.end_date.ge(key) & cal[weekday].eq("1")
+        ids = set(cal.loc[enabled, "service_id"])
+    overrides = exceptions.loc[exceptions.date.eq(key)]
+    ids.update(overrides.loc[overrides.exception_type.eq("1"), "service_id"])
+    return ids - set(overrides.loc[overrides.exception_type.eq("2"), "service_id"])
+
+
+def read_feed(
+    path: Path, crosswalk_path: Path | None = None
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Read the schedule, retaining GTFS hours after midnight and exact identifiers."""
+
+    def get_tables(files: list[str], source: Path | ZipFile) -> dict[str, pd.DataFrame]:
+        names = ("calendar", "calendar_dates", "trips", "stop_times", "feed_info", "frequencies")
+        tables = {}
+        for name in names:
+            choices = [
+                p for p in files if p.split("/")[-1] == name + ".txt" and "__MACOSX" not in p
+            ]
+            if len(choices) > 1:
+                raise ValueError(f"More than one {name}.txt in {path}.")
+            if not choices:
+                continue
+            file = choices[0]
+            handle = (
+                source.open(file) if isinstance(source, ZipFile) else (source / file).open("rb")
+            )
+            with handle:
+                tables[name] = pd.read_csv(
+                    handle, dtype=str, keep_default_na=False, encoding="utf-8-sig"
+                )
+        return tables
+
+    path = Path(path)
+    if path.is_dir():
+        tables = get_tables([p.relative_to(path).as_posix() for p in path.rglob("*.txt")], path)
+    else:
+        with ZipFile(path) as archive:
+            tables = get_tables(archive.namelist(), archive)
+    if not {"trips", "stop_times"}.issubset(tables) or not {
+        "calendar",
+        "calendar_dates",
+    }.intersection(tables):
+        raise ValueError("GTFS needs trips, stop_times and at least one service calendar.")
+    if "frequencies" in tables and not tables["frequencies"].empty:
+        raise ValueError("Expand frequencies.txt to fixed trips before matching schedules.")
+    schedule = tables["trips"]
+    times = tables["stop_times"]
+    for field in ("block_id", "direction_id", "shape_id"):
+        if field not in schedule:
+            schedule[field] = ""
+    cal = tables.get("calendar", pd.DataFrame())
+    exceptions = tables.get(
+        "calendar_dates", pd.DataFrame(columns=["date", "service_id", "exception_type"])
+    )
+    info = tables.get("feed_info", pd.DataFrame())
+    version = info.feed_version.iloc[0] if "feed_version" in info and not info.empty else ""
+    times["sequence"] = pd.to_numeric(times.stop_sequence)
+    if times.duplicated(["trip_id", "sequence"]).any():
+        raise ValueError("Duplicate stop_sequence within a GTFS trip.")
+    if not schedule.trip_id.isin(times.trip_id).all():
+        raise ValueError("Some GTFS trips have no stop_times records.")
+    bounds = (
+        times.sort_values(["trip_id", "sequence"])
+        .groupby("trip_id", sort=False)
+        .agg(start=("departure_time", "first"), finish=("arrival_time", "last"))
+    )
+    for col in ("start", "finish"):
+        bounds[col] = pd.to_timedelta(bounds[col]).dt.total_seconds().astype(int)
+    schedule = schedule.merge(
+        bounds, how="left", left_on="trip_id", right_index=True, validate="one_to_one"
+    )
+    schedule["source_id"] = ""
+    if crosswalk_path is not None and not version:
+        logging.warning("Ignored trip crosswalk because feed_info.txt lacks feed_version.")
+    if version and crosswalk_path is not None:
+        rows = pd.read_csv(crosswalk_path, dtype=str, keep_default_na=False)
+        rows = rows[rows.feed_version.eq(version)]
+        if rows.empty:
+            logging.warning("No crosswalk entries for feed version %s.", version)
+        if rows.duplicated(["route", "tsde_trip_id"]).any():
+            raise ValueError("Ambiguous source trip IDs in GTFS crosswalk.")
+        lookup = rows.set_index(
+            ["route", "gtfs_service_id", "gtfs_trip_id", "gtfs_block_id"]
+        ).tsde_trip_id
+        index = pd.MultiIndex.from_frame(
+            schedule[["route_id", "service_id", "trip_id", "block_id"]]
+        )
+        schedule["source_id"] = lookup.reindex(index).fillna("").to_numpy()
+    return schedule, cal, exceptions
+
+
+def reconcile(
+    tr: pd.DataFrame,
+    gtfs: Path,
+    dest: Path | None,
+    crosswalk_path: Path | None = None,
+    report_dates: tuple[str, str] | None = None,
+) -> pd.DataFrame:
+    """Match only an active service with consistent identifiers and exact scheduled times."""
+    schedule, cal, exceptions = read_feed(gtfs, crosswalk_path)
+    schedule = schedule.loc[schedule.route_id.isin(set(tr.route_id.dropna()))]
+    out = tr.reset_index(drop=True).copy()
+    audit = (
+        out[
+            [
+                "service_date",
+                "route_id",
+                "trip_id_performed",
+                "trip_id_scheduled",
+                "block_id",
+                "schedule_trip_start",
+                "schedule_trip_end",
+            ]
+        ]
+        .astype("string")
+        .fillna("")
+        .copy()
+    )
+    audit = audit.rename(columns={"trip_id_scheduled": "clever_trip_id"})
+    for label in ("start", "end"):
+        stamp = pd.to_datetime(audit["schedule_trip_" + label].replace("", pd.NA), errors="coerce")
+        audit[label] = (stamp - pd.to_datetime(audit.service_date)).dt.total_seconds()
+    decisions = {}
+    totals = []
+    days = set(audit.service_date)
+    if report_dates and all(report_dates):
+        days.update(pd.date_range(*report_dates).strftime("%Y-%m-%d"))
+    for day in sorted(days):
+        daily = audit.loc[audit.service_date == day]
+        ids = active_days(cal, exceptions, day)
+        active = schedule[schedule.service_id.isin(ids)]
+        for route in sorted(set(active.route_id) | set(daily.route_id)):
+            plan = active.loc[active.route_id.eq(route)]
+            observed = daily.loc[daily.route_id.eq(route)]
+            direct = dict(zip(plan.trip_id, plan.trip_id))
+            tsde = {k: v for k, v in zip(plan.source_id, plan.trip_id) if k}
+            by_key = {}
+            details = {}
+            for record in plan.itertuples():
+                by_key.setdefault((record.start, record.finish), []).append(record.trip_id)
+                details[record.trip_id] = record
+            mapped = set()
+            for item in observed.itertuples():
+                key = item.clever_trip_id
+                identity = direct.get(key) or tsde.get(key)
+                method = "gtfs_id" if key in direct else "tsde_crosswalk"
+                chosen = ""
+                if key in direct and key in tsde and direct[key] != tsde[key]:
+                    method = "ambiguous_id"
+                elif identity:
+                    candidate = details[identity]
+                    if (
+                        (pd.notna(item.start) and item.start != candidate.start)
+                        or (pd.notna(item.end) and item.end != candidate.finish)
+                        or (
+                            item.block_id
+                            and candidate.block_id
+                            and item.block_id != candidate.block_id
+                        )
+                    ):
+                        method = "id_schedule_conflict"
+                    elif (
+                        method == "tsde_crosswalk"
+                        and pd.isna(item.start)
+                        and pd.isna(item.end)
+                        and not (item.block_id and candidate.block_id)
+                    ):
+                        method = "unverified_tsde"
+                    else:
+                        chosen = identity
+                elif pd.isna(item.start) or pd.isna(item.end):
+                    method = "incomplete_schedule"
+                else:
+                    candidates = by_key.get((item.start, item.end), [])
+                    if len(candidates) != 1:
+                        method = "ambiguous" if candidates else "no_exact_schedule"
+                    else:
+                        candidate = details[candidates[0]]
+                        if (
+                            item.block_id
+                            and candidate.block_id
+                            and item.block_id != candidate.block_id
+                        ):
+                            method = "block_conflict"
+                        else:
+                            chosen = candidate.trip_id
+                            method = (
+                                "exact_times_block"
+                                if item.block_id and candidate.block_id
+                                else "exact_times"
+                            )
+                if chosen:
+                    mapped.add(chosen)
+                decisions[item.Index] = (chosen, method)
+            totals.append(
+                [day, route, len(plan), len(observed), len(mapped), len(plan) - len(mapped)]
+            )
+    result = pd.DataFrame.from_dict(decisions, orient="index", columns=["gtfs_trip_id", "method"])
+    audit = audit.join(result).drop(columns=["start", "end"])
+    audit["shared_schedule_slot"] = audit.gtfs_trip_id.ne("") & audit.duplicated(
+        ["service_date", "gtfs_trip_id"], keep=False
+    )
+    daily_table = pd.DataFrame(
+        totals,
+        columns=[
+            "service_date",
+            "route_id",
+            "scheduled",
+            "runtime_records",
+            "distinct_matched_slots",
+            "slots_without_match",
+        ],
+    )
+    lookup = schedule.set_index("trip_id")
+    out["trip_id_scheduled"] = audit.gtfs_trip_id
+    for col in ("direction_id", "shape_id"):
+        out[col] = audit.gtfs_trip_id.map(lookup[col]).fillna("")
+    checks = (
+        audit.assign(matched=audit.gtfs_trip_id.ne(""))
+        .groupby("route_id")
+        .agg(
+            records=("matched", "size"),
+            matched=("matched", "sum"),
+            shared_slot_rows=("shared_schedule_slot", "sum"),
+        )
+    )
+    checks["unmatched"] = checks.records - checks.matched
+    if dest is not None:
+        dest.mkdir(exist_ok=True, parents=True)
+        audit.to_csv(dest / "trip_match_audit.csv", index=False)
+        daily_table.to_csv(dest / "schedule_by_date.csv", index=False)
+        checks.to_csv(dest / "trip_match_summary.csv")
+    if checks.unmatched.sum():
+        logging.warning(
+            "%d unmatched trips. Review trip_match_audit.csv before using schedule coverage.",
+            checks.unmatched.sum(),
+        )
+    if audit.shared_schedule_slot.any():
+        logging.warning(
+            "%d rows share scheduled slots. Check for vehicle changes or duplicates.",
+            audit.shared_schedule_slot.sum(),
+        )
+    logging.info("Trip matching methods: %s", audit.method.value_counts().to_dict())
     return out
 
 
