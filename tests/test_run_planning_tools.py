@@ -358,3 +358,217 @@ def test_period_needs_zero_padded_dates(tmp_path: Path) -> None:
     inv = runner.inventory(cfg, tmp_path, ["hours"])
     assert "period_start" in inv.blocked["period"]
     assert inv.period == inv.feed.span
+
+
+@pytest.mark.parametrize(
+    ("table", "body", "message"),
+    [
+        ("routes.txt", "route_id,route_short_name\nR1,10\nR1,11\n", "duplicate route_id 'R1'"),
+        ("trips.txt", "route_id,service_id,trip_id\nR9,WK,t1\n", "unknown route for 't1'"),
+        ("trips.txt", "route_id,service_id,trip_id\nR1,,t1\n", "Missing service_id for trip 't1'"),
+        ("trips.txt", "route_id,service_id,trip_id\nR1,WK,t1,x\n", "wrong column count at line 2"),
+        ("stops.txt", "stop_id,stop_code\ns1,1\n", "stops.txt lacks ['stop_name']"),
+        (
+            "stop_times.txt",
+            "trip_id,stop_id,stop_sequence,arrival_time,departure_time\n",
+            "Empty stop_times.txt",
+        ),
+        (
+            "calendar.txt",
+            "service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday\nWK,2026-01-01,20261231,1,1,1,1,1,0,0\n",
+            "Invalid GTFS calendar date '2026-01-01'",
+        ),
+        (
+            "calendar.txt",
+            "service_id,start_date,end_date,monday,tuesday,wednesday,thursday,friday,"
+            "saturday,sunday\nSA,20260101,20261231,0,0,0,0,0,1,0\n",
+            "No calendar dates for any trip service_id",
+        ),
+    ],
+)
+def test_feed_problems_name_the_table(tmp_path: Path, table: str, body: str, message: str) -> None:
+    feed = tiny_feed(tmp_path)
+    (feed / table).write_text(body)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        runner.inspect_feed(feed, "stop_code")
+
+
+def test_feed_problem_blocks_every_job_with_its_reason(tmp_path: Path) -> None:
+    config(tmp_path)
+    feed = tiny_feed(tmp_path)
+    (feed / "routes.txt").write_text("route_id,route_short_name\nR1,10\nR1,11\n")
+    edit(tmp_path, "input_paths", "gtfs", str(feed))
+    args = ["--settings-dir", str(tmp_path), "--only", "calendar,headways", "--validate-only"]
+    assert runner.main([*args, "--output-dir", str(tmp_path / "runs")]) == 2
+    rows = summary_rows(tmp_path)
+    assert {r["status"] for r in rows.values()} == {"BLOCKED"}
+    assert all("duplicate route_id 'R1'" in r["detail"] for r in rows.values())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026-01-05",
+        "1/5/2026",
+        "20260105",
+        "2026-01-05 00:00:00",
+        "2026-01-05T00:00:00",
+        "2026-01-05 00:00:00.000",
+        " 1/5/2026 0:00 ",
+    ],
+)
+def test_tides_dates_may_carry_a_time(value: str) -> None:
+    # Database exports often write a midnight time; the TIDES scripts ignore it too.
+    assert runner.service_day(value) == "20260105"
+
+
+def test_unreadable_tides_date_names_the_value() -> None:
+    with pytest.raises(ValueError, match="Invalid TIDES service_date 'Jan 5 2026'"):
+        runner.service_day("Jan 5 2026")
+
+
+TIDES_TRIPS = "service_date,trip_id_performed,route_id,schedule_relationship,trip_type\n"
+TIDES_VISITS = (
+    "service_date,trip_id_performed,schedule_departure_time,actual_departure_time,"
+    "timepoint,boarding_1,alighting_1\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("trips", "visits", "blocked", "note"),
+    [
+        (
+            "2026-01-05,A,DC_R10,Canceled,\n2026-01-05,B,DC_R10,,Deadhead\n",
+            "2026-01-05,A,08:00,08:01,1,0,0\n",
+            {"tides": "No eligible revenue trips"},
+            "",
+        ),
+        (
+            "2025-01-06,A,DC_R10,,\n",
+            "2025-01-06,A,08:00,08:01,1,0,0\n",
+            {"tides": "entirely outside the GTFS range"},
+            "",
+        ),
+        (
+            "2026-01-05,A,DC_R10,,\n",
+            "2026-01-05,Z,08:00,08:01,1,0,0\n",
+            {"tides": "No matching (service_date, trip_id_performed)"},
+            "",
+        ),
+        (
+            "2026-01-05,A,DC_R10,,\n",
+            "2026-01-05,A,08:00,,1,0,0\n",
+            {"times": "No matched timepoints"},
+            "1 matched visits",
+        ),
+        (
+            "2026-01-05 00:00:00,A,DC_R10,,\n2027-01-04,B,DC_R99,,\n",
+            "2026-01-05 00:00:00,A,08:00,08:01,1,0,0\n",
+            {},
+            "1 matched visits | 1 observed dates outside GTFS range"
+            " | TIDES route_ids absent from GTFS: ['DC_R99']",
+        ),
+    ],
+)
+def test_tides_checks(
+    tmp_path: Path, trips: str, visits: str, blocked: dict[str, str], note: str
+) -> None:
+    cfg = config(tmp_path)
+    (tmp_path / "trips.csv").write_text(TIDES_TRIPS + trips)
+    (tmp_path / "visits.csv").write_text(TIDES_VISITS + visits)
+    cfg.update(
+        stop_visits=str(tmp_path / "visits.csv"),
+        trips_performed=str(tmp_path / "trips.csv"),
+    )
+    inv = runner.inventory(cfg, tmp_path, ["otp", "ridership"])
+    assert inv.blocked.keys() == blocked.keys()
+    for need, message in blocked.items():
+        assert message in inv.blocked[need]
+    assert inv.notes.get("tides", "") == note
+
+
+def test_tides_needs_both_files(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg["stop_visits"] = str(tmp_path / "visits.csv")
+    inv = runner.inventory(cfg, tmp_path, ["otp"])
+    assert "Supply both stop_visits and trips_performed" in inv.blocked["tides"]
+
+
+@pytest.mark.parametrize(
+    ("files", "complete", "message"),
+    [
+        ({}, "true", "Complete movements selected without TODS"),
+        ({"deadheads.txt": "deadhead_id\n1\n"}, "false", "Legacy TODS v1 tables"),
+        (
+            {"trips_supplement.txt": "trip_id,block_id\nx1,z1\n"},
+            "false",
+            "no common block or trip IDs",
+        ),
+        (
+            {"trips_supplement.txt": "trip_id,block_id\nt1,b1\n"},
+            "true",
+            "scheduled blocks lack supplements",
+        ),
+        (
+            {
+                "trips_supplement.txt": (
+                    "trip_id,block_id,TODS_trip_type\nt1,b1,\ndh1,b1,Deadhead\n"
+                ),
+                "stop_times_supplement.txt": "trip_id,stop_sequence,stop_id\nt1,1,s1\n",
+            },
+            "false",
+            "movement trips lack matching stop times",
+        ),
+    ],
+)
+def test_tods_checks(tmp_path: Path, files: dict[str, str], complete: str, message: str) -> None:
+    inv = runner.Inventory(runner.inspect_feed(tiny_feed(tmp_path), "stop_code"))
+    tods = tmp_path / "tods"
+    tods.mkdir()
+    for name, body in files.items():
+        (tods / name).write_text(body)
+    cfg = {"tods": str(tods) if files else "", "tods_movements_complete": complete}
+    with pytest.raises(ValueError, match=message):
+        runner.inspect_tods(cfg, inv)
+
+
+@pytest.mark.parametrize(
+    ("job", "module"),
+    [
+        ("otp", "scripts.operations_tools.otp_runtime_from_tides"),
+        ("ridership", "scripts.ridership_tools.ridership_from_tides"),
+    ],
+)
+def test_tides_arguments_parse_in_their_scripts(tmp_path: Path, job: str, module: str) -> None:
+    pytest.importorskip("matplotlib")
+    script = importlib.import_module(module)
+    cfg = config(tmp_path)
+    cfg.update(
+        stop_visits="visits.csv",
+        trips_performed="trips.csv",
+        period_start="2026-01-05",
+        period_end="2026-01-31",
+    )
+    feed = runner.inspect_feed(Path(cfg["gtfs"]), "stop_code")
+    inv = runner.Inventory(feed, excluded=["DC_R20"], holidays=["2026-01-19"])
+    args, _ = runner.arguments(job, cfg, inv, tmp_path, tmp_path, "gpd")
+    parsed = script.build_arg_parser().parse_args(args)
+    assert parsed.gtfs == [cfg["gtfs"]]
+    assert (parsed.start_date, parsed.end_date) == ("2026-01-05", "2026-01-31")
+    assert parsed.holiday == ["2026-01-19"]
+    assert parsed.routes_exclude == ["DC_R20"]
+    assert parsed.time_cuts == ["all_day", "time_period"]
+    assert parsed.charts is False
+
+
+def test_sample_tides_jobs(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
+    assert runner.main(["--sample", "--only", "otp,ridership", "--output-dir", str(tmp_path)]) == 0
+    rows = summary_rows(tmp_path)
+    assert rows["otp"]["status"] == rows["ridership"]["status"] == "SUCCESS"
+    with next(tmp_path.rglob("otp_target.csv")).open(encoding="utf-8-sig") as f:
+        scores = list(csv.DictReader(f))
+    assert {r["level"] for r in scores} == {"system", "route"}
+    assert {r["result"] for r in scores} <= {"MET", "BELOW", "NO DATA"}
+    assert any((next(tmp_path.glob("run_*")) / "ridership").rglob("*.csv"))
