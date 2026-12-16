@@ -1,8 +1,13 @@
-"""Batch routine transit reports from a transit_planning_with_python checkout.
+"""Run transit reports from one pasted Jupyter cell or from a terminal.
 
-Place this file beside scripts/. Run with --init to write a settings folder,
-then --validate-only to check it. Run --sample to try the repository fixtures.
-Only registered scripts are started, each in a separate Python process.
+Paste the entire file into one cell. Set PROJECT_FOLDER below if the kernel
+starts outside the extracted package. Run the cell once for all configured
+reports. Keep scripts, planning_settings and the individual feed ZIPs on disk.
+The supplied settings automatically select six GTFS reports.
+
+Each run has a new output folder. In a notebook, run_folder, run_summary
+and exit_code remain available in later cells. The terminal also supports
+--init, --list, --only and --validate-only.
 """
 
 from __future__ import annotations
@@ -30,13 +35,32 @@ from typing import Any, Generator, Iterator, List, Optional, Sequence
 # CONFIGURATION
 # =============================================================================
 # === BEGIN CONFIG ===
-REPO_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
-SETTINGS_DIR = Path("planning_settings")  # Relative to REPO_DIR or absolute.
+# Notebook users can usually leave all three settings as supplied.
+# If needed, paste the folder containing scripts AND planning_settings below.
+# Example on Windows: PROJECT_FOLDER = r"G:\projects\Connector_macro_runner"
+PROJECT_FOLDER = r""
+VALIDATE_ONLY = False  # True checks inputs without generating full reports.
+ONLY_JOBS = ""  # Blank uses the settings. Examples: "archive" or "headways,hours".
+
+# Paths below are relative to the project folder unless absolute.
+SETTINGS_DIR = Path("planning_settings")
 OUTPUT_DIR = Path("planning_runs")  # Fallback when output_dir is blank.
-VALIDATE_ONLY = False
 REQUIRE_RUN_LOG = True
 SUMMARY_FILENAME = "run_summary.csv"
 # === END CONFIG ===
+
+# A live cell can inherit a stale __file__ from an earlier notebook command.
+# Use the kernel's working directory for a paste, and the script folder for %run.
+_IN_KERNEL = "ipykernel" in sys.modules or callable(globals().get("get_ipython"))
+_SCRIPT = globals().get("__file__")
+_FILE_RUN = bool(_SCRIPT and sys.argv and Path(sys.argv[0]).name == Path(_SCRIPT).name)
+_PASTED = __name__ == "__main__" and (_IN_KERNEL or not _SCRIPT) and not _FILE_RUN
+REPO_DIR = Path(_SCRIPT).resolve().parent if _SCRIPT and not _PASTED else Path.cwd()
+if PROJECT_FOLDER.strip():
+    REPO_DIR = Path(PROJECT_FOLDER).expanduser()
+elif _PASTED and not (REPO_DIR / "scripts").is_dir():
+    if (REPO_DIR / "Connector_macro_runner" / "scripts").is_dir():
+        REPO_DIR = REPO_DIR / "Connector_macro_runner"
 
 LOG = logging.getLogger("planning")
 DEFAULTS = {
@@ -55,6 +79,9 @@ DEFAULTS = {
     },
     "input_paths": {
         "gtfs": "",
+        "gtfs_current": "",
+        "gtfs_historical": "",
+        "gtfs_expected_periods": "",
         "tods": "",
         "stop_visits": "",
         "trips_performed": "",
@@ -65,6 +92,7 @@ DEFAULTS = {
         "gis_python_exe": "",
     },
     "run_settings": {
+        "archive_operating_days": "1111111",
         "profiles": "auto",
         "include": "",
         "exclude": "",
@@ -125,11 +153,15 @@ COUNTY_FIPS = """# County FIPS list for the Census scripts in scripts/national_d
 """
 GUIDE = {
     "input_paths": """# GTFS and TODS accept a folder or ZIP. TIDES inputs are individual CSVs.
+# Choose gtfs (legacy) or gtfs_current. Only gtfs_current accepts a one-feed parent folder.
+# gtfs_historical is a folder of prior feeds. gtfs_expected_periods is an optional CSV.
+# Keep the current feed outside the historical folder. The archive job checks both.
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, spatial, coverage, changes
+# qa, scheduled, operations, ridership, spatial, coverage, changes, history
+# archive_operating_days = required weekdays, Monday first (1111100 for weekdays only).
 # include and exclude take comma-separated job names. Use --list to see them.
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
 # Optional inclusive period in YYYY-MM-DD for hours and TIDES. Supply both dates.
@@ -157,6 +189,7 @@ class Job:
 # inputs (tides, tods, shapes, ...), route lists (exclusions, express), holidays.txt
 # and settings that only some jobs read (period, gis, otp_target, ...).
 JOBS = {
+    "archive": Job("history", "field_tools/gtfs_service_change_dates", "pandas openpyxl"),
     "calendar": Job("qa", "gtfs_data_quality/gtfs_calendar_inspector", needs="exclusions"),
     "headways": Job("scheduled", "gtfs_exports/headway_span_exporter", needs="exclusions"),
     "route_stops": Job("scheduled", "gtfs_exports/route_stops_exporter", needs="exclusions"),
@@ -196,7 +229,14 @@ JOBS = {
 }
 SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
 # Settings files written before a key existed fall back to its default.
-OPTIONAL_SETTINGS = {"route_key"}
+OPTIONAL_SETTINGS = {
+    "archive_operating_days",
+    "route_key",
+    "gtfs",
+    "gtfs_current",
+    "gtfs_historical",
+    "gtfs_expected_periods",
+}
 ROUTE_KEYS = {
     "auto": "route_id or route_short_name",
     "route_id": "route_id",
@@ -247,6 +287,23 @@ def split(text: str) -> list[str]:
     return [x.strip() for x in text.split(",") if x.strip()]
 
 
+def current_feed(path: Path) -> Path:
+    """Resolve a ZIP, extracted folder or parent folder with exactly one candidate."""
+    if not path.is_dir() or (path / "routes.txt").is_file():
+        return path
+    candidates = sorted(
+        p
+        for p in path.iterdir()
+        if (p.is_file() and p.suffix.lower() == ".zip") or (p / "routes.txt").is_file()
+    )
+    if len(candidates) != 1:
+        raise ValueError(
+            f"gtfs_current needs one ZIP or extracted feed in {path}. "
+            f"Found {len(candidates)}. Move other snapshots to gtfs_historical."
+        )
+    return candidates[0].resolve()
+
+
 def settings_from(folder: Path) -> dict[str, str]:
     """Read the four key/value files and check the settings every job shares."""
     cfg: dict[str, str] = {}
@@ -269,8 +326,14 @@ def settings_from(folder: Path) -> dict[str, str]:
             # Resolving a virtual environment's python follows its symlink to the
             # base install, which lacks the environment's packages.
             cfg[key] = str(os.path.abspath(path) if key.endswith("python_exe") else path.resolve())
+    if cfg["gtfs_current"]:
+        resolved = str(current_feed(Path(cfg["gtfs_current"])))
+        if cfg["gtfs"] and cfg["gtfs"] != resolved:
+            raise ValueError("Conflicting gtfs and gtfs_current. Keep just one current feed.")
+        cfg["gtfs"] = resolved
+        cfg["gtfs_current"] = resolved
     if not cfg["gtfs"]:
-        raise ValueError("Set gtfs in input_paths.txt to a GTFS directory or ZIP.")
+        raise ValueError("Set gtfs_current or gtfs in input_paths.txt to a GTFS directory or ZIP.")
     options = {
         "stop_key": {"stop_code", "stop_id"},
         "route_key": set(ROUTE_KEYS),
@@ -360,6 +423,8 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
         raise ValueError(f"Unknown or empty profiles: {profiles}. See --list.")
     if "auto" in profiles:
         profiles.update(("qa", "scheduled"))
+        if cfg.get("gtfs_historical") or cfg.get("gtfs_expected_periods"):
+            profiles.add("history")
         if cfg["stop_visits"] or cfg["trips_performed"]:
             profiles.update(("operations", "ridership"))
         if cfg["demographics"]:
@@ -917,7 +982,14 @@ def arguments(
     epsg = int(cfg["projected_epsg"]) if name in ("spacing", "coverage") else 0
     opts: dict[str, Any] = {}
     args: list[str] = []
-    if name == "calendar":
+    if name == "archive":
+        if not cfg.get("gtfs_historical"):
+            raise ValueError("Set gtfs_historical to the folder containing previous GTFS feeds.")
+        args = ["--current", gtfs, "--feeds-dir", cfg["gtfs_historical"], *output]
+        args += ["--operating-days", cfg.get("archive_operating_days", "1111111")]
+        if cfg.get("gtfs_expected_periods"):
+            args += ["--expected-periods", cfg["gtfs_expected_periods"]]
+    elif name == "calendar":
         args = ["--gtfs", gtfs, *output]
     elif name == "headways":
         args = [
@@ -1035,13 +1107,27 @@ def arguments(
     return args, opts
 
 
+def child_python() -> str:
+    """Find a Python interpreter when the kernel runs inside a desktop application."""
+    exe = sys.executable or ""
+    if os.name == "nt" and Path(exe).name.lower() != "python.exe":
+        candidate = Path(sys.prefix) / "python.exe"
+        if candidate.is_file():
+            return str(candidate)
+        if not Path(exe).name.lower().startswith("python"):
+            raise ValueError("Set python_exe in input_paths.txt to the environment's python.exe.")
+    if not exe:
+        raise ValueError("Set python_exe in input_paths.txt to a Python interpreter.")
+    return exe
+
+
 def command(
     name: str, cfg: dict[str, str], inv: Inventory, root: Path, folder: Path, dest: Path
 ) -> list[str]:
     """Check environment and registered script before building an argument vector."""
     job = JOBS[name]
     spatial = "{gis}" in job.script
-    python = (cfg["gis_python_exe"] if spatial else "") or cfg["python_exe"] or sys.executable
+    python = (cfg["gis_python_exe"] if spatial else "") or cfg["python_exe"] or child_python()
     available = packages(python)
     gis = cfg["gis_backend"]
     if gis == "auto":
@@ -1135,6 +1221,18 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
         report.exit_code = str(result.returncode)
         with log.open(encoding="utf-8", errors="replace") as handle:
             report.warnings = sum("warning" in line.lower() for line in handle)
+        if (
+            report.job == "archive"
+            and result.returncode == 2
+            and (dest / "archive_issues.csv").exists()
+        ):
+            report.status = "BLOCKED"
+            report.detail = (
+                "Review archive/archive_issues.csv and archive/console.log. "
+                "Correct copies, then rerun scripts/field_tools/gtfs_service_change_dates.py "
+                "with --current, --feeds-dir and --output-dir or repeat --validate-only."
+            )
+            return
         if result.returncode:
             raise RuntimeError(f"Child exit {result.returncode}. See {report.job}/console.log")
         if not any(
@@ -1144,6 +1242,11 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
             for p in dest.rglob("*")
         ):
             raise RuntimeError("No data output found. Check console.log.")
+        if report.job == "archive":
+            with (dest / "archive_issues.csv").open(encoding="utf-8-sig", newline="") as findings:
+                for issue in csv.DictReader(findings):
+                    if issue["severity"] == "REVIEW":
+                        report.detail += f" Review {issue['start_date']}. {issue['action']}"
         if report.job == "otp":
             scorecard(dest, float(cfg["otp_target_pct"]))
         extra = {"otp": "otp_target", "headways": "weekday_headways"}
@@ -1172,9 +1275,11 @@ def run_batch(
     root: Path, folder: Path, cfg: dict[str, str], selected: list[str], output: Path, validate: bool
 ) -> int:
     """Plan first, then run only eligible tools. Preserve all independent successes."""
+    global run_folder
     now = dt.datetime.now().astimezone()
     run = output / now.strftime("run_%Y%m%d_%H%M%S_%f")
     run.mkdir(parents=True)
+    run_folder = run
     LOG.info("Run folder: %s", run)
     summary = run / SUMMARY_FILENAME
     sidecar = summary.with_name(summary.stem + "_runlog.txt")
@@ -1194,7 +1299,7 @@ def run_batch(
         timestamp=now.isoformat(),
         repo=str(root),
         settings=cfg,
-        source=str(globals().get("__file__", "notebook")),
+        source="pasted notebook cell" if _PASTED else str(_SCRIPT),
         jobs=selected,
         validate_only=validate,
         commands=commands,
@@ -1243,6 +1348,11 @@ def run_batch(
                 "stop_diff",
             ):
                 notes.append("Full feed. No route exclusions applied.")
+            if name == "archive":
+                notes.append(
+                    "Full schedules across all dates, including non-revenue trips. "
+                    "Review archive/periods.csv and archive/archive_issues.csv."
+                )
             if name == "hours" and not cfg["period_start"]:
                 notes.append(f"Entire GTFS range {feed.span[0]} to {feed.span[1]}.")
             if inv.excluded and name in SCHEDULE_JOBS:
@@ -1250,15 +1360,32 @@ def run_batch(
             if not issues:
                 try:
                     commands[name] = command(name, cfg, inv, root, snapshot, run / name)
+                    if name == "archive" and validate:
+                        commands[name].append("--check-only")
                 except (*ERRORS, subprocess.SubprocessError) as exc:
                     issues.append(str(exc))
             reports.append(
                 Report(name, "BLOCKED" if issues else "READY", " | ".join(issues + notes))
             )
     try:
-        src = Path(__file__) if "__file__" in globals() else root / "run_planning_tools.py"
-        source = src.read_text(encoding="utf-8") if src.is_file() else ""
-        block = source.partition("# === BEGIN CONFIG ===")[2].partition("# === END CONFIG ===")[0]
+        if _PASTED:
+            # The edited cell can differ from the .py file on disk.
+            values = {
+                "PROJECT_FOLDER": str(root),
+                "VALIDATE_ONLY": validate,
+                "ONLY_JOBS": ONLY_JOBS,
+                "SETTINGS_DIR": str(folder),
+                "OUTPUT_DIR": str(output),
+                "REQUIRE_RUN_LOG": REQUIRE_RUN_LOG,
+                "SUMMARY_FILENAME": SUMMARY_FILENAME,
+            }
+            block = "\n" + "".join(f"{key} = {value!r}\n" for key, value in values.items())
+        else:
+            src = Path(_SCRIPT) if _SCRIPT else root / "run_planning_tools.py"
+            source = src.read_text(encoding="utf-8") if src.is_file() else ""
+            block = source.partition("# === BEGIN CONFIG ===")[2].partition("# === END CONFIG ===")[
+                0
+            ]
         sidecar.write_text(
             "# === BEGIN CONFIG ==="
             + block
@@ -1272,9 +1399,16 @@ def run_batch(
         if REQUIRE_RUN_LOG:
             raise
         LOG.warning("Unable to write %s", sidecar)
+    if validate:
+        for report in reports:
+            if report.job == "archive" and report.status == "READY":
+                execute(report, commands["archive"], run / "archive", cfg)
+                if report.status == "SUCCESS":
+                    report.status = "READY"
     save_summary(summary, reports)
     for report in reports:
-        LOG.info("%s | %s | %s", report.job, report.status, report.detail)
+        if not _PASTED or report.status == "BLOCKED":
+            LOG.info("%s | %s | %s", report.job, report.status, report.detail)
     if not validate:
         if SCHEDULE_JOBS & commands.keys() and inv.excluded:
             try:
@@ -1345,7 +1479,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode.add_argument("--sample", action="store_true", help="Use built-in Mock DC settings")
     mode.add_argument("--list", action="store_true", help="List registered reports")
     parser.add_argument(
-        "--only", default="", help="Override selection with comma-separated job names"
+        "--only", default=ONLY_JOBS, help="Override selection with comma-separated job names"
     )
     parser.add_argument(
         "--validate-only",
@@ -1360,7 +1494,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Return 0 for success, 1 for runtime failure and 2 for blocked inputs."""
     import tempfile
 
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    if not _IN_KERNEL and not _PASTED:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
     args = build_arg_parser().parse_args(notebook_safe_argv(argv))
     if args.list:
         for name, job in JOBS.items():
@@ -1391,7 +1526,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             output = output.expanduser().resolve()
             cfg["output_dir"] = str(output)
         except ERRORS as exc:
-            LOG.error("Settings: %s. Use --init for missing files.", exc)
+            if _PASTED:
+                LOG.error("Check the files in %s. %s", folder, exc)
+            else:
+                LOG.error("Settings: %s. Use --init for missing files.", exc)
             return 2
         try:
             return run_batch(root, folder, cfg, selected, output, args.validate_only)
@@ -1403,5 +1541,81 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 130
 
 
+def run_in_notebook() -> int:
+    """Run once with visible logging and restore the kernel's logging state."""
+    if _PASTED:
+        root = REPO_DIR.expanduser().resolve()
+        missing = [p for p in (root / "scripts", root / SETTINGS_DIR) if not p.is_dir()]
+        if missing:
+            sys.stdout.write(
+                f"Could not find {missing[0]}.\n"
+                "Set PROJECT_FOLDER near the top of this cell to the extracted folder "
+                "containing scripts and planning_settings. Rerun this cell.\n"
+            )
+            return 2
+    # Use a temporary handler since Jupyter may already have configured root logging.
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    old_level, propagate, disabled = LOG.level, LOG.propagate, LOG.disabled
+    LOG.setLevel(logging.INFO)
+    LOG.propagate = False
+    LOG.disabled = False
+    LOG.addHandler(handler)
+    try:
+        packages.cache_clear()
+        if _PASTED:
+            LOG.info("Checking inputs in %s", REPO_DIR.resolve())
+        # Ignore -f and other kernel arguments. Retain explicit flags passed by %run.
+        try:
+            return main([] if _PASTED else sys.argv[1:])
+        except SystemExit as exc:
+            return int(exc.code or 0)
+    finally:
+        LOG.removeHandler(handler)
+        handler.close()
+        LOG.setLevel(old_level)
+        LOG.propagate, LOG.disabled = propagate, disabled
+
+
+def show_notebook_results(folder: Path) -> Any:
+    """Show the exact run just completed and return its summary for later cells."""
+    summary = folder / SUMMARY_FILENAME
+    if not summary.is_file():
+        sys.stdout.write(f"No summary was written. Check the messages above and {folder}.\n")
+        return None
+    with summary.open(encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    for row in rows:
+        if row["status"] == "FAILED":
+            sys.stdout.write(f"{row['job']} failed. {row['detail']}\n")
+    issues = folder / "archive" / "archive_issues.csv"
+    if issues.is_file():
+        with issues.open(encoding="utf-8-sig", newline="") as handle:
+            for issue in csv.DictReader(handle):
+                if issue["severity"] == "REVIEW":
+                    sys.stdout.write(f"Review {issue['start_date']}. {issue['action']}\n")
+    try:
+        import pandas as pd
+        from IPython.display import display  # ty: ignore[import-not-found]
+    except ImportError:
+        for row in rows:
+            sys.stdout.write(f"{row['job']}  {row['status']}  {row['detail']}\n")
+        return rows
+    table = pd.DataFrame.from_records(rows)
+    display(table[["job", "status", "warnings", "seconds", "folder"]])
+    return table
+
+
+# Clear previous results when a planner pastes and runs the cell again.
+run_folder: Optional[Path] = None
+run_summary: Any = None
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if _IN_KERNEL or _PASTED:
+        exit_code = run_in_notebook()
+        if run_folder is not None:
+            run_summary = show_notebook_results(run_folder)
+        if exit_code:
+            sys.stdout.write(f"Runner returned {exit_code}. Check the messages above.\n")
+    else:
+        raise SystemExit(main())
