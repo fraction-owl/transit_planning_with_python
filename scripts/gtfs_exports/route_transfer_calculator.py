@@ -49,7 +49,7 @@ Outputs:
       with the number of qualifying stop pairs, nearest walk distance, and the
       shortest feasible wait observed.
 
-Defaults come from the CONFIGURATION block; ``--gtfs-dir`` / ``--output-dir`` /
+Defaults come from the CONFIGURATION block; ``--gtfs-path`` / ``--output-dir`` /
 ``--day`` / ``--service-date`` / ``--log-level`` override them, so the script can run from a
 notebook or the command line.
 
@@ -87,7 +87,7 @@ from shapely.geometry import Point
 # stop_times.txt. For transfers between agencies, merge their feeds first with
 # gtfs_feed_merger.py and point this at the merged feed. Use raw strings (r"")
 # for Windows paths.
-GTFS_FOLDER: str = r"Path\To\Your\GTFS_Folder"
+GTFS_PATH: str = r"Path\To\Your\GTFS_Folder"
 
 # Folder where the output CSV(s) are written.
 OUTPUT_DIR: Path = Path(r"Path\To\Output_Folder")
@@ -1632,8 +1632,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--gtfs-dir",
-        default=GTFS_FOLDER,
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        default=GTFS_PATH,
         help="GTFS feed folder or .zip (merge several agencies first with gtfs_feed_merger.py).",
     )
     parser.add_argument(
@@ -1679,12 +1681,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    gtfs_dir = str(args.gtfs_dir)
+    gtfs_dir = str(args.gtfs_path)
     output_dir = Path(args.output_dir)
     if not gtfs_dir or gtfs_dir == _PLACEHOLDER_FEED or output_dir == _PLACEHOLDER_OUTPUT:
         logging.warning(
             "The GTFS feed folder and/or the output folder are still set to placeholder "
-            "values. Update the CONFIGURATION section or pass --gtfs-dir/--output-dir."
+            "values. Update the CONFIGURATION section or pass --gtfs-path/--output-dir."
         )
         return 2
 

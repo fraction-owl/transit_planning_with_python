@@ -44,12 +44,12 @@ GTFS_CRS = "EPSG:4326"  # Standard CRS for GTFS (WGS 84)
 ExportKind = Literal["stops", "lines", "both"]
 
 # REQUIRED: Default path to the GTFS feed, as a folder of .txt files or a .zip
-DEFAULT_GTFS_DIR: Optional[Path] = Path(r"/path/to/your/default_gtfs_folder")  # <-- EDIT ME
+DEFAULT_GTFS_PATH: Optional[Path] = Path(r"/path/to/your/default_gtfs_folder")  # <-- EDIT ME
 
 # REQUIRED: Default path to the directory where Shapefiles will be saved
 DEFAULT_OUTPUT_DIR: Optional[Path] = Path(r"/path/to/your/default_output_folder")  # <-- EDIT ME
 # Set to None if you always want to provide paths as arguments
-# DEFAULT_GTFS_DIR = None
+# DEFAULT_GTFS_PATH = None
 # DEFAULT_OUTPUT_DIR = None
 
 # If True, additionally write one shapefile per route (grouped through the
@@ -624,7 +624,7 @@ def gtfs_to_shapefiles(
 
     Args:
         gtfs_dir: Path to the GTFS feed folder or ``.zip``. If None, uses
-                  DEFAULT_GTFS_DIR from module configuration.
+                  DEFAULT_GTFS_PATH from module configuration.
         output_dir: Path to the output directory. If None, uses
                     DEFAULT_OUTPUT_DIR from module configuration.
         kind: Specifies elements to export ("stops", "lines", "both").
@@ -643,7 +643,7 @@ def gtfs_to_shapefiles(
         IOError: If shapefiles cannot be written to the output directory.
     """
     # Resolve paths using defaults if arguments are None
-    resolved_gtfs_dir = gtfs_dir if gtfs_dir is not None else DEFAULT_GTFS_DIR
+    resolved_gtfs_dir = gtfs_dir if gtfs_dir is not None else DEFAULT_GTFS_PATH
     resolved_output_dir = output_dir if output_dir is not None else DEFAULT_OUTPUT_DIR
     resolved_split = split_by_route if split_by_route is not None else SPLIT_BY_ROUTE
 
@@ -655,7 +655,7 @@ def gtfs_to_shapefiles(
 
     logging.info("-" * 50)
     logging.info("Starting GTFS to Shapefile conversion...")
-    logging.info("Input GTFS Directory: %s", resolved_gtfs_dir)
+    logging.info("Input GTFS feed: %s", resolved_gtfs_dir)
     logging.info("Output Directory: %s", resolved_output_dir)
     logging.info("Export Type: %s", kind)
     logging.info("Split lines by route: %s", resolved_split)
@@ -729,11 +729,11 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if DEFAULT_GTFS_DIR == Path(r"/path/to/your/default_gtfs_folder") or DEFAULT_OUTPUT_DIR == Path(
-        r"/path/to/your/default_output_folder"
-    ):
+    if DEFAULT_GTFS_PATH == Path(
+        r"/path/to/your/default_gtfs_folder"
+    ) or DEFAULT_OUTPUT_DIR == Path(r"/path/to/your/default_output_folder"):
         logging.warning(
-            "DEFAULT_GTFS_DIR and/or DEFAULT_OUTPUT_DIR are still set to their default "
+            "DEFAULT_GTFS_PATH and/or DEFAULT_OUTPUT_DIR are still set to their default "
             "placeholder values. Please update them in the CONFIGURATION section before running."
         )
         return 2

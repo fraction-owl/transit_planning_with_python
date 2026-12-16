@@ -88,8 +88,8 @@ else:
 # CONFIGURATION -- EDIT HERE
 # =============================================================================
 # === BEGIN CONFIG ===
-BEFORE_GTFS_DIR = Path(r"Path\To\Current_GTFS\current_gtfs.zip")
-AFTER_GTFS_DIR = Path(r"Path\To\Concept_GTFS\concept_gtfs.zip")
+BEFORE_GTFS_PATH = Path(r"Path\To\Current_GTFS\current_gtfs.zip")
+AFTER_GTFS_PATH = Path(r"Path\To\Concept_GTFS\concept_gtfs.zip")
 OUTPUT_DIR = Path(r"Path\To\Output_Folder")
 
 # 'after_routes': partial concept vs full current feed. 'all_stops': inventories.
@@ -1721,8 +1721,8 @@ def run_compare(
     stop_cluster_name_field: str | None = None,
 ) -> dict[str, Any]:
     """Notebook-friendly entry point. Defaults are read at call time, not import."""
-    before_path = resolve_path(Path(before_dir if before_dir is not None else BEFORE_GTFS_DIR))
-    after_path = resolve_path(Path(after_dir if after_dir is not None else AFTER_GTFS_DIR))
+    before_path = resolve_path(Path(before_dir if before_dir is not None else BEFORE_GTFS_PATH))
+    after_path = resolve_path(Path(after_dir if after_dir is not None else AFTER_GTFS_PATH))
     output_root = resolve_path(Path(out_dir if out_dir is not None else OUTPUT_DIR))
     threshold = float(threshold_feet if threshold_feet is not None else RELOCATE_THRESHOLD_FEET)
     context = include_route_context if include_route_context is not None else ENABLE_ROUTE_CONTEXT
@@ -1940,8 +1940,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=PRIMARY_STOP_KEY,
         help="Cross-feed stop identifier; GTFS joins always use stop_id",
     )
-    parser.add_argument("--before", type=Path, default=BEFORE_GTFS_DIR)
-    parser.add_argument("--after", type=Path, default=AFTER_GTFS_DIR)
+    parser.add_argument("--before", type=Path, default=BEFORE_GTFS_PATH)
+    parser.add_argument("--after", type=Path, default=AFTER_GTFS_PATH)
     parser.add_argument("--out", type=Path, default=OUTPUT_DIR)
     parser.add_argument("--threshold-feet", type=float, default=RELOCATE_THRESHOLD_FEET)
     parser.add_argument("--scope", choices=["after_routes", "all_stops"], default=SCOPE_MODE)

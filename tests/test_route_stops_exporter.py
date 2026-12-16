@@ -204,7 +204,7 @@ def test_main_returns_2_on_placeholder_paths() -> None:
 
 def test_main_returns_2_when_no_routes_selected(tmp_path: Path) -> None:
     feed = _write_feed(tmp_path)
-    rc = target.main(["--gtfs-dir", str(feed), "--output-dir", str(tmp_path / "out")])
+    rc = target.main(["--gtfs-path", str(feed), "--output-dir", str(tmp_path / "out")])
     assert rc == 2
     assert not (tmp_path / "out").exists()
 
@@ -214,7 +214,7 @@ def test_main_cli_flags_run_end_to_end(tmp_path: Path) -> None:
     out = tmp_path / "out"
     rc = target.main(
         [
-            "--gtfs-dir",
+            "--gtfs-path",
             str(feed),
             "--output-dir",
             str(out),
@@ -232,7 +232,7 @@ def test_main_cli_flags_run_end_to_end(tmp_path: Path) -> None:
 def test_main_returns_1_on_bad_feed(tmp_path: Path) -> None:
     rc = target.main(
         [
-            "--gtfs-dir",
+            "--gtfs-path",
             str(tmp_path / "missing"),
             "--output-dir",
             str(tmp_path / "out"),

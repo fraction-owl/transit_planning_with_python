@@ -157,7 +157,7 @@ def test_main_runs_after_config_edit(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     """The documented edit-CONFIG-then-run workflow must reach run()."""
     calls: list[dict] = []
     monkeypatch.setattr(school_mod, "run", lambda **kw: calls.append(kw))
-    monkeypatch.setattr(school_mod, "GTFS_DIR", tmp_path / "gtfs")
+    monkeypatch.setattr(school_mod, "GTFS_PATH", tmp_path / "gtfs")
     monkeypatch.setattr(school_mod, "SCHOOLS_PATH", tmp_path / "schools")
     assert school_mod.main([]) == 0
     assert len(calls) == 1

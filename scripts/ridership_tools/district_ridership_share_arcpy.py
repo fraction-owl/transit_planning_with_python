@@ -85,7 +85,7 @@ except NameError:
 
 # INPUTS ----------------------------------------------------------------------
 # GTFS feed: a folder, a stops.txt path, or a .zip archive of the feed.
-GTFS_INPUT = r"Path\To\Your\GTFS_data"
+GTFS_PATH = r"Path\To\Your\GTFS_data"
 
 # Stop-level ridership Excel. Column names are configurable below; defaults
 # match the Ridecheck RIDERSHIP_BY_ROUTE_AND_STOP_(ALL_TIME_PERIODS) export.
@@ -1500,7 +1500,7 @@ def run_analysis(args: argparse.Namespace) -> None:
     arcpy.env.workspace = work_gdb
     logging.info("Workspace: %s", work_gdb)
 
-    stops_df = filter_stops(load_gtfs_stops(args.gtfs_input), args.gtfs_join_key)
+    stops_df = filter_stops(load_gtfs_stops(args.gtfs_path), args.gtfs_join_key)
     stop_ridership = load_stop_ridership(
         args.excel_file, args.routes, args.routes_exclude, args.time_periods
     )
@@ -1538,7 +1538,7 @@ def run_analysis(args: argparse.Namespace) -> None:
     write_output_workbook(out_xlsx, district_df, alloc_df, recon_df)
 
     effective_settings = [
-        f"GTFS input:          {args.gtfs_input}",
+        f"GTFS input:          {args.gtfs_path}",
         f"Ridership Excel:     {args.excel_file}",
         f"Districts layer:     {args.districts_fc}",
         f"District field:      {args.district_field}",
@@ -1564,7 +1564,7 @@ def run_analysis(args: argparse.Namespace) -> None:
         args.output_dir,
         effective_settings=effective_settings,
         fingerprints=input_fingerprints(
-            args.gtfs_input, args.excel_file, args.districts_fc, stop_ids_file
+            args.gtfs_path, args.excel_file, args.districts_fc, stop_ids_file
         ),
     )
     if not log_ok and REQUIRE_RUN_LOG:
@@ -1620,8 +1620,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument(
-        "--gtfs-input",
-        default=GTFS_INPUT,
+        "--gtfs-path",
+        "--gtfs-input",  # earlier name, still accepted
+        dest="gtfs_path",
+        default=GTFS_PATH,
         help="GTFS feed: a folder, a stops.txt path, or a .zip archive.",
     )
     p.add_argument(
@@ -1728,7 +1730,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     still_placeholder = [
         name
         for name, value in (
-            ("GTFS_INPUT / --gtfs-input", args.gtfs_input),
+            ("GTFS_PATH / --gtfs-path", args.gtfs_path),
             ("EXCEL_FILE / --excel-file", args.excel_file),
             ("DISTRICTS_FC / --districts-fc", args.districts_fc),
             ("OUTPUT_DIR / --output-dir", args.output_dir),

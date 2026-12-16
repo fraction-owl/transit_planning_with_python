@@ -49,7 +49,7 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 # ---- GTFS input
-GTFS_DIR: Path = Path(r"Path\To\Your\GTFS_Folder")
+GTFS_PATH: Path = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip
 
 # Use stop_code as the logical stop key (True) or stop_id (False).
 # stop_code is recommended when one curb-side stop is split across multiple
@@ -653,8 +653,8 @@ def main() -> int:
 
     # 1. Load GTFS (only the files this analysis uses).
     gtfs_files = ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt")
-    validate_gtfs_files_exist(str(GTFS_DIR), files=gtfs_files)
-    g = load_gtfs_data(str(GTFS_DIR), files=gtfs_files)
+    validate_gtfs_files_exist(str(GTFS_PATH), files=gtfs_files)
+    g = load_gtfs_data(str(GTFS_PATH), files=gtfs_files)
     stops = g["stops"]
     routes = g["routes"]
     trips = g["trips"]

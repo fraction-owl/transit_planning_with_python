@@ -32,8 +32,8 @@ active.
 Typical usage
 -------------
 Update the paths in the CONFIGURATION section (or pass the matching CLI flags, e.g.
-``--shuttles-csv``, ``--gtfs-dir``, ``--output-dir``) and run with ArcGIS Pro's Python.
-Without ``--gtfs-dir`` the script runs in prep-only mode (no route rollup). Run
+``--shuttles-csv``, ``--gtfs-path``, ``--output-dir``) and run with ArcGIS Pro's Python.
+Without ``--gtfs-path`` the script runs in prep-only mode (no route rollup). Run
 unedited in an interactive session, it prompts for the registry CSV, the output
 folder, and the optional GTFS folder instead of exiting.
 
@@ -83,7 +83,7 @@ SELF_PATH: Final[Path] = (
 # are read with the engines ArcGIS Pro already bundles (xlrd for legacy
 # .xls, openpyxl for .xlsx).
 SHUTTLES_CSV = Path(r"Path\To\Your\private_shuttles.csv")  # the operator registry file
-GTFS_DIR: Path | None = None  # GTFS feed folder or .zip; None → skip the route rollup
+GTFS_PATH: Path | None = None  # GTFS feed folder or .zip; None → skip the route rollup
 OUTPUT_DIR = Path(r"Path\To\Your\Output_Folder")  # where all outputs are written
 
 # Excel registries only: which sheet to read — a 0-based index or a sheet
@@ -1061,7 +1061,7 @@ def run(
 
     Unset args fall back to the CONFIGURATION block, so ``m.SHUTTLES_CSV = ...;
     m.run()`` works after a plain import. The route rollup only runs when a
-    GTFS folder is configured (``GTFS_DIR`` or ``--gtfs-dir``); without one the
+    GTFS folder is configured (``GTFS_PATH`` or ``--gtfs-path``); without one the
     script is a pure registry-prep step. When *active_as_of* (or
     ``ACTIVE_AS_OF``) is set, the rollup counts only shuttles active on that
     date; the clean registry, worklist, and POI layer always keep every site.
@@ -1076,7 +1076,7 @@ def run(
             ``REQUIRE_RUN_LOG`` is enabled.
     """
     shuttles_csv = Path(SHUTTLES_CSV if shuttles_csv is None else shuttles_csv)
-    gtfs_dir = GTFS_DIR if gtfs_dir is None else Path(gtfs_dir)
+    gtfs_dir = GTFS_PATH if gtfs_dir is None else Path(gtfs_dir)
     output_dir = Path(OUTPUT_DIR if output_dir is None else output_dir)
     use_shape_buffer = USE_SHAPE_BUFFER if use_shape_buffer is None else use_shape_buffer
     buffer_dist_ft = BUFFER_DIST_FT if buffer_dist_ft is None else buffer_dist_ft
@@ -1128,7 +1128,7 @@ def run(
 
     coverage: pd.DataFrame | None = None
     if gtfs_dir is None:
-        logging.info("No GTFS folder configured; skipping the route coverage rollup.")
+        logging.info("No GTFS feed configured; skipping the route coverage rollup.")
     else:
         target_sr = arcpy.SpatialReference(projected_wkid)
 
@@ -1302,9 +1302,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Excel registries only: sheet name or 0-based index to read.",
     )
     parser.add_argument(
-        "--gtfs-dir",
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
         type=Path,
-        default=GTFS_DIR,
+        default=GTFS_PATH,
         help="GTFS feed folder or .zip; omit to skip the route rollup.",
     )
     parser.add_argument(
@@ -1420,8 +1422,8 @@ def _guided_path_setup(args: argparse.Namespace) -> bool:
                 must_exist=False,
                 default=Path("output"),
             )
-        if args.gtfs_dir is None:
-            args.gtfs_dir = prompt_for_path(
+        if args.gtfs_path is None:
+            args.gtfs_path = prompt_for_path(
                 "GTFS feed folder or .zip for the route rollup (press Enter to skip it): ",
                 allow_skip=True,
             )
@@ -1461,7 +1463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         run(
             shuttles_csv=args.shuttles_csv,
-            gtfs_dir=args.gtfs_dir,
+            gtfs_dir=args.gtfs_path,
             output_dir=args.output_dir,
             use_shape_buffer=args.use_shape_buffer,
             buffer_dist_ft=args.buffer_ft,

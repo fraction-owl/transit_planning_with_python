@@ -153,7 +153,7 @@ def _configure_main(
     routes: list[str],
     service_ids: list[str],
 ) -> None:
-    monkeypatch.setattr(mod, "GTFS_FOLDER", str(feed))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(feed))
     monkeypatch.setattr(mod, "GTFS_ROUTE_SHORT_NAMES", routes)
     monkeypatch.setattr(mod, "SERVICE_IDS_TO_INCLUDE", service_ids)
 

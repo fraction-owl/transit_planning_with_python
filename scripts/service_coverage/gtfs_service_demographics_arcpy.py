@@ -97,8 +97,8 @@ STOPS_INPUT_MODE: str = "gtfs"
 # For "shapefile" mode
 STOPS_FEATURE_CLASS: str = r""
 
-# For "gtfs" mode
-GTFS_FOLDER: str = r"Path\To\Your\GTFS_Folder"
+# For "gtfs" mode: the GTFS feed folder or .zip
+GTFS_PATH: str = r"Path\To\Your\GTFS_Folder"
 
 # Optional: filter GTFS to the following route_short_name values.
 # Example: ["101", "202"]. Leave as [] or None to include all routes (network run).
@@ -773,7 +773,7 @@ def make_stops_layer(
 
     # GTFS mode
     if not gtfs_folder or not os.path.exists(gtfs_folder):
-        raise FileNotFoundError(f"GTFS folder not found: {gtfs_folder}")
+        raise FileNotFoundError(f"GTFS feed not found: {gtfs_folder}")
 
     gtfs = load_gtfs_data(
         gtfs_folder,
@@ -1854,7 +1854,7 @@ def write_run_record(by_route: Optional[pd.DataFrame] = None) -> bool:
     ]
     if stops_mode == "gtfs":
         settings += [
-            ("GTFS input", GTFS_FOLDER),
+            ("GTFS input", GTFS_PATH),
             ("Routes", ", ".join(str(r) for r in GTFS_ROUTE_SHORT_NAMES or []) or "all"),
             (
                 "Service IDs",
@@ -1888,7 +1888,7 @@ def write_run_record(by_route: Optional[pd.DataFrame] = None) -> bool:
     return write_run_log(
         _sidecar_folder(FINAL_EXPORT_TARGET),
         format_settings(settings),
-        input_fingerprints(STOPS_INPUT_MODE, STOPS_FEATURE_CLASS, GTFS_FOLDER, DEMOGRAPHICS_FC),
+        input_fingerprints(STOPS_INPUT_MODE, STOPS_FEATURE_CLASS, GTFS_PATH, DEMOGRAPHICS_FC),
     )
 
 
@@ -2147,9 +2147,9 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_FOLDER == r"Path\To\Your\GTFS_Folder":
+    if GTFS_PATH == r"Path\To\Your\GTFS_Folder":
         logging.warning(
-            "GTFS_FOLDER is still set to a placeholder value. "
+            "GTFS_PATH is still set to a placeholder value. "
             "Please update it in the CONFIGURATION section before running."
         )
         return 2
@@ -2162,8 +2162,8 @@ def main() -> int:
         if not arcpy.Exists(STOPS_FEATURE_CLASS):
             raise FileNotFoundError(f"Stops feature class not found: {STOPS_FEATURE_CLASS}")
     elif m == "gtfs":
-        if not os.path.exists(GTFS_FOLDER):
-            raise FileNotFoundError(f"GTFS folder not found: {GTFS_FOLDER}")
+        if not os.path.exists(GTFS_PATH):
+            raise FileNotFoundError(f"GTFS feed not found: {GTFS_PATH}")
     else:
         raise ValueError("STOPS_INPUT_MODE must be 'shapefile' or 'gtfs'.")
 
@@ -2176,11 +2176,11 @@ def main() -> int:
         if m == "gtfs":
             # calendar.txt is logged in full so the user can confirm (or pick) the
             # service_id; a requested service_id with no trips stops the run here.
-            _check_service_selection(GTFS_FOLDER, SERVICE_IDS_TO_INCLUDE)
+            _check_service_selection(GTFS_PATH, SERVICE_IDS_TO_INCLUDE)
         stops_layer = make_stops_layer(
             mode=STOPS_INPUT_MODE,
             shapefile_fc=STOPS_FEATURE_CLASS,
-            gtfs_folder=GTFS_FOLDER,
+            gtfs_folder=GTFS_PATH,
             route_short_names=GTFS_ROUTE_SHORT_NAMES,
             service_ids=SERVICE_IDS_TO_INCLUDE,
             layer_name="stops_for_buffering",
@@ -2217,7 +2217,7 @@ def main() -> int:
             _run_network_total(stops_layer, demographics_fc=working_fc)
         if run_by_route:
             by_route_df = _run_by_route(
-                GTFS_FOLDER,
+                GTFS_PATH,
                 list(GTFS_ROUTE_SHORT_NAMES or []),
                 SERVICE_IDS_TO_INCLUDE,
                 demographics_fc=working_fc,

@@ -247,7 +247,7 @@ def test_run_analysis_applies_stop_whitelist_file(
     out_dir = tmp_path / "out"
     args = argparse.Namespace(
         work_dir=str(tmp_path),
-        gtfs_input="gtfs",
+        gtfs_path="gtfs",
         excel_file=excel,
         districts_fc="districts.shp",
         district_field="DISTRICT",
@@ -420,7 +420,7 @@ def test_failed_run_log_removes_workbook(
     monkeypatch.setattr(mod, "write_run_log", lambda *a, **k: False)
     args = argparse.Namespace(
         work_dir=str(tmp_path),
-        gtfs_input="gtfs",
+        gtfs_path="gtfs",
         excel_file="ridership.xlsx",
         districts_fc="districts.shp",
         district_field="DISTRICT",

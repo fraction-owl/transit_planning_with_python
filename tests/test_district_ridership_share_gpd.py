@@ -81,7 +81,7 @@ def _write_inputs(tmp_path: Path) -> dict[str, str]:
 
 def _cli(paths: dict[str, str], *extra: str) -> list[str]:
     return [
-        "--gtfs-input",
+        "--gtfs-path",
         paths["gtfs"],
         "--excel-file",
         paths["excel"],

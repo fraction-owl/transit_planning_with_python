@@ -47,7 +47,7 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 DISTRICTS_FC = r"Path\To\Your\Districts.shp"
-GTFS_DIR = r"Path\To\Your\GTFS_data"
+GTFS_PATH = r"Path\To\Your\GTFS_data"  # GTFS feed folder or .zip
 GTFS_FILES = ["routes.txt", "stops.txt", "trips.txt", "stop_times.txt"]
 
 TARGET_EPSG = 2248
@@ -497,12 +497,12 @@ def main() -> int:
         CONFIGURATION values are still placeholders.
     """
     if (
-        GTFS_DIR == r"Path\To\Your\GTFS_data"
+        GTFS_PATH == r"Path\To\Your\GTFS_data"
         or DISTRICTS_FC == r"Path\To\Your\Districts.shp"
         or OUTPUT_DIR == r"Path\To\Your\Output_Folder"
     ):
         logging.warning(
-            "GTFS_DIR, DISTRICTS_FC, and/or OUTPUT_DIR are still set to placeholder values. "
+            "GTFS_PATH, DISTRICTS_FC, and/or OUTPUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -513,7 +513,7 @@ def main() -> int:
     arcpy.env.workspace = work_gdb
     logging.info("Workspace: %s", work_gdb)
 
-    gtfs = load_gtfs_data(GTFS_DIR, GTFS_FILES)
+    gtfs = load_gtfs_data(GTFS_PATH, GTFS_FILES)
     stops_df = filter_stops(gtfs)
 
     csv_path = os.path.abspath(os.path.join(WORK_DIR, "filtered_stops.csv"))

@@ -81,7 +81,7 @@ from shapely.ops import substring
 #   - routes.txt
 #   - shapes.txt (optional; without it only the within-route check can
 #     report skipped stops, and the log says which checks did not run)
-GTFS_DIR = Path("/path/to/gtfs_directory")
+GTFS_PATH = Path("/path/to/gtfs_directory")
 
 # Output directory and filenames.
 # The main CSV will contain one row per detected skipped-stop segment.
@@ -2165,8 +2165,8 @@ def prepare_gtfs_context() -> GTFSContext:
     # Fail before loading the feed if distances cannot be measured.
     metres_per_unit = crs_metres_per_unit(PROJECTED_CRS)
 
-    logging.info("Loading GTFS tables from: %s", GTFS_DIR)
-    tables = load_gtfs_tables(GTFS_DIR)
+    logging.info("Loading GTFS tables from: %s", GTFS_PATH)
+    tables = load_gtfs_tables(GTFS_PATH)
 
     stops_df = tables["stops"]
     trips_df = tables["trips"]
@@ -2559,9 +2559,9 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_DIR == Path("/path/to/gtfs_directory"):
+    if GTFS_PATH == Path("/path/to/gtfs_directory"):
         logging.warning(
-            "GTFS_DIR is still set to a placeholder value. "
+            "GTFS_PATH is still set to a placeholder value. "
             "Please update it in the CONFIGURATION section before running."
         )
         return 2

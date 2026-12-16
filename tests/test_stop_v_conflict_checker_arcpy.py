@@ -29,7 +29,7 @@ def test_resolve_stops_path_copies_stops_out_of_zipped_feed(
 ) -> None:
     zipped = FIXTURES / "mock_gtfs_dc.zip"
     monkeypatch.setattr(target, "STOPS_TXT_PATH", "")
-    monkeypatch.setattr(target, "GTFS_DIR", str(zipped))
+    monkeypatch.setattr(target, "GTFS_PATH", str(zipped))
     out_dir = tmp_path / "out"
 
     resolved = Path(target._resolve_stops_path(out_dir))
@@ -44,7 +44,7 @@ def test_resolve_stops_path_folder_returns_stops_txt(
 ) -> None:
     (tmp_path / "stops.txt").write_text("stop_id,stop_lat,stop_lon\n1,38.9,-77.0\n")
     monkeypatch.setattr(target, "STOPS_TXT_PATH", "")
-    monkeypatch.setattr(target, "GTFS_DIR", str(tmp_path))
+    monkeypatch.setattr(target, "GTFS_PATH", str(tmp_path))
     assert target._resolve_stops_path(tmp_path / "out") == str(tmp_path / "stops.txt")
 
 
@@ -55,6 +55,6 @@ def test_resolve_stops_path_zip_without_stops_raises(
     with zipfile.ZipFile(zipped, "w") as zf:
         zf.writestr("routes.txt", "route_id\n1\n")
     monkeypatch.setattr(target, "STOPS_TXT_PATH", "")
-    monkeypatch.setattr(target, "GTFS_DIR", str(zipped))
+    monkeypatch.setattr(target, "GTFS_PATH", str(zipped))
     with pytest.raises(FileNotFoundError, match="stops.txt"):
         target._resolve_stops_path(tmp_path / "out")

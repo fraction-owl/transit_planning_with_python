@@ -108,7 +108,7 @@ ANALYSIS_MODE = "network"  # Options: "network", "route", "stop"
 SERVICE_AREA_METHOD = "stop_buffer"  # Options: "stop_buffer", "route_buffer", "isochrone"
 
 # Paths
-GTFS_DATA_PATH = r"Path\To\GTFS_data_folder"
+GTFS_PATH = r"Path\To\GTFS_data_folder"  # GTFS feed folder or .zip
 # A .zip holding the shapefile also works.
 DEMOGRAPHICS_SHP_PATH = r"Path\To\census_blocks.shp"
 OUTPUT_DIRECTORY = r"Path\To\Output"
@@ -3102,7 +3102,7 @@ def run(
     """Run the catchment-area analysis.
 
     Unset args fall back to the CONFIGURATION block at the top of this file, so
-    ``m.GTFS_DATA_PATH = ...; m.run()`` works after a plain import. The structural
+    ``m.GTFS_PATH = ...; m.run()`` works after a plain import. The structural
     settings ``SYNTHETIC_FIELDS``, ``REQUIRED_GTFS_FILES``, and
     ``ROUTE_GEOMETRY_GTFS_FILE`` are always read from the config block.
     """
@@ -3110,7 +3110,7 @@ def run(
     service_area_method = (
         SERVICE_AREA_METHOD if service_area_method is None else service_area_method
     )
-    gtfs_data_path = GTFS_DATA_PATH if gtfs_data_path is None else gtfs_data_path
+    gtfs_data_path = GTFS_PATH if gtfs_data_path is None else gtfs_data_path
     demographics_shp_path = (
         DEMOGRAPHICS_SHP_PATH if demographics_shp_path is None else demographics_shp_path
     )
@@ -3579,7 +3579,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("stop_buffer", "route_buffer", "isochrone"),
         help="How each catchment polygon is built.",
     )
-    parser.add_argument("--gtfs-path", default=GTFS_DATA_PATH, help="GTFS data folder.")
+    parser.add_argument("--gtfs-path", default=GTFS_PATH, help="GTFS feed folder or .zip.")
     parser.add_argument(
         "--demographics-shp", default=DEMOGRAPHICS_SHP_PATH, help="Demographics shapefile."
     )
@@ -3787,12 +3787,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     if (
-        str(args.gtfs_path) == GTFS_DATA_PATH
+        str(args.gtfs_path) == GTFS_PATH
         or str(args.demographics_shp) == DEMOGRAPHICS_SHP_PATH
         or str(args.output_dir) == OUTPUT_DIRECTORY
     ):
         logging.warning(
-            "GTFS_DATA_PATH, DEMOGRAPHICS_SHP_PATH, and/or OUTPUT_DIRECTORY are still set to "
+            "GTFS_PATH, DEMOGRAPHICS_SHP_PATH, and/or OUTPUT_DIRECTORY are still set to "
             "their default placeholder values. Update the CONFIGURATION section (or pass "
             "--gtfs-path/--demographics-shp/--output-dir) before running."
         )

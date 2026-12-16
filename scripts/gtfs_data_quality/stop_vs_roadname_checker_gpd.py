@@ -52,7 +52,7 @@ from rapidfuzz import fuzz, process
 # === BEGIN CONFIG ===
 
 # Paths to input files
-GTFS_FOLDER = r"path\to\your\GTFS\folder"  # Replace with your GTFS folder path
+GTFS_PATH = r"path\to\your\GTFS\folder"  # GTFS feed folder or .zip
 
 # A .zip holding the shapefile also works.
 ROADWAYS_PATH = r"path\to\your\roadways.shp"  # Replace with your roadways centerline shapefile path
@@ -1317,9 +1317,9 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_FOLDER == r"path\to\your\GTFS\folder" or OUTPUT_DIR == r"path\to\output\directory":
+    if GTFS_PATH == r"path\to\your\GTFS\folder" or OUTPUT_DIR == r"path\to\output\directory":
         logging.warning(
-            "GTFS_FOLDER and/or OUTPUT_DIR are still set to placeholder values. "
+            "GTFS_PATH and/or OUTPUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -1335,7 +1335,7 @@ def main() -> int:
     # ------------------------------------------------------------------
     # 3. Load GTFS data (only stops.txt is required for this task)
     # ------------------------------------------------------------------
-    gtfs_data = load_gtfs_data(GTFS_FOLDER, files=["stops.txt"])
+    gtfs_data = load_gtfs_data(GTFS_PATH, files=["stops.txt"])
     stops_df = gtfs_data["stops"]  # key name = file name w/o ".txt"
     stops_gdf = load_stops(stops_df)  # validate and convert to GDF
 

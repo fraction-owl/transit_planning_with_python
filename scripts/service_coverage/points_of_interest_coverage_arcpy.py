@@ -37,7 +37,7 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 # Top-level directories
-GTFS_DIR = Path(r"Path\To\Your\GTFS_Data")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"Path\To\Your\GTFS_Data")  # GTFS feed folder or .zip
 # SHP_INPUT_DIR = Path(r"data/shapefiles")  # folder with .shp layers to test
 SHP_INPUT_DIR = Path(r"Path\To\Your\Shapefile_Data_Directory")  # folder with .shp layers to test
 OUTPUT_DIR = Path(r"Path\To\Your\Output_Folder")  # where CSVs and GDB output are written
@@ -1320,12 +1320,12 @@ def main() -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     if (
-        GTFS_DIR == Path(r"Path\To\Your\GTFS_Data")
+        GTFS_PATH == Path(r"Path\To\Your\GTFS_Data")
         or SHP_INPUT_DIR == Path(r"Path\To\Your\Shapefile_Data_Directory")
         or OUTPUT_DIR == Path(r"Path\To\Your\Output_Folder")
     ):
         logging.warning(
-            "GTFS_DIR, SHP_INPUT_DIR, and/or OUTPUT_DIR are still set to placeholder values. "
+            "GTFS_PATH, SHP_INPUT_DIR, and/or OUTPUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -1341,8 +1341,8 @@ def main() -> int:
 
     route_buffers_fc = str(gdb_path / "route_buffers")
 
-    _add_message(f"Loading GTFS from {GTFS_DIR}", "INFO")
-    tables = _load_gtfs_tables(GTFS_DIR)
+    _add_message(f"Loading GTFS from {GTFS_PATH}", "INFO")
+    tables = _load_gtfs_tables(GTFS_PATH)
 
     _add_message("Loading designated shapefile definitions", "INFO")
     layers, target_sr = _load_layers(LAYER_SPECS, SHP_INPUT_DIR)

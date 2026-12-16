@@ -42,7 +42,7 @@ Outputs
 Typical usage
 -------------
 Update the paths and ``ROUTE_NAMES`` in the CONFIGURATION section (or pass
-``--gtfs-dir`` / ``--output-dir`` / ``--routes``) and run from a shell,
+``--gtfs-path`` / ``--output-dir`` / ``--routes``) and run from a shell,
 ArcGIS Pro's Python window, or a Jupyter notebook.
 """
 
@@ -69,7 +69,7 @@ CONFIG_END_MARKER: str = "# === END CONFIG ==="
 
 # === BEGIN CONFIG ===
 
-GTFS_DIR: Path = Path(r"Path\To\Your\GTFS_Folder")  # ←–– change me
+GTFS_PATH: Path = Path(r"Path\To\Your\GTFS_Folder")  # ←–– change me (folder or .zip)
 OUTPUT_DIR: Path = Path(r"Path\To\Your\Output_Folder")  # ←–– change me
 
 # Routes to export, e.g. ["101", "102"]. Each name is matched against
@@ -730,7 +730,7 @@ def run(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the feed, resolve the routes, and write both stop tables.
 
-    Unset args fall back to the CONFIGURATION block, so ``m.GTFS_DIR = ...;
+    Unset args fall back to the CONFIGURATION block, so ``m.GTFS_PATH = ...;
     m.run()`` works after a plain import.
 
     Args:
@@ -750,7 +750,7 @@ def run(
         ValueError: If no route name matches the feed, no trips match the
             service filter, or the selected routes serve no kept stops.
     """
-    gtfs_dir = GTFS_DIR if gtfs_dir is None else Path(gtfs_dir)
+    gtfs_dir = GTFS_PATH if gtfs_dir is None else Path(gtfs_dir)
     output_dir = OUTPUT_DIR if output_dir is None else Path(output_dir)
     route_names = ROUTE_NAMES if route_names is None else route_names
     route_names_file = ROUTE_NAMES_FILE if route_names_file is None else route_names_file
@@ -874,7 +874,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--gtfs-dir", type=Path, default=GTFS_DIR, help="GTFS feed folder or .zip archive."
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        type=Path,
+        default=GTFS_PATH,
+        help="GTFS feed folder or .zip archive.",
     )
     parser.add_argument(
         "--output-dir", type=Path, default=OUTPUT_DIR, help="Folder for the CSVs and run log."
@@ -926,10 +931,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         datefmt="%H:%M:%S",
     )
     sentinels = {Path(r"Path\To\Your\GTFS_Folder"), Path(r"Path\To\Your\Output_Folder")}
-    if args.gtfs_dir in sentinels or args.output_dir in sentinels:
+    if args.gtfs_path in sentinels or args.output_dir in sentinels:
         logging.warning(
-            "GTFS_DIR and/or OUTPUT_DIR are still placeholders. Update the configuration "
-            "block or pass --gtfs-dir/--output-dir before running."
+            "GTFS_PATH and/or OUTPUT_DIR are still placeholders. Update the configuration "
+            "block or pass --gtfs-path/--output-dir before running."
         )
         return 2
     if not args.routes and not args.routes_file:
@@ -940,7 +945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         run(
-            gtfs_dir=args.gtfs_dir,
+            gtfs_dir=args.gtfs_path,
             output_dir=args.output_dir,
             route_names=args.routes,
             route_names_file=args.routes_file,

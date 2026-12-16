@@ -410,7 +410,7 @@ def test_main_runs_without_direction_id(tmp_path: Path) -> None:
     )
     out = tmp_path / "out"
     with (
-        patch(f"{_MODULE}.GTFS_FOLDER_PATH", str(feed)),
+        patch(f"{_MODULE}.GTFS_PATH", str(feed)),
         patch(f"{_MODULE}.BASE_OUTPUT_PATH", str(out)),
         patch(f"{_MODULE}.FILTER_ROUTE_SHORT_NAMES", []),
         patch(f"{_MODULE}.FILTER_SERVICE_IDS", []),
@@ -911,7 +911,7 @@ def test_main_timepoints_only_without_timepoints_returns_1(tmp_path: Path) -> No
     # gtfs_basic has no timepoint column, so every stop is treated as timepoint = 0
     out = tmp_path / "out"
     with (
-        patch(f"{_MODULE}.GTFS_FOLDER_PATH", str(_gtfs_basic_without_frequencies(tmp_path))),
+        patch(f"{_MODULE}.GTFS_PATH", str(_gtfs_basic_without_frequencies(tmp_path))),
         patch(f"{_MODULE}.BASE_OUTPUT_PATH", str(out)),
         patch(f"{_MODULE}.TIMEPOINTS_ONLY", True),
     ):
@@ -921,7 +921,7 @@ def test_main_timepoints_only_without_timepoints_returns_1(tmp_path: Path) -> No
 
 def test_main_blank_paths_return_2() -> None:
     with (
-        patch(f"{_MODULE}.GTFS_FOLDER_PATH", ""),
+        patch(f"{_MODULE}.GTFS_PATH", ""),
         patch(f"{_MODULE}.BASE_OUTPUT_PATH", "  "),
     ):
         assert main() == 2
@@ -930,7 +930,7 @@ def test_main_blank_paths_return_2() -> None:
 def test_main_exports_gtfs_basic_fixture(tmp_path: Path) -> None:
     out = tmp_path / "out"
     with (
-        patch(f"{_MODULE}.GTFS_FOLDER_PATH", str(_gtfs_basic_without_frequencies(tmp_path))),
+        patch(f"{_MODULE}.GTFS_PATH", str(_gtfs_basic_without_frequencies(tmp_path))),
         patch(f"{_MODULE}.BASE_OUTPUT_PATH", str(out)),
         patch(f"{_MODULE}.TIMEPOINTS_ONLY", False),
     ):
@@ -969,7 +969,7 @@ def _write_feed(folder: Path, **files: str) -> Path:
 def _run_main(feed: Path, out: Path, **settings: Any) -> int:
     patches = {"FILTER_ROUTE_SHORT_NAMES": [], "FILTER_SERVICE_IDS": [], "SERVICE_DATE": ""}
     with (
-        patch(f"{_MODULE}.GTFS_FOLDER_PATH", str(feed)),
+        patch(f"{_MODULE}.GTFS_PATH", str(feed)),
         patch(f"{_MODULE}.BASE_OUTPUT_PATH", str(out)),
         patch(f"{_MODULE}.TODS_PATH", ""),
         patch(f"{_MODULE}.TIMEPOINTS_ONLY", False),
@@ -1378,7 +1378,7 @@ def test_main_lists_tods_movements_for_mock_express_block(tmp_path: Path) -> Non
     from scripts.field_tools.printable_block_schedules import main
 
     with (
-        patch(f"{_MODULE}.GTFS_FOLDER_PATH", str(MOCK_GTFS)),
+        patch(f"{_MODULE}.GTFS_PATH", str(MOCK_GTFS)),
         patch(f"{_MODULE}.BASE_OUTPUT_PATH", str(tmp_path)),
         patch(f"{_MODULE}.TODS_PATH", str(MOCK_TODS)),
         patch(f"{_MODULE}.FILTER_ROUTE_SHORT_NAMES", ["20"]),

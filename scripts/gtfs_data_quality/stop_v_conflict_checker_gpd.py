@@ -58,7 +58,7 @@ OVERWRITE_OUTPUT: bool = True  # False: abort if any enabled output already exis
 
 # --- Input: specify exactly ONE of the following for stops ---
 STOPS_TXT_PATH: str = r""  # e.g., r"C:\data\gtfs\stops.txt"
-GTFS_DIR: str = r"data\gtfs_feed_2025_10_30"  # GTFS feed folder or .zip holding stops.txt
+GTFS_PATH: str = r"data\gtfs_feed_2025_10_30"  # GTFS feed folder or .zip holding stops.txt
 
 # --- Context layers. Any vector format readable by GeoPandas. Each layer must
 # contain POLYGON geometries (road surface, driveway, building footprint);
@@ -164,9 +164,9 @@ def open_gtfs_file(
 def _validate_config() -> None:
     """Validate configuration choices (paths, outputs, exclusivity)."""
     has_stops_txt = bool(STOPS_TXT_PATH.strip())
-    has_gtfs_dir = bool(GTFS_DIR.strip())
+    has_gtfs_dir = bool(GTFS_PATH.strip())
     if has_stops_txt == has_gtfs_dir:
-        raise ValueError("Specify exactly one of STOPS_TXT_PATH or GTFS_DIR.")
+        raise ValueError("Specify exactly one of STOPS_TXT_PATH or GTFS_PATH.")
 
     if not any([EXPORT_CSV, EXPORT_XLSX, EXPORT_GPKG, EXPORT_SHP]):
         raise ValueError("Enable at least one export format.")
@@ -191,9 +191,9 @@ def _resolve_stops_path() -> str:
             raise FileNotFoundError(f"stops.txt not found at: {p}")
         return str(p)
     # Fails now, before any output is written, if the feed has no stops.txt.
-    with open_gtfs_file(GTFS_DIR, "stops.txt"):
+    with open_gtfs_file(GTFS_PATH, "stops.txt"):
         pass
-    return GTFS_DIR
+    return GTFS_PATH
 
 
 def _deg_tolerance_for_meters(lat_deg: float, tol_m: float) -> tuple[float, float]:
@@ -530,10 +530,10 @@ def main() -> int:
     )
     if (
         OUTPUT_DIR == r"projects\my_stop_analysis\output"
-        or GTFS_DIR == r"data\gtfs_feed_2025_10_30"
+        or GTFS_PATH == r"data\gtfs_feed_2025_10_30"
     ):
         logging.warning(
-            "OUTPUT_DIR and/or GTFS_DIR are still set to placeholder values. "
+            "OUTPUT_DIR and/or GTFS_PATH are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2

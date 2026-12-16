@@ -37,9 +37,9 @@ def _config(body: str) -> str:
         'OUTPUT_FILENAME = "routes_summary.xlsx"',  # bare filename
         'SERVICE_TYPES_PATH = ""',  # empty placeholder
         'SHAPEFILE_INPUT: str = "output/stations.shp"',  # forward slashes
-        'GTFS_DIR = Path("/path/to/gtfs_directory")',  # Path(), forward slashes
+        'GTFS_PATH = Path("/path/to/gtfs_directory")',  # Path(), forward slashes
         r'OUTPUT_DIR = r"Path\To\Output_Folder"',  # already raw
-        r'GTFS_DIR = Path(r"C:\GTFS\data")',  # already raw, inside Path()
+        r'GTFS_PATH = Path(r"C:\GTFS\data")',  # already raw, inside Path()
     ],
 )
 def test_raw_string_paths_allows_safe_literals(assignment: str) -> None:
@@ -50,7 +50,7 @@ def test_raw_string_paths_allows_safe_literals(assignment: str) -> None:
     "assignment",
     [
         r'OUTPUT_DIR = "Path\To\Output_Folder"',
-        r'GTFS_DIR = Path("C:\GTFS\data")',
+        r'GTFS_PATH = Path("C:\GTFS\data")',
     ],
 )
 def test_raw_string_paths_flags_plain_backslash_literals(assignment: str) -> None:

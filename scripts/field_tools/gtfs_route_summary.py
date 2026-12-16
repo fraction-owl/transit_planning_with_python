@@ -46,10 +46,10 @@ from openpyxl.utils import get_column_letter
 # ==== CONFIGURATION ==========================================================
 # === BEGIN CONFIG ===
 
-_DEFAULT_GTFS_FOLDER_PATH = r"Path\To\Your\GTFS_Folder"
+_DEFAULT_GTFS_PATH = r"Path\To\Your\GTFS_Folder"
 _DEFAULT_BASE_OUTPUT_PATH = r"Path\To\Your\Output_Folder"
 
-GTFS_FOLDER_PATH = _DEFAULT_GTFS_FOLDER_PATH  # <<< EDIT HERE
+GTFS_PATH = _DEFAULT_GTFS_PATH  # <<< EDIT HERE (GTFS feed folder or .zip)
 BASE_OUTPUT_PATH = _DEFAULT_BASE_OUTPUT_PATH  # <<< EDIT HERE
 OUTPUT_FILENAME = "routes_summary.xlsx"
 DISTANCE_UNIT = "meters"  # meters | kilometers | feet | miles
@@ -1234,12 +1234,9 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    if (
-        GTFS_FOLDER_PATH == _DEFAULT_GTFS_FOLDER_PATH
-        or BASE_OUTPUT_PATH == _DEFAULT_BASE_OUTPUT_PATH
-    ):
+    if GTFS_PATH == _DEFAULT_GTFS_PATH or BASE_OUTPUT_PATH == _DEFAULT_BASE_OUTPUT_PATH:
         logging.warning(
-            "GTFS_FOLDER_PATH and/or BASE_OUTPUT_PATH are still set to their default "
+            "GTFS_PATH and/or BASE_OUTPUT_PATH are still set to their default "
             "placeholder values. Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -1250,7 +1247,7 @@ def main() -> int:
         return 2
 
     logging.info("==== GTFS Route Summary ====")
-    logging.info("GTFS dir      : %s", GTFS_FOLDER_PATH)
+    logging.info("GTFS path     : %s", GTFS_PATH)
     logging.info("Output        : %s", os.path.join(BASE_OUTPUT_PATH, OUTPUT_FILENAME))
     logging.info("Distance unit : %s", DISTANCE_UNIT)
     logging.info("Weekday share : %s", WEEKDAY_DOW_SHARE)
@@ -1258,44 +1255,44 @@ def main() -> int:
     logging.info("Extra holidays: %s", ", ".join(EXTRA_HOLIDAY_DATES) or "(none)")
 
     try:
-        core = load_gtfs_data(GTFS_FOLDER_PATH, files=REQUIRED_GTFS_FILES)
+        core = load_gtfs_data(GTFS_PATH, files=REQUIRED_GTFS_FILES)
 
         calendar_df: Optional[pd.DataFrame] = None
         try:
-            ca = load_gtfs_data(GTFS_FOLDER_PATH, files=("calendar.txt",))
+            ca = load_gtfs_data(GTFS_PATH, files=("calendar.txt",))
             calendar_df = ca.get("calendar")
         except OSError as exc:
             logging.info("calendar.txt unavailable: %s", exc)
 
         calendar_dates_df: Optional[pd.DataFrame] = None
         try:
-            cd = load_gtfs_data(GTFS_FOLDER_PATH, files=("calendar_dates.txt",))
+            cd = load_gtfs_data(GTFS_PATH, files=("calendar_dates.txt",))
             calendar_dates_df = cd.get("calendar_dates")
         except OSError as exc:
             logging.info("calendar_dates.txt unavailable: %s", exc)
 
         if calendar_df is None and calendar_dates_df is None:
             raise OSError(
-                f"'{GTFS_FOLDER_PATH}' has neither calendar.txt nor calendar_dates.txt; "
+                f"'{GTFS_PATH}' has neither calendar.txt nor calendar_dates.txt; "
                 "GTFS requires at least one."
             )
 
         shapes_df: Optional[pd.DataFrame] = None
         try:
-            sh = load_gtfs_data(GTFS_FOLDER_PATH, files=("shapes.txt",))
+            sh = load_gtfs_data(GTFS_PATH, files=("shapes.txt",))
             shapes_df = sh.get("shapes")
         except OSError as exc:
             logging.warning("shapes.txt unavailable: %s", exc)
 
         stops_df: Optional[pd.DataFrame] = None
         try:
-            stops_df = load_gtfs_data(GTFS_FOLDER_PATH, files=("stops.txt",)).get("stops")
+            stops_df = load_gtfs_data(GTFS_PATH, files=("stops.txt",)).get("stops")
         except OSError as exc:
             logging.warning("stops.txt unavailable (needed to measure trips on shapes): %s", exc)
 
         frequencies_df: Optional[pd.DataFrame] = None
         try:
-            frequencies_df = load_gtfs_data(GTFS_FOLDER_PATH, files=("frequencies.txt",)).get(
+            frequencies_df = load_gtfs_data(GTFS_PATH, files=("frequencies.txt",)).get(
                 "frequencies"
             )
         except OSError as exc:

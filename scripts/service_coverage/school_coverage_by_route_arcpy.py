@@ -68,7 +68,7 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 # Top-level directories
-GTFS_DIR = Path(r"Path\To\Your\GTFS_Data")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"Path\To\Your\GTFS_Data")  # GTFS feed folder or .zip
 SCHOOLS_PATH = Path(r"Path\To\Your\Schools_Data")  # school point file, or a folder of them
 OUTPUT_DIR = Path(r"Path\To\Your\Output_Folder")  # where the rollup CSV is written
 
@@ -718,12 +718,12 @@ def main() -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     if (
-        GTFS_DIR == Path(r"Path\To\Your\GTFS_Data")
+        GTFS_PATH == Path(r"Path\To\Your\GTFS_Data")
         or SCHOOLS_PATH == Path(r"Path\To\Your\Schools_Data")
         or OUTPUT_DIR == Path(r"Path\To\Your\Output_Folder")
     ):
         logging.warning(
-            "GTFS_DIR, SCHOOLS_PATH, and/or OUTPUT_DIR are still set to their default "
+            "GTFS_PATH, SCHOOLS_PATH, and/or OUTPUT_DIR are still set to their default "
             "placeholder paths. Update the CONFIGURATION section before running."
         )
         return 2
@@ -731,8 +731,8 @@ def main() -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     target_sr = arcpy.SpatialReference(PROJECTED_CRS_WKID)
 
-    logging.info("Loading GTFS from %s", GTFS_DIR)
-    tables = _load_gtfs_tables(GTFS_DIR, need_shapes=USE_SHAPE_BUFFER)
+    logging.info("Loading GTFS from %s", GTFS_PATH)
+    tables = _load_gtfs_tables(GTFS_PATH, need_shapes=USE_SHAPE_BUFFER)
 
     logging.info("Building route catchments (use_shape_buffer=%s)", USE_SHAPE_BUFFER)
     route_buffers = _prepare_route_buffers(

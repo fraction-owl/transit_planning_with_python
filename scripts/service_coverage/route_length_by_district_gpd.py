@@ -5,7 +5,7 @@ CSV tables, and QA checks, with a GeoPackage in place of the file geodatabase.
 Edit only the configuration section unless changing the analysis method.
 
 Inputs:
-    GTFS_FOLDER: a GTFS feed folder or .zip with routes.txt, trips.txt, and shapes.txt.
+    GTFS_PATH: a GTFS feed folder or .zip with routes.txt, trips.txt, and shapes.txt.
     DISTRICTS_PATH: district polygons (shapefile, GeoPackage, or file geodatabase
         layer) with a name field and a defined coordinate system.
 
@@ -81,7 +81,7 @@ from shapely.geometry.base import BaseGeometry
 # =============================================================================
 # === BEGIN CONFIG ===
 
-GTFS_FOLDER = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip
 # A shapefile may also be given as a .zip holding it (leave DISTRICTS_LAYER None).
 DISTRICTS_PATH = Path(r"Path\To\Your\Districts.shp")
 # Layer name inside a GeoPackage or file geodatabase; None for a shapefile.
@@ -200,7 +200,7 @@ def open_gtfs_file(
 def read_gtfs(filename: str, required: set[str]) -> pd.DataFrame:
     """Read a GTFS table as text, without coercing identifiers or literal 'NA' values."""
     try:
-        with warnings.catch_warnings(), open_gtfs_file(GTFS_FOLDER, filename) as handle:
+        with warnings.catch_warnings(), open_gtfs_file(GTFS_PATH, filename) as handle:
             # pandas only warns when the first data row has extra fields; treat it as an error.
             warnings.simplefilter("error", pd.errors.ParserWarning)
             table = pd.read_csv(
@@ -231,7 +231,7 @@ def natural_key(value: str) -> list[tuple[int, Any]]:
 
 def load_routes_and_trips() -> tuple[dict[str, RouteInfo], dict[str, set[str]], Counter[str]]:
     """Load selected routes and unique shape references, rejecting incomplete data."""
-    LOGGER.info("Reading routes.txt and trips.txt from %s", GTFS_FOLDER)
+    LOGGER.info("Reading routes.txt and trips.txt from %s", GTFS_PATH)
     routes_table = read_gtfs("routes.txt", {"route_id"})
     for column in ("route_short_name", "route_long_name"):
         if column not in routes_table.columns:
@@ -951,7 +951,7 @@ def run_analysis(run_dir: Path) -> None:
         qa_rows,
     )
     settings = {
-        "gtfs_folder": str(GTFS_FOLDER),
+        "gtfs_path": str(GTFS_PATH),
         "districts_path": str(DISTRICTS_PATH),
         "districts_layer": DISTRICTS_LAYER,
         "district_name_field": district_field,
@@ -1014,10 +1014,10 @@ def main() -> int:
         missing = []
         for name in ("routes.txt", "trips.txt", "shapes.txt"):
             try:
-                with open_gtfs_file(GTFS_FOLDER, name):
+                with open_gtfs_file(GTFS_PATH, name):
                     pass
             except (FileNotFoundError, ValueError):
-                missing.append(str(GTFS_FOLDER / name))
+                missing.append(str(GTFS_PATH / name))
         if not DISTRICTS_PATH.exists():
             missing.append(str(DISTRICTS_PATH))
         if missing:

@@ -798,7 +798,7 @@ def test_main_runs_on_calendar_dates_only_feed(
     feed_dir = tmp_path / "feed"
     out_dir = tmp_path / "out"
     _write_feed(feed_dir)
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(feed_dir))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(feed_dir))
     monkeypatch.setattr(mod, "BASE_OUTPUT_PATH", str(out_dir))
     assert mod.main() == 0
     written = pd.read_excel(out_dir / mod.OUTPUT_FILENAME, dtype=str, keep_default_na=False)
@@ -810,7 +810,7 @@ def test_main_fails_without_any_calendar_file(
 ) -> None:
     _write_feed(tmp_path)
     (tmp_path / "calendar_dates.txt").unlink()
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(tmp_path))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(tmp_path))
     monkeypatch.setattr(mod, "BASE_OUTPUT_PATH", str(tmp_path / "out"))
     assert mod.main() == 1
 
@@ -818,7 +818,7 @@ def test_main_fails_without_any_calendar_file(
 def test_main_rejects_bad_extra_holiday_date(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(tmp_path))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(tmp_path))
     monkeypatch.setattr(mod, "BASE_OUTPUT_PATH", str(tmp_path / "out"))
     monkeypatch.setattr(mod, "EXTRA_HOLIDAY_DATES", ["Dec 24"])
     assert mod.main() == 2
@@ -854,7 +854,7 @@ def test_main_weights_frequency_trips_and_counts_short_turn_variant(
     feed_dir.mkdir()
     for name, text in _FREQ_FEED.items():
         (feed_dir / name).write_text(text, encoding="utf-8")
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(feed_dir))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(feed_dir))
     monkeypatch.setattr(mod, "BASE_OUTPUT_PATH", str(tmp_path / "out"))
     assert mod.main() == 0
     row = pd.read_excel(tmp_path / "out" / mod.OUTPUT_FILENAME).iloc[0]

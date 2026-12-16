@@ -866,7 +866,7 @@ def test_prepare_gtfs_context_takes_shape_from_representative_trip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_feed(tmp_path, FEED_STOPS, FEED_TRIPS, FEED_SHAPES)
-    monkeypatch.setattr(target, "GTFS_DIR", tmp_path)
+    monkeypatch.setattr(target, "GTFS_PATH", tmp_path)
     ctx = target.prepare_gtfs_context()
     assert ctx.route_sequences[("R1", "0")] == ["0101", "0102", "0103", "0106", "stop_id=005"]
     # T1a's own 400 m shape, not the more common 200 m short-turn shape.
@@ -902,7 +902,7 @@ def _segment_flags(
 ) -> list[tuple[str, str, str]]:
     """Return (missing route, reference route, candidate keys) per finding."""
     _write_feed(tmp_path, stops, trips, shapes)
-    monkeypatch.setattr(target, "GTFS_DIR", tmp_path)
+    monkeypatch.setattr(target, "GTFS_PATH", tmp_path)
     monkeypatch.setattr(target, "TARGET_ROUTE_IDS", set(target_routes))
     found = target.run_segment_comparison(target.prepare_gtfs_context())
     return sorted(
@@ -1060,7 +1060,7 @@ def test_main_runs_within_route_check_without_shapes(
     stop_times.to_csv(gtfs_dir / "stop_times.txt", index=False)
 
     out_dir = tmp_path / "out"
-    monkeypatch.setattr(target, "GTFS_DIR", gtfs_dir)
+    monkeypatch.setattr(target, "GTFS_PATH", gtfs_dir)
     monkeypatch.setattr(target, "OUTPUT_DIR", out_dir)
     monkeypatch.setattr(target, "PLOT_DIR", out_dir / "segment_plots")
     monkeypatch.setattr(target, "TARGET_ROUTE_IDS", set())
@@ -1091,7 +1091,7 @@ def _run_main(
     gtfs_dir.mkdir()
     _write_feed(gtfs_dir, FEED_STOPS, FEED_TRIPS, FEED_SHAPES)
     out_dir = tmp_path / "out"
-    monkeypatch.setattr(target, "GTFS_DIR", gtfs_dir)
+    monkeypatch.setattr(target, "GTFS_PATH", gtfs_dir)
     monkeypatch.setattr(target, "OUTPUT_DIR", out_dir)
     monkeypatch.setattr(target, "PLOT_DIR", out_dir / "segment_plots")
     monkeypatch.setattr(target, "TARGET_ROUTE_IDS", target_routes)
@@ -1162,7 +1162,7 @@ def test_main_rewrites_csvs_and_keeps_plots_apart_across_runs(
         gtfs_dir = tmp_path / name
         gtfs_dir.mkdir()
         _write_feed(gtfs_dir, CORRIDOR_STOPS, trips, CORRIDOR_SHAPES)
-        monkeypatch.setattr(target, "GTFS_DIR", gtfs_dir)
+        monkeypatch.setattr(target, "GTFS_PATH", gtfs_dir)
         before = set(plot_dir.iterdir()) if plot_dir.exists() else set()
         assert target.main() == 0
         plot_folders.append(set(plot_dir.iterdir()) - before)

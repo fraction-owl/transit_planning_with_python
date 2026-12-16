@@ -74,8 +74,8 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 # GTFS feeds to compare, each a folder or a .zip.
-BEFORE_GTFS_DIR = Path(r"Path\To\Old\GTFS\Dir")
-AFTER_GTFS_DIR = Path(r"Path\To\New\GTFS\Dir")
+BEFORE_GTFS_PATH = Path(r"Path\To\Old\GTFS\Dir")
+AFTER_GTFS_PATH = Path(r"Path\To\New\GTFS\Dir")
 OUTPUT_DIR = Path(r"Path\To\Output\Dir")
 
 # Weekday used to characterize the schedule (monday..friday). Each feed's dates of this
@@ -2050,8 +2050,8 @@ def _knobs() -> dict[str, float]:
 
 
 def run_compare(
-    before_dir: Path = BEFORE_GTFS_DIR,
-    after_dir: Path = AFTER_GTFS_DIR,
+    before_dir: Path = BEFORE_GTFS_PATH,
+    after_dir: Path = AFTER_GTFS_PATH,
     out_dir: Path = OUTPUT_DIR,
     weekday: str = ANALYSIS_WEEKDAY,
     knobs: Optional[dict[str, float]] = None,
@@ -2125,10 +2125,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--before", type=Path, default=BEFORE_GTFS_DIR, help="Old/before GTFS folder or .zip"
+        "--before", type=Path, default=BEFORE_GTFS_PATH, help="Old/before GTFS folder or .zip"
     )
     parser.add_argument(
-        "--after", type=Path, default=AFTER_GTFS_DIR, help="New/after GTFS folder or .zip"
+        "--after", type=Path, default=AFTER_GTFS_PATH, help="New/after GTFS folder or .zip"
     )
     parser.add_argument("--out", type=Path, default=OUTPUT_DIR, help="Output directory")
     parser.add_argument(
@@ -2167,7 +2167,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or _PLACEHOLDER in str(args.out)
     ):
         logging.warning(
-            "BEFORE_GTFS_DIR / AFTER_GTFS_DIR / OUTPUT_DIR are still placeholders. Update the "
+            "BEFORE_GTFS_PATH / AFTER_GTFS_PATH / OUTPUT_DIR are still placeholders. Update the "
             "CONFIG block or pass --before/--after/--out before running."
         )
         return 2
