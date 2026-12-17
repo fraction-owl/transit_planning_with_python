@@ -54,7 +54,7 @@ Participation is welcome from anyone, whether you’re new to Python, an experie
 
 ## 🗂️ Data Standards
 
-Analysis scripts read open standards. Vendor-specific handling belongs in converters.
+For scheduled service and observed operations/ridership, analysis scripts should use standard data models wherever available. Vendor-specific AVL and APC handling belongs in converters.
 
 | Data category | Preferred standard |
 |---|---|
@@ -62,9 +62,9 @@ Analysis scripts read open standards. Vendor-specific handling belongs in conver
 | Observed operations and ridership | TIDES |
 | Scheduled operational movements | TODS |
 | Operational data storage | Parquet or CSV |
-| Vendor-specific exports | Conversion tools only |
+| AVL/APC vendor exports | Conversion tools only |
 
-- **Vendor exports go through a converter.** A script that reads an AVL or APC export (CLEVER, for example) is a converter: it goes in `scripts/conversion_tools/` and writes TIDES (see File Organization). Analysis scripts read the TIDES tables, not the export.
+- **AVL and APC exports go through a converter.** A script that reads an AVL or APC export (CLEVER, for example) is a converter: it goes in `scripts/conversion_tools/` and writes TIDES (see File Organization). Analysis scripts read the TIDES tables, not the export.
 - **The runner converts, checks, then analyzes.** When the selected jobs need raw exports converted, `run_planning_tools.py` runs the converter first, then TIDES QA/QC (`tides_qaqc`), then the analysis. It does this for CLEVER today.
 - **One OTP calculation.** `otp_runtime_from_tides.py` is the reference for on-time performance. Other scripts that score OTP should give the same result for the same TIDES input.
 - **Keep the vendor input until the TIDES path matches it.** When an analysis script moves from a vendor export to TIDES, keep the vendor input working until a test shows that the TIDES path produces the same outputs, for example by converting a sample export and comparing the two runs. Then retire the vendor input and remove vendor terms such as `_from_avl` from the script's name.
