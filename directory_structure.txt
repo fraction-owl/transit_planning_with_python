@@ -92,8 +92,10 @@ transit_planning_with_python/
 │   └── README.md
 ├── scripts/
 │   ├── conversion_tools/
+│   │   ├── clever_to_tides.py
 │   │   ├── convert_to_tides_stop_visits.py
 │   │   ├── convert_to_tides_trips_performed.py
+│   │   ├── tides_to_parquet.py
 │   │   ├── trip_runtime_diagnostics_from_avl.py
 │   │   └── tsde_to_tods.py
 │   ├── facilities_tools/
@@ -152,7 +154,8 @@ transit_planning_with_python/
 │   │   ├── otp_by_timepoint_from_avl.py
 │   │   ├── otp_runtime_from_tides.py
 │   │   ├── runtime_by_route.py
-│   │   └── runtime_workflow.py
+│   │   ├── runtime_workflow.py
+│   │   └── tides_qaqc.py
 │   ├── ridership_tools/
 │   │   ├── data_request_by_stop_processor.py
 │   │   ├── district_ridership_share_arcpy.py
@@ -338,6 +341,7 @@ transit_planning_with_python/
 │   ├── test_clean_eia_gas_prices.py
 │   ├── test_clean_fred_unrate.py
 │   ├── test_clean_noaa_weather.py
+│   ├── test_clever_to_tides.py
 │   ├── test_cli_helpers.py
 │   ├── test_cluster_stops_from_zones_gpd.py
 │   ├── test_convert_to_tides_stop_visits.py
@@ -430,6 +434,9 @@ transit_planning_with_python/
 │   ├── test_stop_vs_roadname_checker_gpd.py
 │   ├── test_stops_ridership_joiner_arcpy.py
 │   ├── test_stops_ridership_joiner_gpd.py
+│   ├── test_tides_parquet.py
+│   ├── test_tides_qaqc.py
+│   ├── test_tides_to_parquet.py
 │   ├── test_time_helpers.py
 │   ├── test_tods_bus_example.py
 │   ├── test_trip_cut_savings.py

@@ -15,6 +15,8 @@ Start with the task you need. Read the selected script's opening comments for in
 | Export timetables | [gtfs_schedule_exporter.py](scripts/gtfs_exports/gtfs_schedule_exporter.py) | GTFS |
 | Check service dates | [gtfs_calendar_inspector.py](scripts/gtfs_data_quality/gtfs_calendar_inspector.py) | GTFS |
 | Compare route changes | [gtfs_route_diff.py](scripts/stop_analysis/gtfs_route_diff.py) | Before/after GTFS |
+| Archive, verify or restore TIDES | [tides_to_parquet.py](scripts/conversion_tools/tides_to_parquet.py) | CSV, XLSX or a verified archive |
+| Check operational data coverage | [tides_qaqc.py](scripts/operations_tools/tides_qaqc.py) | TIDES CSV or Parquet and optional GTFS |
 | Summarize observed OTP and runtime | [otp_runtime_from_tides.py](scripts/operations_tools/otp_runtime_from_tides.py) | TIDES |
 | Calculate planned service hours | [scheduled_service_hours.py](scripts/gtfs_exports/scheduled_service_hours.py) | GTFS + optional TODS supplements |
 | Count buses needed at the peak (PVR) | [peak_vehicle_requirement.py](scripts/gtfs_exports/peak_vehicle_requirement.py) | GTFS with blocks + optional TODS supplements |
@@ -34,7 +36,7 @@ Choose the tool for your input and intended output:
 - **Schedule drafting:** `runtime_workflow.py` compares prepared CLEVER trip and timepoint exports with scheduled runtimes and provides segment recommendations for planner review. `trip_runtime_diagnostics_from_avl.py` provides trip-level diagnostics and suggested time bands from vendor CSVs.
 - **Vendor timepoint summaries:** `otp_by_timepoint_from_avl.py` produces monthly outputs by route, direction, and variation.
 
-CleverWorks-to-TIDES converters prepare stop visits and performed trips. `tsde_to_tods.py` converts Trapeze TSDE into TODS pull-out, pull-back, and interlining-deadhead supplements for a matching GTFS feed.
+[clever_to_tides.py](scripts/conversion_tools/clever_to_tides.py) converts nested CleverWorks runtime and timepoint CSVs together. It checks trip IDs against the active GTFS schedule and reports unmatched records. See the [planning runner guide](PLANNING_RUNNER.md#convert-raw-clever-exports) for setup. `tsde_to_tods.py` converts Trapeze TSDE into TODS pull-out, pull-back, and interlining-deadhead supplements for a matching GTFS feed.
 
 *Folders:* `operations_tools/`, `conversion_tools/`
 

@@ -21,7 +21,7 @@ day exactly once. A visit falls in a period by its clock time and in an hour of 
 
 Inputs
 ------
-- TIDES ``stop_visits.csv`` and ``trips_performed.csv`` (for example from
+- TIDES stop_visits and trips_performed files in CSV or Parquet format (for example from
   ``convert_to_tides_stop_visits.py`` and ``convert_to_tides_trips_performed.py``).
 - Optional: GTFS feeds covering the TIDES dates, and a time-periods ``.txt`` file.
 
@@ -264,7 +264,8 @@ TIME_COLUMNS: Sequence[str] = (
 LATE_NIGHT_CUTOVER_HOUR: int = 4
 
 # FILTERS ---------------------------------------------------------------------
-# Optional route filters, matched against route_id as text. Empty = keep all.
+# Optional route filters, matched against route_id as text. Empty = keep all. They
+# apply before the date checks, so service on other routes cannot flag or drop a date.
 ROUTES_TO_INCLUDE: Sequence[str] = ()
 ROUTES_TO_EXCLUDE: Sequence[str] = ()
 
@@ -1482,11 +1483,62 @@ def parse_optional_date(value: Optional[str], setting: str) -> Optional[dt.date]
 # =============================================================================
 
 
+def _parquet_frame(
+    path: Path, keep_text: bool = False, columns: list[str] | None = None
+) -> pd.DataFrame:
+    """Read one flat TIDES file directly, preserving the CSV loader's null rules."""
+    try:
+        from importlib import import_module
+
+        import numpy as np
+
+        pa = import_module("pyarrow")
+        pq = import_module("pyarrow.parquet")
+    except (ImportError, OSError) as exc:
+        raise ValueError(
+            f"Reading {path.name} requires PyArrow in this Python environment."
+        ) from exc
+    try:
+        with path.open("rb") as source:
+            reader = pq.ParquetFile(source)
+            names = reader.schema_arrow.names
+            if not all(names) or len(names) != len(set(names)):
+                raise ValueError("Blank or duplicate column names")
+            if columns == []:
+                return pd.DataFrame(columns=names)
+            selected = None if columns is None else [c for c in columns if c in names]
+            table = reader.read(columns=selected)
+            # Convert typed native exports before pandas can round nullable integer IDs.
+            if any(field.type != pa.string() for field in table.schema):
+                table = table.cast(pa.schema([(c, pa.string()) for c in table.column_names]))
+            frame = table.to_pandas(ignore_metadata=True, strings_to_categorical=True)
+        # Match the installed CSV parser, including differences across pandas releases.
+        from pandas._libs.parsers import STR_NA_VALUES  # ty: ignore[import-not-found]
+
+        missing = {""} if keep_text else STR_NA_VALUES
+        # Normalize distinct labels once. A code of -1 selects the final null entry.
+        result = {}
+        for name in frame.columns:
+            column = frame[name]
+            if not isinstance(column.dtype, pd.CategoricalDtype):
+                result[name] = column.mask(column.isin(missing) | column.isna(), np.nan)
+                continue
+            labels = column.cat.categories
+            lookup = np.empty(len(labels) + 1, dtype=object)
+            lookup[:-1] = labels.to_numpy()
+            lookup[:-1][labels.isin(missing)] = np.nan
+            lookup[-1] = np.nan
+            result[name] = lookup[column.cat.codes.to_numpy()]
+        return pd.DataFrame(result, copy=False)
+    except Exception as exc:
+        raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
+
+
 def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFrame:
-    """Read a TIDES CSV with every column as text.
+    """Read TIDES CSV or Parquet with every column as text.
 
     Args:
-        path: The CSV file.
+        path: The CSV or Parquet file.
         table: The table's name, for error messages.
         keep_text: Treat only empty fields as blank, keeping placeholder text
             such as ``n/a`` or ``NULL`` (which pandas would otherwise blank), so
@@ -1496,8 +1548,13 @@ def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFr
         The table, all columns as strings.
 
     Raises:
-        InputDataError: If the file is empty or cannot be parsed as CSV.
+        InputDataError: If the file is empty or cannot be read.
     """
+    if path.suffix.casefold() == ".parquet":
+        try:
+            return _parquet_frame(path, keep_text)
+        except ValueError as exc:
+            raise InputDataError(f"Could not read {table}: {exc}") from exc
     try:
         if keep_text:
             return pd.read_csv(
@@ -2799,6 +2856,56 @@ def filter_routes(
     return out
 
 
+def scope_routes(
+    stop_visits: pd.DataFrame,
+    trips_performed: pd.DataFrame,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Keep the trips on the routes analyzed and drop the stop visits of the other trips.
+
+    Runs before any date statistic, so cancellations, duplicates or missing records on a
+    route outside the filters cannot flag or exclude a service date. A visit whose trip is
+    absent from ``trips_performed`` has no known route; it is kept, so :func:`join_trips`
+    still reports it.
+
+    Args:
+        stop_visits: The TIDES ``stop_visits`` table as read.
+        trips_performed: The TIDES ``trips_performed`` table as read.
+        include: Route IDs to keep; empty keeps all.
+        exclude: Route IDs to drop.
+
+    Returns:
+        ``(stop_visits, trips_performed)`` limited to the routes analyzed.
+
+    Raises:
+        InputDataError: If no trip is left on the routes analyzed.
+    """
+    if not include and not exclude:
+        return stop_visits, trips_performed
+    route = trips_performed["route_id"].fillna("").astype(str).str.strip()
+    keep = ~route.isin({str(r).strip() for r in exclude})
+    if include:
+        keep &= route.isin({str(r).strip() for r in include})
+    if not keep.any():
+        raise InputDataError(
+            "No trips_performed rows are left after the route filters; check "
+            "ROUTES_TO_INCLUDE / ROUTES_TO_EXCLUDE."
+        )
+    keys = ["service_date", "trip_id_performed"]
+    if not keep.all() and all(c in stop_visits.columns for c in keys):
+        trip_keys = trips_performed[keys].assign(
+            service_date=_parse_dates(trips_performed["service_date"])
+        )
+        visit_keys = pd.MultiIndex.from_frame(
+            stop_visits[keys].assign(service_date=_parse_dates(stop_visits["service_date"]))
+        )
+        other = visit_keys.isin(pd.MultiIndex.from_frame(trip_keys.loc[~keep]))
+        other &= ~visit_keys.isin(pd.MultiIndex.from_frame(trip_keys.loc[keep]))
+        stop_visits = stop_visits.loc[~other]
+    return stop_visits, trips_performed.loc[keep]
+
+
 def label_blank_groups(
     df: pd.DataFrame, group_cols: Sequence[str], warn: bool = True
 ) -> pd.DataFrame:
@@ -4006,6 +4113,10 @@ def run(settings: RunSettings) -> RunResult:
     trips = load_tides_csv(settings.trips_performed_path, "trips_performed")
     if settings.routes_to_include or settings.routes_to_exclude:
         _require_columns(trips, ["route_id"], "trips_performed", "the route filters need")
+    # Limit both tables before any date statistic, so other routes cannot flag a date.
+    stop_visits, trips = scope_routes(
+        stop_visits, trips, settings.routes_to_include, settings.routes_to_exclude
+    )
 
     stop_visits, duplicate_stats = dedupe_stop_visits(stop_visits)
 
@@ -4312,9 +4423,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export TIDES ridership and maximum load at every grain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--stop-visits", default=STOP_VISITS_PATH, help="TIDES stop_visits CSV.")
     p.add_argument(
-        "--trips-performed", default=TRIPS_PERFORMED_PATH, help="TIDES trips_performed CSV."
+        "--stop-visits", default=STOP_VISITS_PATH, help="TIDES stop_visits CSV or Parquet."
+    )
+    p.add_argument(
+        "--trips-performed",
+        default=TRIPS_PERFORMED_PATH,
+        help="TIDES trips_performed CSV or Parquet.",
     )
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Folder for the tables and run log.")
     p.add_argument(

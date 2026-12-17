@@ -32,8 +32,8 @@ The route x month panel is itself a deliverable: it feeds the future
 ridership model.
 
 Inputs:
-    - A TIDES ``stop_visits`` CSV (stop-level actual arrival/departure events).
-    - A TIDES ``trips_performed`` CSV (trip-level attributes incl. ``route_id``).
+    - A TIDES ``stop_visits`` CSV or Parquet (stop-level actual arrival/departure events).
+    - A TIDES ``trips_performed`` CSV or Parquet (trip-level attributes incl. ``route_id``).
 
 Outputs:
     - ``route_runtime_monthly.csv`` - the route x month panel.
@@ -152,9 +152,72 @@ def _parse_service_date(df: pd.DataFrame) -> pd.DataFrame:
     return df.assign(service_date=pd.to_datetime(df["service_date"], errors="coerce"))
 
 
+def _parquet_frame(
+    path: Path, keep_text: bool = False, columns: list[str] | None = None
+) -> pd.DataFrame:
+    """Read one flat TIDES file directly, preserving the CSV loader's null rules."""
+    try:
+        from importlib import import_module
+
+        import numpy as np
+
+        pa = import_module("pyarrow")
+        pq = import_module("pyarrow.parquet")
+    except (ImportError, OSError) as exc:
+        raise ValueError(
+            f"Reading {path.name} requires PyArrow in this Python environment."
+        ) from exc
+    try:
+        with path.open("rb") as source:
+            reader = pq.ParquetFile(source)
+            names = reader.schema_arrow.names
+            if not all(names) or len(names) != len(set(names)):
+                raise ValueError("Blank or duplicate column names")
+            if columns == []:
+                return pd.DataFrame(columns=names)
+            selected = None if columns is None else [c for c in columns if c in names]
+            table = reader.read(columns=selected)
+            # Convert typed native exports before pandas can round nullable integer IDs.
+            if any(field.type != pa.string() for field in table.schema):
+                table = table.cast(pa.schema([(c, pa.string()) for c in table.column_names]))
+            frame = table.to_pandas(ignore_metadata=True, strings_to_categorical=True)
+        # Match the installed CSV parser, including differences across pandas releases.
+        from pandas._libs.parsers import STR_NA_VALUES  # ty: ignore[import-not-found]
+
+        missing = {""} if keep_text else STR_NA_VALUES
+        # Normalize distinct labels once. A code of -1 selects the final null entry.
+        result = {}
+        for name in frame.columns:
+            column = frame[name]
+            if not isinstance(column.dtype, pd.CategoricalDtype):
+                result[name] = column.mask(column.isin(missing) | column.isna(), np.nan)
+                continue
+            labels = column.cat.categories
+            lookup = np.empty(len(labels) + 1, dtype=object)
+            lookup[:-1] = labels.to_numpy()
+            lookup[:-1][labels.isin(missing)] = np.nan
+            lookup[-1] = np.nan
+            result[name] = lookup[column.cat.codes.to_numpy()]
+        return pd.DataFrame(result, copy=False)
+    except Exception as exc:
+        raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
+
+
 def load_stop_visits(path: Path) -> pd.DataFrame:
     """Read ``stop_visits`` and parse the actual timestamps + stop sequence."""
-    df = pd.read_csv(path, dtype=str)
+    if path.suffix.casefold() == ".parquet":
+        df = _parquet_frame(
+            path,
+            columns=TRIP_KEY
+            + [
+                "actual_arrival_time",
+                "actual_departure_time",
+                "trip_stop_sequence",
+                "schedule_relationship",
+            ],
+        )
+    else:
+        df = pd.read_csv(path, dtype=str)
     for col in ("actual_arrival_time", "actual_departure_time"):
         if col in df.columns:
             df[col] = pd.to_datetime(df[col], errors="coerce")
@@ -165,6 +228,19 @@ def load_stop_visits(path: Path) -> pd.DataFrame:
 
 def load_trips_performed(path: Path) -> pd.DataFrame:
     """Read ``trips_performed`` (trip-level attributes; timestamps left as str)."""
+    if path.suffix.casefold() == ".parquet":
+        return _parquet_frame(
+            path,
+            columns=TRIP_KEY
+            + [
+                "route_id",
+                "direction_id",
+                "trip_id_scheduled",
+                "schedule_trip_start",
+                "schedule_relationship",
+                "trip_type",
+            ],
+        )
     return pd.read_csv(path, dtype=str)
 
 
@@ -661,9 +737,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Route-level windowed running-time features from TIDES stop_visits.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--stop-visits", default=STOP_VISITS_PATH, help="Path to stop_visits CSV.")
     p.add_argument(
-        "--trips-performed", default=TRIPS_PERFORMED_PATH, help="Path to trips_performed CSV."
+        "--stop-visits", default=STOP_VISITS_PATH, help="Path to stop_visits CSV or Parquet."
+    )
+    p.add_argument(
+        "--trips-performed",
+        default=TRIPS_PERFORMED_PATH,
+        help="Path to trips_performed CSV or Parquet.",
     )
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Directory for outputs.")
     p.add_argument(
@@ -713,7 +793,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(notebook_safe_argv(argv))
 
-    if args.stop_visits == STOP_VISITS_PATH or args.trips_performed == TRIPS_PERFORMED_PATH:
+    if (
+        args.stop_visits == r"Path\To\Your\stop_visits.csv"
+        or args.trips_performed == r"Path\To\Your\trips_performed.csv"
+    ):
         logging.warning(
             "STOP_VISITS_PATH/TRIPS_PERFORMED_PATH are still placeholders. Update the "
             "CONFIGURATION section or pass --stop-visits/--trips-performed before running."
@@ -740,7 +823,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.warning("trips_performed not found: %s", cfg.trips_performed_path)
         return 1
 
-    run(cfg)
+    try:
+        run(cfg)
+    except (ValueError, OSError, KeyError) as exc:
+        logging.error("Check the TIDES inputs. %s", exc)
+        return 1
     logging.info("Script completed successfully.")
     return 0
 

@@ -1,5 +1,8 @@
 # profiles = auto, all, or a comma-separated selection of
 # qa, scheduled, operations, ridership, spatial, coverage, changes, history
+# clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
+# tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
+# whatever the input. Blank uses every route that the route lists do not exclude.
 # archive_operating_days = required weekdays, Monday first (1111100 for weekdays only).
 # include and exclude take comma-separated job names. Use --list to see them.
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
@@ -7,6 +10,8 @@
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
 archive_operating_days = 1111111
+clever_routes = ""
+tides_routes = 
 profiles = auto
 include = 
 exclude = 
