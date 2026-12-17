@@ -8,7 +8,7 @@ Designed to support schedule tuning, the script suggests time-of-day bands using
 Fisher–Jenks segmentation and provides visual diagnostics for start time, runtime,
 and deviation patterns.
 
-Assumes route-wise CSVs of trip observations with key timestamp columns.
+Accepts TIDES trips_performed Parquet or CSVs of trip observations with key timestamp columns.
 
 Outputs
 -------
@@ -246,6 +246,57 @@ def _clean_route_id(raw: str | float | int) -> str:
     return m.group(1).lstrip("0") or "0"
 
 
+def _parquet_frame(
+    path: Path, keep_text: bool = False, columns: list[str] | None = None
+) -> pd.DataFrame:
+    """Read one flat TIDES file directly, preserving the CSV loader's null rules."""
+    try:
+        from importlib import import_module
+
+        import numpy as np
+
+        pa = import_module("pyarrow")
+        pq = import_module("pyarrow.parquet")
+    except (ImportError, OSError) as exc:
+        raise ValueError(
+            f"Reading {path.name} requires PyArrow in this Python environment."
+        ) from exc
+    try:
+        with path.open("rb") as source:
+            reader = pq.ParquetFile(source)
+            names = reader.schema_arrow.names
+            if not all(names) or len(names) != len(set(names)):
+                raise ValueError("Blank or duplicate column names")
+            if columns == []:
+                return pd.DataFrame(columns=names)
+            selected = None if columns is None else [c for c in columns if c in names]
+            table = reader.read(columns=selected)
+            # Convert typed native exports before pandas can round nullable integer IDs.
+            if any(field.type != pa.string() for field in table.schema):
+                table = table.cast(pa.schema([(c, pa.string()) for c in table.column_names]))
+            frame = table.to_pandas(ignore_metadata=True, strings_to_categorical=True)
+        # Match the installed CSV parser, including differences across pandas releases.
+        from pandas._libs.parsers import STR_NA_VALUES
+
+        missing = {""} if keep_text else STR_NA_VALUES
+        # Normalize distinct labels once. A code of -1 selects the final null entry.
+        result = {}
+        for name in frame.columns:
+            column = frame[name]
+            if not isinstance(column.dtype, pd.CategoricalDtype):
+                result[name] = column.mask(column.isin(missing) | column.isna(), np.nan)
+                continue
+            labels = column.cat.categories
+            lookup = np.empty(len(labels) + 1, dtype=object)
+            lookup[:-1] = labels.to_numpy()
+            lookup[:-1][labels.isin(missing)] = np.nan
+            lookup[-1] = np.nan
+            result[name] = lookup[column.cat.codes.to_numpy()]
+        return pd.DataFrame(result, copy=False)
+    except Exception as exc:
+        raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
+
+
 def _discover_route_csvs(
     root: Path,
     wanted: set[str] | None = None,
@@ -265,10 +316,21 @@ def _discover_route_csvs(
     buckets: dict[str, list[Path]] = defaultdict(list)
     route_hdr_re = re.compile(r"\s*route\w*\s*", flags=re.I)
 
-    for p in root.rglob("*.csv"):
+    files = sorted(
+        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in {".csv", ".parquet"}
+    )
+    parquet_stems = {p.stem.casefold() for p in files if p.suffix.lower() == ".parquet"}
+    if any(p.suffix.lower() == ".csv" and p.stem.casefold() in parquet_stems for p in files):
+        raise ValueError("CSV and Parquet copies share a name. Select one export tree.")
+    for p in files:
         try:
             # Read just the header to find a Route-like column.
-            header = pd.read_csv(p, sep=_detect_sep(p), nrows=0).columns.tolist()
+            if p.suffix.lower() == ".parquet":
+                header = _parquet_frame(p, columns=[]).columns.tolist()
+                if not _is_tides_columns(header):
+                    continue
+            else:
+                header = pd.read_csv(p, sep=_detect_sep(p), nrows=0).columns.tolist()
             route_like = [c for c in header if route_hdr_re.fullmatch(c)]
 
             if _is_tides_columns(header):
@@ -286,23 +348,26 @@ def _discover_route_csvs(
                 route_col = non_id[0] if non_id else route_like[0]
 
         except (OSError, ValueError, KeyError, UnicodeDecodeError) as e:
+            if p.suffix.lower() == ".parquet":
+                raise ValueError(f"Check {p}: {e}") from e
             logging.warning("!! %s: %s; skipped", p.name, e)
             continue
 
         try:
-            routes = (
-                pd.read_csv(
-                    p,
-                    sep=_detect_sep(p),
-                    usecols=[route_col],
-                    dtype=str,
-                    low_memory=False,
-                )[route_col]
-                .dropna()
-                .unique()
-            )
+            if p.suffix.lower() == ".parquet":
+                routes = _parquet_frame(p, columns=[route_col])[route_col].dropna().unique()
+            else:
+                routes = (
+                    pd.read_csv(
+                        p, sep=_detect_sep(p), usecols=[route_col], dtype=str, low_memory=False
+                    )[route_col]
+                    .dropna()
+                    .unique()
+                )
             ids = {_clean_route_id(r) for r in routes}
         except (OSError, ValueError, KeyError, UnicodeDecodeError) as e:
+            if p.suffix.lower() == ".parquet":
+                raise ValueError(f"Check {p}: {e}") from e
             logging.warning("!! %s: %s; skipped", p.name, e)
             continue
 
@@ -330,7 +395,11 @@ def load_trip_files(files: Iterable[Path]) -> pd.DataFrame:
         Combined DataFrame with parsed time columns and unified schema.
     """
     frames = [
-        _normalize_trip_frame(pd.read_csv(p, sep=_detect_sep(p), dtype=str, low_memory=False))
+        _normalize_trip_frame(
+            _parquet_frame(p)
+            if p.suffix.lower() == ".parquet"
+            else pd.read_csv(p, sep=_detect_sep(p), dtype=str, low_memory=False)
+        )
         for p in files
     ]
     return pd.concat(frames, ignore_index=True)
@@ -1219,13 +1288,17 @@ def main() -> int:  # pragma: no cover
         logging.info("Completed (no data processed — update INPUT_ROOT_DIR to proceed).")
         return 1
 
-    logging.info("→ Crawling %s for CSVs …", INPUT_ROOT_DIR)
-    route_files = _discover_route_csvs(INPUT_ROOT_DIR, whitelist)
+    logging.info("→ Crawling %s for CSV and Parquet …", INPUT_ROOT_DIR)
+    try:
+        route_files = _discover_route_csvs(INPUT_ROOT_DIR, whitelist)
+    except ValueError as exc:
+        logging.error("%s", exc)
+        return 1
 
     if not route_files:
         logging.warning(
-            "No CSV files found under %s — ensure the folder contains CLEVER or TIDES "
-            "trip export CSVs and that INPUT_ROOT_DIR points to the correct location.",
+            "No input tables found under %s — ensure the folder contains CLEVER or TIDES "
+            "trip exports and that INPUT_ROOT_DIR points to the correct location.",
             INPUT_ROOT_DIR,
         )
         logging.info("Completed (no data processed — no CSV files found).")

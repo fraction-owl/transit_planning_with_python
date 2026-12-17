@@ -10,6 +10,7 @@
 faker==40.54.0               # Fake data generation for tests
 pytest==9.2.0                # Unit testing framework
 pytest-cov                   # Test coverage reporting
+pyarrow>=18.1                # Exercise optional Parquet tests in Python 3.12/3.13 CI
 
 # Linting & formatting
 # Keep this version in sync with `rev` in .pre-commit-config.yaml.

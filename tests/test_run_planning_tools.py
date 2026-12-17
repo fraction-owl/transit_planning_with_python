@@ -572,3 +572,57 @@ def test_sample_tides_jobs(tmp_path: Path) -> None:
     assert {r["level"] for r in scores} == {"system", "route"}
     assert {r["result"] for r in scores} <= {"MET", "BELOW", "NO DATA"}
     assert any((next(tmp_path.glob("run_*")) / "ridership").rglob("*.csv"))
+
+
+def test_optional_history_and_raw_operations(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    cfg.update(gtfs_historical="prior", clever_folder="raw")
+    jobs = runner.selection(cfg)
+    assert "archive" in jobs and "otp" in jobs and "ridership" not in jobs
+    assert runner.selection(cfg, "calendar") == ["calendar"]
+    cfg.update(exclude="otp,archive")
+    assert "otp" not in runner.selection(cfg)
+    assert "archive" not in runner.selection(cfg)
+
+
+def test_pasted_runner_ignores_kernel_flags_and_stale_file(tmp_path: Path, monkeypatch) -> None:
+    config(tmp_path / "planning_settings")
+    (tmp_path / "scripts").mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["kernel", "-f", "kernel.json"])
+    source = (ROOT / "run_planning_tools.py").read_text(encoding="utf-8")
+    source = source.replace("VALIDATE_ONLY = False", "VALIDATE_ONLY = True").replace(
+        'ONLY_JOBS = ""', 'ONLY_JOBS = "calendar"'
+    )
+    namespace = dict(__name__="__main__", __file__="stale.py", get_ipython=lambda: True)
+    script = tmp_path / "scripts/gtfs_data_quality/gtfs_calendar_inspector.py"
+    script.parent.mkdir()
+    script.touch()
+    exec(compile(source, "<ipython-input-1>", "exec"), namespace)
+    assert namespace["exit_code"] == 0
+    assert (namespace["run_folder"] / "run_summary.csv").is_file()
+    assert namespace["run_summary"] is not None
+
+
+def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
+    """Use requested routes for QA even if one has no event observations."""
+    from scripts.operations_tools import tides_qaqc
+
+    cfg = config(tmp_path)
+    feed = runner.inspect_feed(Path(cfg["gtfs"]), "stop_code")
+    routes = sorted(feed.routes)[:3]
+    cfg.update(
+        clever_folder=str(tmp_path / "raw"),
+        clever_routes=",".join(routes),
+        converted_routes=routes[0],
+        trips_performed="trips_performed.csv",
+    )
+    inv = runner.Inventory(feed, excluded=[routes[2]])
+    rejected = tmp_path / "clever/unmatched_visits.csv"
+    rejected.parent.mkdir()
+    rejected.touch()
+    args, _ = runner.arguments("tides_qaqc", cfg, inv, tmp_path, tmp_path / "tides_qaqc", "gpd")
+    parsed = tides_qaqc.build_arg_parser().parse_args(args)
+    assert parsed.routes == routes[:2]
+    assert parsed.unmatched_visits == str(rejected)
+    assert not parsed.stop_visits

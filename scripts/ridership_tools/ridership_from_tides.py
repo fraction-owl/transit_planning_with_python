@@ -21,7 +21,7 @@ day exactly once. A visit falls in a period by its clock time and in an hour of 
 
 Inputs
 ------
-- TIDES ``stop_visits.csv`` and ``trips_performed.csv`` (for example from
+- TIDES stop_visits and trips_performed files in CSV or Parquet format (for example from
   ``convert_to_tides_stop_visits.py`` and ``convert_to_tides_trips_performed.py``).
 - Optional: GTFS feeds covering the TIDES dates, and a time-periods ``.txt`` file.
 
@@ -1482,11 +1482,62 @@ def parse_optional_date(value: Optional[str], setting: str) -> Optional[dt.date]
 # =============================================================================
 
 
+def _parquet_frame(
+    path: Path, keep_text: bool = False, columns: list[str] | None = None
+) -> pd.DataFrame:
+    """Read one flat TIDES file directly, preserving the CSV loader's null rules."""
+    try:
+        from importlib import import_module
+
+        import numpy as np
+
+        pa = import_module("pyarrow")
+        pq = import_module("pyarrow.parquet")
+    except (ImportError, OSError) as exc:
+        raise ValueError(
+            f"Reading {path.name} requires PyArrow in this Python environment."
+        ) from exc
+    try:
+        with path.open("rb") as source:
+            reader = pq.ParquetFile(source)
+            names = reader.schema_arrow.names
+            if not all(names) or len(names) != len(set(names)):
+                raise ValueError("Blank or duplicate column names")
+            if columns == []:
+                return pd.DataFrame(columns=names)
+            selected = None if columns is None else [c for c in columns if c in names]
+            table = reader.read(columns=selected)
+            # Convert typed native exports before pandas can round nullable integer IDs.
+            if any(field.type != pa.string() for field in table.schema):
+                table = table.cast(pa.schema([(c, pa.string()) for c in table.column_names]))
+            frame = table.to_pandas(ignore_metadata=True, strings_to_categorical=True)
+        # Match the installed CSV parser, including differences across pandas releases.
+        from pandas._libs.parsers import STR_NA_VALUES
+
+        missing = {""} if keep_text else STR_NA_VALUES
+        # Normalize distinct labels once. A code of -1 selects the final null entry.
+        result = {}
+        for name in frame.columns:
+            column = frame[name]
+            if not isinstance(column.dtype, pd.CategoricalDtype):
+                result[name] = column.mask(column.isin(missing) | column.isna(), np.nan)
+                continue
+            labels = column.cat.categories
+            lookup = np.empty(len(labels) + 1, dtype=object)
+            lookup[:-1] = labels.to_numpy()
+            lookup[:-1][labels.isin(missing)] = np.nan
+            lookup[-1] = np.nan
+            result[name] = lookup[column.cat.codes.to_numpy()]
+        return pd.DataFrame(result, copy=False)
+    except Exception as exc:
+        raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
+
+
 def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFrame:
-    """Read a TIDES CSV with every column as text.
+    """Read TIDES CSV or Parquet with every column as text.
 
     Args:
-        path: The CSV file.
+        path: The CSV or Parquet file.
         table: The table's name, for error messages.
         keep_text: Treat only empty fields as blank, keeping placeholder text
             such as ``n/a`` or ``NULL`` (which pandas would otherwise blank), so
@@ -1496,8 +1547,13 @@ def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFr
         The table, all columns as strings.
 
     Raises:
-        InputDataError: If the file is empty or cannot be parsed as CSV.
+        InputDataError: If the file is empty or cannot be read.
     """
+    if path.suffix.casefold() == ".parquet":
+        try:
+            return _parquet_frame(path, keep_text)
+        except ValueError as exc:
+            raise InputDataError(f"Could not read {table}: {exc}") from exc
     try:
         if keep_text:
             return pd.read_csv(
@@ -4312,9 +4368,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Export TIDES ridership and maximum load at every grain.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--stop-visits", default=STOP_VISITS_PATH, help="TIDES stop_visits CSV.")
     p.add_argument(
-        "--trips-performed", default=TRIPS_PERFORMED_PATH, help="TIDES trips_performed CSV."
+        "--stop-visits", default=STOP_VISITS_PATH, help="TIDES stop_visits CSV or Parquet."
+    )
+    p.add_argument(
+        "--trips-performed",
+        default=TRIPS_PERFORMED_PATH,
+        help="TIDES trips_performed CSV or Parquet.",
     )
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Folder for the tables and run log.")
     p.add_argument(
