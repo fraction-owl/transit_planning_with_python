@@ -1512,7 +1512,7 @@ def _parquet_frame(
                 table = table.cast(pa.schema([(c, pa.string()) for c in table.column_names]))
             frame = table.to_pandas(ignore_metadata=True, strings_to_categorical=True)
         # Match the installed CSV parser, including differences across pandas releases.
-        from pandas._libs.parsers import STR_NA_VALUES
+        from pandas._libs.parsers import STR_NA_VALUES  # ty: ignore[import-not-found]
 
         missing = {""} if keep_text else STR_NA_VALUES
         # Normalize distinct labels once. A code of -1 selects the final null entry.

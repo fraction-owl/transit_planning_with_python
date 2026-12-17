@@ -1142,7 +1142,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(f"Readiness report saved in {out}\n")
         try:
             import pandas as pd
-            from IPython.display import display
+            from IPython.display import display  # ty: ignore[import-not-found]
         except ImportError:
             pass
         else:
