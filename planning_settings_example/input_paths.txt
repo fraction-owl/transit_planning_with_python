@@ -1,7 +1,13 @@
 # GTFS and TODS accept a folder or ZIP. TIDES inputs are individual CSVs.
+# Choose gtfs (legacy) or gtfs_current. Only gtfs_current accepts a one-feed parent folder.
+# gtfs_historical is a folder of prior feeds. gtfs_expected_periods is an optional CSV.
+# Keep the current feed outside the historical folder. The archive job checks both.
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
 gtfs = 
+gtfs_current = 
+gtfs_historical = 
+gtfs_expected_periods = 
 tods = 
 stop_visits = 
 trips_performed = 

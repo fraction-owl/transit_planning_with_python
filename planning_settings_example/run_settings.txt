@@ -1,10 +1,12 @@
 # profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, spatial, coverage, changes
+# qa, scheduled, operations, ridership, spatial, coverage, changes, history
+# archive_operating_days = required weekdays, Monday first (1111100 for weekdays only).
 # include and exclude take comma-separated job names. Use --list to see them.
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
 # Optional inclusive period in YYYY-MM-DD for hours and TIDES. Supply both dates.
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
+archive_operating_days = 1111111
 profiles = auto
 include = 
 exclude = 

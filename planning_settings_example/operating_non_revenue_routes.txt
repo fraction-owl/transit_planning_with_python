@@ -1,0 +1,2 @@
+# Optional subset of non_revenue_routes.txt for the hours report.
+# List only isolated internal operating blocks, one route per line.
