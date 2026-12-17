@@ -203,3 +203,26 @@ def test_dissolve_check_catches_lost_coverage(mod: types.ModuleType, gdb: str) -
     arcpy.management.CopyFeatures(lyr, partial)
     with pytest.raises(mod.ServiceAreaGeometryError, match="lost coverage"):
         mod.check_dissolve_preserves_coverage(buffers, partial, what="native")
+
+
+def test_private_workspace_from_shapefile_and_projected_stops(
+    mod: types.ModuleType, gdb: str, tmp_path: Path
+) -> None:
+    """Exercise the shapefile copy and Project paths used by the batch runner."""
+    layer = str(tmp_path / "joined.shp")
+    arcpy.management.CopyFeatures(_make_blocks(gdb, "raw"), layer)
+    stops = _make_stops(gdb, "stops", [STOP])
+    geographic = os.path.join(gdb, "geographic")
+    arcpy.management.Project(stops, geographic, arcpy.SpatialReference(4326))
+    mod.PROCESS_CRS_WKID = WKID
+    original = {f.name for f in arcpy.ListFields(layer)}
+    with mod._coverage_workspace() as workspace:
+        work = mod.prepare_working_demographics(layer, run_tag="native")
+        assert os.path.dirname(work) == workspace
+        assert int(arcpy.management.GetCount(work).getOutput(0)) == 3
+        with mod._processing_input(geographic, "stops") as projected:
+            assert os.path.dirname(projected) == workspace
+            assert arcpy.Describe(projected).spatialReference.factoryCode == WKID
+        assert not arcpy.Exists(projected)
+        mod._PREPARED_WORKING_FCS.discard(work)
+    assert {f.name for f in arcpy.ListFields(layer)} == original

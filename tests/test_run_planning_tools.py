@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import importlib
 import importlib.util
+import json
 import re
 import sys
 import zipfile
@@ -822,3 +823,179 @@ def test_clever_and_prepared_tides_share_route_scope(
     assert {route for route, _ in recorded} == checked
     # A route outside the conversion stays visible as missing when the scope expects it.
     assert all(recorded[key] == "0" for key in recorded if key[0] == "C")
+
+
+def census_config(folder: Path) -> dict[str, str]:
+    """Set up nested raw folders for preflight without invoking GIS."""
+    config(folder)
+    for key in ("census_csv", "census_shp"):
+        (folder / key / "nested").mkdir(parents=True)
+        edit(folder, "input_paths", key, key)
+    (folder / "census_csv/nested/P1.zip").touch()
+    layer = folder / "census_shp/nested/tl_2026_51_tabblock20.shp"
+    for ext in (".shp", ".shx", ".dbf", ".prj"):
+        layer.with_suffix(ext).touch()
+    return runner.settings_from(folder)
+
+
+def test_county_scope_requires_explicit_all(tmp_path: Path) -> None:
+    path = tmp_path / "county_fips.txt"
+    for contents in (None, "", "# 51059\n"):
+        if contents is not None:
+            path.write_text(contents)
+        with pytest.raises(ValueError, match="allow_unfiltered_census"):
+            runner.census_counties(path, "false")
+        assert runner.census_counties(path, "true") == []
+    path.write_text("\ufeff01001 County\n51059# VA\n01001\n", encoding="utf-8")
+    assert runner.census_counties(path, "true") == ["01001", "51059"]
+    with pytest.raises(ValueError, match="true or false"):
+        runner.census_counties(path, "yes")
+    for bad in ("1234", "012345", "５１０５９", "51A59", "51059,11001"):
+        path.write_text(f"51059\n{bad}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="line 2"):
+            runner.census_counties(path, "true")
+
+
+def test_raw_census_blocks_only_coverage(tmp_path: Path) -> None:
+    cfg = census_config(tmp_path)
+    assert "coverage" in runner.selection(cfg)
+    inv = runner.inventory(cfg, tmp_path, ["calendar", "coverage"])
+    assert list(inv.blocked) == ["demographics"]
+    assert "county_fips.txt" in inv.blocked["demographics"]
+    assert not runner.inventory(cfg, tmp_path, ["calendar"]).blocked
+    layer = next(tmp_path.rglob("*.shp"))
+    cfg["demographics"] = str(layer)
+    assert "Choose" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+    cfg.update(census_csv="", census_shp="")
+    assert not runner.inventory(cfg, tmp_path, ["coverage"]).blocked
+
+
+def test_raw_census_partial_folder_and_missing_sidecar(tmp_path: Path) -> None:
+    cfg = census_config(tmp_path)
+    cfg["allow_unfiltered_census"] = "true"
+    for key in ("census_shp", "census_csv"):
+        partial = dict(cfg, **{key: ""})
+        assert key in runner.inventory(partial, tmp_path, ["coverage"]).blocked["demographics"]
+    next(tmp_path.rglob("*.dbf")).unlink()
+    assert "DBF" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+
+
+@pytest.mark.parametrize("gis", ["gpd", "arcpy"])
+def test_census_plan_without_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gis: str
+) -> None:
+    cfg = census_config(tmp_path)
+    (tmp_path / "county_fips.txt").write_text("01001\n51059\n")
+    available = set("pandas geopandas pyproj shapely networkx matplotlib openpyxl".split())
+    if gis == "arcpy":
+        available.add("arcpy")
+    monkeypatch.setattr(runner, "packages", lambda _: available)
+    out = tmp_path / "output"
+    assert runner.run_batch(ROOT, tmp_path, cfg, ["coverage"], out, True) == 0
+    run = next(out.iterdir())
+    assert not (run / "census").exists()
+    assert (run / "settings/county_fips.txt").read_text() == "01001\n51059\n"
+    assert [r["status"] for r in summary_rows(out).values()] == ["READY", "READY"]
+    audit = json.loads(
+        (run / "run_summary_runlog.txt").read_text().split("# === END CONFIG ===")[-1]
+    )
+    cmd = audit["commands"]["census"]
+    assert any(arg.endswith(f"uscensus_tiger_join_{gis}.py") for arg in cmd)
+    joined = str(run / "census/joined.shp")
+    if gis == "arcpy":
+        assert json.loads(cmd[-1])["FIPS_TO_FILTER"] == ["01001", "51059"]
+        assert json.loads(audit["commands"]["coverage"][-1])["DEMOGRAPHICS_FC"] == joined
+    else:
+        assert cmd[-3:] == ["--fips", "01001", "51059"]
+        assert joined in audit["commands"]["coverage"]
+
+
+def test_failed_census_blocks_downstream_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = census_config(tmp_path)
+    cfg["allow_unfiltered_census"] = "true"
+    monkeypatch.setattr(runner, "packages", lambda _: {"arcpy", "pandas"})
+    calls = []
+
+    def execute(report: runner.Report, *args: Any) -> None:
+        calls.append(report.job)
+        report.status = "FAILED" if report.job == "census" else "SUCCESS"
+
+    monkeypatch.setattr(runner, "execute", execute)
+    out = tmp_path / "output"
+    assert runner.run_batch(ROOT, tmp_path, cfg, ["calendar", "coverage"], out, False) == 1
+    assert calls == ["calendar", "census"]
+    assert summary_rows(out)["coverage"]["status"] == "BLOCKED"
+
+
+def test_census_requires_consistent_extracted_inputs(tmp_path: Path) -> None:
+    cfg = census_config(tmp_path)
+    cfg["allow_unfiltered_census"] = "true"
+    root = Path(cfg["census_shp"])
+    (root / "tl_2026_51_tabblock20.zip").touch()
+    assert not runner.inventory(cfg, tmp_path, ["coverage"]).blocked
+    (root / "tl_2026_24_tabblock20.zip").touch()
+    assert "Extract" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+
+
+def test_census_output_requires_joined_shapefile(tmp_path: Path) -> None:
+    report = runner.Report("census", "READY", "")
+    cmd = [sys.executable, "-c", "from pathlib import Path; Path('attributes.csv').write_text('a')"]
+    runner.execute(report, cmd, tmp_path / "census", {})
+    assert report.status == "FAILED"
+    assert "joined.shp" in report.detail
+
+
+def test_resume_coverage_checks_saved_geography(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gpd = pytest.importorskip("geopandas")
+    geometry = pytest.importorskip("shapely.geometry")
+    census_config(tmp_path)
+    county = tmp_path / "county_fips.txt"
+    county.write_text("01001\n51059\n")
+    saved = tmp_path / "joined.shp"
+    gpd.GeoDataFrame(
+        {"GEOID20": ["010010000000001", "510590000000002"], "total_pop": [10, 20]},
+        geometry=[geometry.box(0, 0, 1, 1), geometry.box(1, 0, 2, 1)],
+        crs=4326,
+    ).to_file(saved)
+    with pytest.raises(ValueError, match="POP_TOT"):
+        runner.joined_counties(saved, "arcpy")
+    modules = set("pandas geopandas pyproj shapely networkx matplotlib openpyxl".split())
+    monkeypatch.setattr(runner, "packages", lambda _: modules)
+    monkeypatch.setattr(runner, "RESUME_COVERAGE", str(saved))
+    out = tmp_path / "plan"
+    args = ["--settings-dir", str(tmp_path), "--validate-only", "--output-dir", str(out)]
+    assert runner.main(args) == 0
+    assert list(summary_rows(out)) == ["coverage"]
+    assert "01001, 51059" in summary_rows(out)["coverage"]["detail"]
+    assert not list(out.rglob("census"))
+    monkeypatch.setattr(runner, "RESUME_COVERAGE", "")
+    county.write_text("51059\n")
+    args[-1] = str(tmp_path / "mismatch")
+    assert runner.main([*args, "--resume-coverage", str(saved)]) == 2
+    assert "Unexpected ['01001']" in summary_rows(tmp_path / "mismatch")["coverage"]["detail"]
+    saved.with_suffix(".shx").unlink()
+    args[-1] = str(tmp_path / "missing")
+    assert runner.main([*args, "--resume-coverage", str(saved)]) == 2
+    assert "SHX" in summary_rows(tmp_path / "missing")["coverage"]["detail"]
+
+
+def test_show_failed_coverage_without_warnings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dest = tmp_path / "coverage"
+    dest.mkdir()
+    log = dest / "console.log"
+    log.write_text("first line\n" + "info\n" * 60 + "OSError: work layer does not exist\n")
+    runner.save_summary(
+        tmp_path / "run_summary.csv",
+        [runner.Report("coverage", "FAILED", "Child exit 1", folder="coverage")],
+    )
+    runner.show_notebook_results(tmp_path)
+    text = capsys.readouterr().out
+    assert "OSError: work layer does not exist" in text and "first line" not in text
+    assert runner.main(["--coverage-log", str(tmp_path)]) == 0
+    assert "OSError: work layer does not exist" in capsys.readouterr().out

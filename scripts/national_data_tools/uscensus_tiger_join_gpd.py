@@ -1556,9 +1556,21 @@ def _read_shapefile(path: str) -> GeoDataFrame:
     return gdf
 
 
-def merge_shapefiles(shp_paths: Sequence[str]) -> GeoDataFrame:
-    """Load and concatenate multiple shapefiles. All inputs must share a CRS."""
-    gdfs: list[GeoDataFrame] = [_read_shapefile(p) for p in shp_paths]
+def merge_shapefiles(shp_paths: Sequence[str], *, fips_values: Sequence[str] = ()) -> GeoDataFrame:
+    """Keep only selected rows from each file before concatenating compatible layers."""
+    logging.info("Selected county FIPS: %s", ", ".join(fips_values) or "all supplied counties")
+    gdfs: list[GeoDataFrame] = []
+    for path in shp_paths:
+        layer = _read_shapefile(path)
+        if fips_values:
+            ensure_fips_column(layer)
+            layer = layer.loc[layer["FIPS"].isin(fips_values)].copy()
+            logging.info("%s: retained %d blocks before merge", path, len(layer))
+            if layer.empty:
+                continue
+        gdfs.append(layer)
+    if not gdfs:
+        raise ValueError("No TIGER blocks matched the selected county FIPS codes.")
 
     crs_set = {str(gdf.crs) for gdf in gdfs}
     if len(crs_set) != 1:
@@ -2254,9 +2266,8 @@ def run(
         # -------- Stage 2: TIGER merge + FIPS filter --------
         logging.info("Stage 2/3: discovering & merging TIGER shapefiles under %s", input_shp_dir)
         shp_paths = discover_tiger_datasets(input_shp_dir, tiger_input_glob, prefer="shp")
-        blocks_gdf = merge_shapefiles(shp_paths)
+        blocks_gdf = merge_shapefiles(shp_paths, fips_values=fips_to_filter)
         ensure_fips_column(blocks_gdf)
-        blocks_gdf = filter_by_fips(blocks_gdf, fips_to_filter)
 
         if not _is_blank(intermediate_merged_shp):
             write_geo(blocks_gdf, intermediate_merged_shp)

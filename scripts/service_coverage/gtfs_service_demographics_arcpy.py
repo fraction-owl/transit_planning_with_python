@@ -8,7 +8,7 @@ and feature exports.
 Workflow:
   1) Create stops layer (GTFS filter by service_id and route_short_name, or
      shapefile).
-  2) Copy the demographics layer to a working copy in the scratch geodatabase and
+  2) Copy the demographics layer to a verified copy in a private local geodatabase and
      compute `area_ac_og` (original area, acres) there for every polygon. The input
      layer is never modified; an `area_ac_og` it already carries is ignored.
   3) Buffer and dissolve (optional processing CRS for stability). The geometry is
@@ -64,9 +64,13 @@ import hashlib
 import logging
 import math
 import os
+import shutil
 import tempfile
+import time
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -120,7 +124,7 @@ DEMOGRAPHICS_FC: str = (
 )
 
 # Optional disk outputs for intermediates (used only for the "network" run).
-# If left as empty strings, intermediates are kept in_memory.
+# Blank paths use temporary feature classes in this run's private geodatabase.
 BUFFERED_STOPS_OUT: str = r""
 DISSOLVED_BUFFERS_OUT: str = r""
 CLIPPED_DEMOGRAPHICS_OUT: str = r""
@@ -266,6 +270,7 @@ SQ_METERS_PER_ACRE: float = 4046.86
 #: Working copies made by prepare_working_demographics in this process. Only these
 #: carry verified original areas, so the pipeline refuses any other layer.
 _PREPARED_WORKING_FCS: set[str] = set()
+_RUN_GDB: ContextVar[Optional[str]] = ContextVar("coverage_gdb", default=None)
 
 
 def _parse_count(value: Any) -> Tuple[Optional[float], Optional[str]]:
@@ -1148,14 +1153,24 @@ def resolved_clipped_fields(demographics_fc: str) -> List[str]:
 # =============================================================================
 # GEOPROCESSING STEPS
 # =============================================================================
-def _maybe_project_for_processing(in_fc: str, name_hint: str) -> str:
-    """Optionally project to PROCESS_CRS_WKID for buffering/clipping stability."""
+@contextmanager
+def _processing_input(in_fc: str, name_hint: str) -> Iterator[str]:
+    """Project once to a disk feature class. ArcGIS Project rejects in_memory output."""
     if PROCESS_CRS_WKID is None:
-        return in_fc
-    spref = arcpy.SpatialReference(PROCESS_CRS_WKID)
-    out_fc = _route_scoped_temp(f"proc_{name_hint}", "proj")
-    arcpy.management.Project(in_fc, out_fc, spref)
-    return out_fc
+        yield in_fc
+        return
+    target = arcpy.SpatialReference(PROCESS_CRS_WKID)
+    current = arcpy.Describe(in_fc).spatialReference
+    if target.factoryCode and current.factoryCode == target.factoryCode:
+        yield in_fc
+        return
+    output = arcpy.CreateUniqueName(f"proc_{name_hint}", _scratch_gdb())
+    logging.info("Projecting %s to WKID %s in %s", name_hint, PROCESS_CRS_WKID, output)
+    try:
+        arcpy.management.Project(in_fc, output, target)
+        yield output
+    finally:
+        _delete_temporary(output)
 
 
 def check_geometry(
@@ -1274,10 +1289,10 @@ def buffer_stops(stops_layer: str, out_path: str, miles: float, *, what: str = "
     The buffers are checked before they are returned: one valid polygon per stop,
     each containing its stop.
     """
-    src = _maybe_project_for_processing(stops_layer, "stops")
-    distance = _as_distance_miles(miles)
-    result = str(arcpy.analysis.Buffer(src, out_path, distance))
-    check_buffers_contain_stops(src, result, what=what)
+    with _processing_input(stops_layer, "stops") as src:
+        distance = _as_distance_miles(miles)
+        result = str(arcpy.analysis.Buffer(src, out_path, distance))
+        check_buffers_contain_stops(src, result, what=what)
     return result
 
 
@@ -1291,9 +1306,9 @@ def dissolve_buffers(
 
     The dissolved polygons are checked to be valid and to cover every buffer.
     """
-    src = _maybe_project_for_processing(buffer_fc, "buffer")
-    result = str(arcpy.management.Dissolve(src, out_path, dissolve_field=""))
-    check_dissolve_preserves_coverage(src, result, what=what)
+    with _processing_input(buffer_fc, "buffer") as src:
+        result = str(arcpy.management.Dissolve(src, out_path, dissolve_field=""))
+        check_dissolve_preserves_coverage(src, result, what=what)
     return result
 
 
@@ -1400,12 +1415,56 @@ def _intermediate_buffer_folder() -> str:
     return folder
 
 
+def _delete_temporary(path: str) -> None:
+    """Do not hide the processing error if ArcGIS still holds a lock."""
+    try:
+        if arcpy.Exists(path):
+            arcpy.management.Delete(path)
+    except Exception as exc:  # noqa: BLE001
+        logging.warning("Could not delete temporary dataset %s (%s)", path, exc)
+
+
+@contextmanager
+def _coverage_workspace() -> Iterator[str]:
+    """Give each run a private file geodatabase and restore the caller's environment."""
+    local = os.environ.get("LOCALAPPDATA")
+    parent = Path(local) / "Temp" if local else None
+    folder = tempfile.mkdtemp(
+        prefix="coverage_", dir=parent if parent and parent.is_dir() else None
+    )
+    gdb = os.path.join(folder, "coverage.gdb")
+    try:
+        result = arcpy.management.CreateFileGDB(folder, "coverage.gdb")
+        if Path(str(result.getOutput(0))).resolve() != Path(gdb).resolve() or not arcpy.Exists(gdb):
+            raise AllocationInputError(f"ArcGIS could not open the new working geodatabase {gdb}.")
+        logging.info("Private coverage geodatabase: %s", gdb)
+        with arcpy.EnvManager(scratchWorkspace=gdb, extent=None, overwriteOutput=OVERWRITE_OUTPUTS):
+            token = _RUN_GDB.set(gdb)
+            try:
+                yield gdb
+            finally:
+                _RUN_GDB.reset(token)
+    finally:
+        try:
+            if arcpy.Exists(gdb):
+                arcpy.management.ClearWorkspaceCache(gdb)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("Could not release workspace cache for %s (%s)", gdb, exc)
+        try:
+            shutil.rmtree(folder)
+        except OSError as exc:
+            logging.warning("Could not remove temporary folder %s (%s)", folder, exc)
+
+
 def _scratch_gdb() -> str:
     """Return a writable scratch file geodatabase path, creating it if needed.
 
     Prefers arcpy.env.scratchGDB. Falls back to <scratchFolder>/sr_temp.gdb,
     or OS temp if scratchFolder is unavailable.
     """
+    private = _RUN_GDB.get()
+    if private:
+        return private
     gdb = getattr(arcpy.env, "scratchGDB", None)
     if gdb and arcpy.Exists(gdb):
         return gdb
@@ -1897,6 +1956,61 @@ def write_run_record(by_route: Optional[pd.DataFrame] = None) -> bool:
 # =============================================================================
 
 
+def _verify_copy(path: str, expected: int, required: set[str]) -> None:
+    """Retry short catalog visibility delays, then reject unreadable or incomplete copies."""
+    for delay in (0, 0.35, 1.0):
+        if delay:
+            time.sleep(delay)
+        try:
+            if not arcpy.Exists(path):
+                raise OSError(f"ArcGIS cannot find {path}")
+            fields = {f.name.upper() for f in arcpy.ListFields(path)}
+            if not fields or required - fields:
+                raise OSError(f"Missing fields on {path}: {sorted(required - fields)}")
+            count = int(arcpy.management.GetCount(path).getOutput(0))
+            if count != expected:
+                raise OSError(f"Copied {count:,} of {expected:,} polygons to {path}.")
+            logging.info("Verified %s of %s polygons in %s", f"{count:,}", f"{expected:,}", path)
+            return
+        except (OSError, RuntimeError, arcpy.ExecuteError) as exc:
+            issue = str(exc)
+    raise OSError(issue)
+
+
+def _copy_demographics(source_fc: str, run_tag: str) -> str:
+    """Check CopyFeatures output before field calculations. Retry via a separate export."""
+    expected = int(arcpy.management.GetCount(source_fc).getOutput(0))
+    if expected <= 0:
+        raise AllocationInputError(f"Empty demographics layer: {source_fc}")
+    schema = detect_demog_schema(source_fc)
+    required = {name.upper() for name in schema.resolved_inputs.values() if name}
+    identity = {"CNT_ALLOC", "GEOID20", "FIPS"}
+    required.update(identity.intersection(f.name.upper() for f in arcpy.ListFields(source_fc)))
+    gdb = _scratch_gdb()
+    failures = []
+    for method in ("copy", "export"):
+        path = arcpy.CreateUniqueName(f"demog_{method}_{_sanitize_name(run_tag)}", gdb)
+        logging.info("Demographics %s: %s -> %s", method, source_fc, path)
+        try:
+            if method == "copy":
+                result = arcpy.management.CopyFeatures(source_fc, path)
+            else:
+                result = arcpy.conversion.FeatureClassToFeatureClass(
+                    source_fc, gdb, os.path.basename(path)
+                )
+            actual = str(result.getOutput(0))
+            if Path(actual).resolve() != Path(path).resolve():
+                raise OSError(f"Expected {path}, ArcGIS returned {actual}")
+            _verify_copy(path, expected, required)
+            return path
+        except (OSError, RuntimeError, arcpy.ExecuteError) as exc:
+            detail = f"{method}: {exc}"
+            failures.append(detail)
+            logging.warning("Unusable demographic working copy. %s", detail)
+            _delete_temporary(path)
+    raise AllocationInputError("Failed to copy demographics. " + " | ".join(failures))
+
+
 def prepare_working_demographics(source_fc: str, run_tag: str = RUN_TAG) -> str:
     """Copy the demographics layer and give the copy authoritative original areas.
 
@@ -1918,11 +2032,7 @@ def prepare_working_demographics(source_fc: str, run_tag: str = RUN_TAG) -> str:
         AllocationInputError: The source geometry is invalid, or a polygon has no
             usable area.
     """
-    work = os.path.join(_scratch_gdb(), f"demog_work_{_sanitize_name(run_tag)}")
-    if arcpy.Exists(work):
-        arcpy.management.Delete(work)
-    logging.info("Copying demographics '%s' -> working copy '%s' …", source_fc, work)
-    arcpy.management.CopyFeatures(source_fc, work)
+    work = _copy_demographics(source_fc, run_tag)
     if field_exists(work, ORIGINAL_AREA_FIELD):
         logging.warning(
             "'%s' already carries '%s' (earlier runs of this script wrote partial areas "
@@ -2034,13 +2144,14 @@ def _run_network_total(stops_layer: str, *, demographics_fc: str) -> None:
     """Whole-network summary using the already-prepared stops layer.
 
     *demographics_fc* is the working copy from :func:`prepare_working_demographics`.
-    Intermediates use explicit disk outputs if provided in config; otherwise in_memory.
+    Blank paths use the private geodatabase during a full run.
     """
-    logging.info(
-        "Buffering stops to %s mi -> %s (intermediates)",
-        BUFFER_DISTANCE_MILES,
-        "disk" if BUFFERED_STOPS_OUT else "in_memory",
-    )
+    workspace = _RUN_GDB.get()
+
+    def intermediate(configured: str, name: str) -> Optional[str]:
+        return configured or (os.path.join(workspace, name) if workspace else None)
+
+    logging.info("Buffering stops to %s mi", BUFFER_DISTANCE_MILES)
 
     svc_totals, exported = _process_service_area_from_stops_layer(
         stops_layer=stops_layer,
@@ -2048,9 +2159,9 @@ def _run_network_total(stops_layer: str, *, demographics_fc: str) -> None:
         export_final=True,
         final_export_target=FINAL_EXPORT_TARGET,
         demographics_fc=demographics_fc,
-        buffered_path=BUFFERED_STOPS_OUT or None,
-        dissolved_path=DISSOLVED_BUFFERS_OUT or None,
-        clipped_path=CLIPPED_DEMOGRAPHICS_OUT or None,
+        buffered_path=intermediate(BUFFERED_STOPS_OUT, "stop_buffers"),
+        dissolved_path=intermediate(DISSOLVED_BUFFERS_OUT, "dissolved"),
+        clipped_path=intermediate(CLIPPED_DEMOGRAPHICS_OUT, "clipped"),
     )
 
     logging.info("[%s] Service buffer totals (area-weighted, rounded):", RUN_TAG)
@@ -2212,28 +2323,29 @@ def main() -> int:
     by_route_df: Optional[pd.DataFrame] = None
     try:
         # Analysis fields are written only to this copy, never to DEMOGRAPHICS_FC.
-        working_fc = prepare_working_demographics(DEMOGRAPHICS_FC, run_tag=RUN_TAG)
-        if run_network:
-            _run_network_total(stops_layer, demographics_fc=working_fc)
-        if run_by_route:
-            by_route_df = _run_by_route(
-                GTFS_PATH,
-                list(GTFS_ROUTE_SHORT_NAMES or []),
-                SERVICE_IDS_TO_INCLUDE,
-                demographics_fc=working_fc,
-            )
+        with _coverage_workspace():
+            try:
+                working_fc = prepare_working_demographics(DEMOGRAPHICS_FC, run_tag=RUN_TAG)
+                if run_network:
+                    _run_network_total(stops_layer, demographics_fc=working_fc)
+                if run_by_route:
+                    by_route_df = _run_by_route(
+                        GTFS_PATH,
+                        list(GTFS_ROUTE_SHORT_NAMES or []),
+                        SERVICE_IDS_TO_INCLUDE,
+                        demographics_fc=working_fc,
+                    )
+            finally:
+                if working_fc is not None:
+                    _PREPARED_WORKING_FCS.discard(working_fc)
+                    _delete_temporary(working_fc)
     except (AllocationInputError, ServiceAreaGeometryError) as exc:
         # Bad input data or geometry: the message names what to fix, so no traceback.
         logging.error("Processing stopped: %s", exc)
         return 1
-    finally:
-        if working_fc is not None:
-            _PREPARED_WORKING_FCS.discard(working_fc)
-            try:
-                if arcpy.Exists(working_fc):
-                    arcpy.management.Delete(working_fc)
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("Could not delete working copy '%s' (%s)", working_fc, exc)
+    except arcpy.ExecuteError:
+        logging.exception("ArcGIS coverage failed: %s", arcpy.GetMessages(2))
+        return 1
 
     if not write_run_record(by_route_df) and REQUIRE_RUN_LOG:
         logging.error(
