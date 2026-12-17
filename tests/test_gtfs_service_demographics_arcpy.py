@@ -8,6 +8,7 @@ with True; no geoprocessing runs (the clip tests record the calls instead).
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib
 import logging
@@ -530,27 +531,124 @@ def test_check_buffers_contain_stops_rejects_dropped_buffers(
         mod.check_buffers_contain_stops("stops", "buffers", what="t")
 
 
-@pytest.mark.parametrize(("outside", "fails"), [("0", False), ("2", True)])
+class _Strip:
+    """A one-metre-wide rectangle, split into intervals by successive differences."""
+
+    def __init__(self, *parts: tuple[float, float]) -> None:
+        self.parts = parts
+        self.pointCount = 4 * len(parts)
+
+    def getArea(self, method: str, units: str) -> float:  # noqa: N802
+        assert method == "PLANAR" and units == "SQUAREMETERS"
+        return sum(right - left for left, right in self.parts)
+
+    def getLength(self, method: str, units: str) -> float:  # noqa: N802
+        assert method == "PLANAR" and units == "METERS"
+        return sum(2 * (right - left + 1) for left, right in self.parts)
+
+    def difference(self, other: _Strip) -> _Strip:
+        parts = list(self.parts)
+        for a, b in other.parts:
+            remaining = []
+            for left, right in parts:
+                if a > left:
+                    remaining.append((left, min(right, a)))
+                if b < right:
+                    remaining.append((max(left, b), right))
+            parts = remaining
+        return _Strip(*parts)
+
+
+@pytest.mark.parametrize(
+    ("gap", "status"), [(None, ""), (0, "COVERED"), (0.00001, "WITHIN_TOLERANCE"), (0.1, "LOSS")]
+)
 def test_check_dissolve_preserves_coverage(
-    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, outside: str, fails: bool
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    gap: float | None,
+    status: str,
 ) -> None:
     selections: list[tuple[str, bool]] = []
+    deleted = []
     monkeypatch.setattr(mod, "_count", lambda fc: 5)
     monkeypatch.setattr(mod, "check_geometry", lambda fc, **kw: None)
+    monkeypatch.setattr(mod, "_resolve_field", lambda fc, name: name)
+    monkeypatch.setattr(mod, "_xy_tolerance_m", lambda fc: (0.001, True))
+    monkeypatch.setattr(mod, "FINAL_EXPORT_TARGET", str(tmp_path))
     mod.arcpy.management = types.SimpleNamespace(
         MakeFeatureLayer=lambda fc, name: name,
         SelectLayerByLocation=lambda lyr, rel, sel, invert_spatial_relationship: selections.append(
             (rel, invert_spatial_relationship)
         ),
-        GetCount=lambda lyr: types.SimpleNamespace(getOutput=lambda i: outside),
-        Delete=lambda path: None,
+        GetCount=lambda lyr: types.SimpleNamespace(getOutput=lambda i: "0" if gap is None else "1"),
+        Delete=deleted.append,
     )
-    if fails:
-        with pytest.raises(mod.ServiceAreaGeometryError, match="lost coverage: 2 of 5"):
+    _fake_cursors(
+        mod,
+        {
+            "buffers_dissolve_check": [
+                {"OID@": 17, "SHAPE@": _Strip((0, 10)), "stop_id": "0017", "ORIG_FID": 7}
+            ],
+            "dissolved": [{"SHAPE@": _Strip((0, 5))}, {"SHAPE@": _Strip((5 + (gap or 0), 10))}],
+        },
+    )
+    if status == "LOSS":
+        with pytest.raises(mod.ServiceAreaGeometryError, match="lost coverage: 1 of 5"):
             mod.check_dissolve_preserves_coverage("buffers", "dissolved", what="t")
     else:
         mod.check_dissolve_preserves_coverage("buffers", "dissolved", what="t")
     assert selections == [("WITHIN", True)]
+    assert deleted == ["buffers_dissolve_check"]
+    path = tmp_path / "t_dissolve_standard.csv"
+    if gap is None:
+        assert not path.exists()
+        return
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        (row,) = csv.DictReader(handle)
+    assert row["stop_id"] == "0017"
+    assert row["status"] == status
+    assert float(row["uncovered_m2"]) == pytest.approx(gap)
+    assert float(row["limit_m2"]) == pytest.approx(0.0001)
+
+
+def test_dissolve_tolerance_is_bounded_and_invalid_geometry_fails(mod: types.ModuleType) -> None:
+    area, missing, limit = mod._remaining_area(
+        _Strip((0, 10)), [_Strip((0, 8))], "PLANAR", 0.000001
+    )
+    assert area == 10 and missing == 2 and limit == pytest.approx(0.000022)
+    with pytest.raises(mod.ServiceAreaGeometryError, match="Empty input"):
+        mod._remaining_area(_Strip(), [], "PLANAR", 0.001)
+
+
+@pytest.mark.parametrize("outcome", ["pass", "loss", "invalid"])
+def test_pairwise_retry_always_rechecks_original_buffers(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    attempts = []
+
+    def check(src: str, result: str, *, what: str, attempt: str = "standard") -> None:
+        assert src == "original" and result == "output"
+        attempts.append(attempt)
+        if outcome == "invalid":
+            raise mod.ServiceAreaGeometryError("invalid geometry")
+        if attempt == "standard" or outcome == "loss":
+            raise mod.DissolveCoverageLoss("lost coverage")
+
+    monkeypatch.setattr(mod, "check_dissolve_preserves_coverage", check)
+    mod.arcpy.management = types.SimpleNamespace(Dissolve=lambda src, path, **opts: path)
+    mod.arcpy.analysis = types.SimpleNamespace(PairwiseDissolve=lambda src, path: path)
+    mod.arcpy.env = types.SimpleNamespace(overwriteOutput=True, maintainCurveSegments=False)
+    mod.arcpy.EnvManager = lambda **opts: nullcontext()
+    if outcome == "pass":
+        assert mod.dissolve_buffers("original", "output") == "output"
+    else:
+        with pytest.raises(
+            mod.ServiceAreaGeometryError,
+            match="invalid geometry" if outcome == "invalid" else "lost coverage",
+        ):
+            mod.dissolve_buffers("original", "output")
+    assert attempts == (["standard"] if outcome == "invalid" else ["standard", "pairwise"])
 
 
 def test_check_geometry_reports_problems_by_type(

@@ -49,6 +49,7 @@ Outputs:
   - Final FC/shapefile; optional per-route CSV.
   - ``<RUN_TAG>_runlog.txt`` beside the per-route CSV: verbatim CONFIGURATION,
     resolved settings and output fields, and SHA-256 fingerprints of file inputs.
+  - When WITHIN flags buffers, a per-attempt CSV records the measured uncovered area.
   - Projected copies of the service-area buffers (proj_buffers_for_clip*.shp),
     kept only when PROJECTED_BUFFERS_DIR is set; otherwise written to ArcPy's
     scratch folder and deleted after the clip.
@@ -60,6 +61,7 @@ Typical usage:
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import logging
 import math
@@ -1254,16 +1256,115 @@ def check_buffers_contain_stops(stops_fc: str, buffer_fc: str, *, what: str) -> 
         )
 
 
-def check_dissolve_preserves_coverage(buffer_fc: str, dissolved_fc: str, *, what: str) -> None:
-    """Check the dissolved service area is valid and every buffer lies within it.
+class DissolveCoverageLoss(ServiceAreaGeometryError):
+    """At least one measured remainder exceeded the per-buffer area limit."""
 
-    Uses Select Layer By Location (WITHIN, which tolerates shared boundaries and
-    applies the XY tolerance), so no extra license is needed.
 
-    Raises:
-        ServiceAreaGeometryError: The dissolve is empty or invalid, or a buffer is
-            not within it.
-    """
+def _remaining_area(
+    buffer: Any, pieces: List[Any], method: str, tolerance_m: float
+) -> Tuple[float, float, float]:
+    """Subtract every dissolved feature, including adjacent tiles, from one candidate."""
+    if buffer is None or buffer.pointCount == 0:
+        raise ServiceAreaGeometryError("Empty input buffer during dissolve verification.")
+    area = buffer.getArea(method, "SQUAREMETERS")
+    perimeter = buffer.getLength(method, "METERS")
+    if not all(math.isfinite(v) and v > 0 for v in (area, perimeter)):
+        raise ServiceAreaGeometryError("Cannot measure the original buffer area or perimeter.")
+    # Allow at most a one-XY-tolerance strip and never more than 0.001% of this buffer.
+    limit = min(area * 1e-5, perimeter * tolerance_m)
+    residual = buffer
+    for part in pieces:
+        residual = residual.difference(part)
+        if residual is None:
+            raise ServiceAreaGeometryError("ArcGIS returned no difference geometry.")
+        if residual.pointCount == 0:
+            return area, 0.0, limit
+    missing = residual.getArea(method, "SQUAREMETERS")
+    if not math.isfinite(missing) or missing < 0:
+        raise ServiceAreaGeometryError("Invalid uncovered area during dissolve verification.")
+    return area, missing, limit
+
+
+def _audit_remainders(
+    layer: str, buffer_fc: str, dissolved_fc: str, candidates: int, what: str, attempt: str
+) -> None:
+    """Audit WITHIN failures against the entire footprint and save evidence outside scratch."""
+    tolerance, projected = _xy_tolerance_m(buffer_fc)
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ServiceAreaGeometryError("Invalid buffer XY tolerance.")
+    method = "PLANAR" if projected else "GEODESIC"
+    with arcpy.da.SearchCursor(dissolved_fc, ["SHAPE@"]) as rows:
+        pieces = [row[0] for row in rows]
+    if not pieces or any(g is None or g.pointCount == 0 for g in pieces):
+        raise ServiceAreaGeometryError(f"{what}: empty dissolved geometry.")
+    columns = ["OID@", "SHAPE@"]
+    for key in ("ORIG_FID", "stop_id"):
+        name = _resolve_field(buffer_fc, key)
+        if name:
+            columns.append(name)
+    folder = Path(_sidecar_folder(FINAL_EXPORT_TARGET))
+    folder.mkdir(parents=True, exist_ok=True)
+    audit = folder / f"{_sanitize_name(what)}_dissolve_{attempt}.csv"
+    logging.info(
+        "%s: measuring %d flagged buffers against %d dissolved features. Audit %s",
+        what,
+        candidates,
+        len(pieces),
+        audit,
+    )
+    checked = failed = 0
+    largest = 0.0
+    with audit.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "buffer_oid",
+                *columns[2:],
+                "buffer_m2",
+                "uncovered_m2",
+                "uncovered_pct",
+                "limit_m2",
+                "status",
+            ]
+        )
+        with arcpy.da.SearchCursor(layer, columns) as rows:
+            for oid, shape, *ids in rows:
+                area, missing, limit = _remaining_area(shape, pieces, method, tolerance)
+                status = (
+                    "COVERED"
+                    if missing == 0
+                    else "WITHIN_TOLERANCE"
+                    if missing <= limit
+                    else "LOSS"
+                )
+                writer.writerow([oid, *ids, area, missing, 100 * missing / area, limit, status])
+                checked += 1
+                largest = max(largest, missing)
+                if missing > limit:
+                    failed += 1
+    if checked != candidates:
+        raise ServiceAreaGeometryError(
+            f"{what}: measured {checked} of {candidates} flagged buffers."
+        )
+    logging.info(
+        "%s: %d checked, %d exceed tolerance. Largest uncovered area %.6f m². %s",
+        what,
+        checked,
+        failed,
+        largest,
+        audit,
+    )
+    if failed:
+        raise DissolveCoverageLoss(
+            f"{what}: dissolving lost coverage: {failed} of {_count(buffer_fc)} buffer(s) exceed "
+            f"the limit. Largest uncovered area {largest:.6f} m². See {audit}."
+        )
+
+
+def check_dissolve_preserves_coverage(
+    buffer_fc: str, dissolved_fc: str, *, what: str, attempt: str = "standard"
+) -> None:
+    """Screen with WITHIN, then measure any uncovered area across all dissolved features."""
     if _count(dissolved_fc) < 1:
         raise ServiceAreaGeometryError(f"{what}: dissolving produced no service area.")
     check_geometry(dissolved_fc, what=f"{what}: dissolved service area")
@@ -1274,13 +1375,10 @@ def check_dissolve_preserves_coverage(buffer_fc: str, dissolved_fc: str, *, what
             lyr, "WITHIN", dissolved_fc, invert_spatial_relationship=True
         )
         outside = int(arcpy.management.GetCount(lyr).getOutput(0))
+        if outside:
+            _audit_remainders(lyr, buffer_fc, dissolved_fc, outside, what, attempt)
     finally:
         arcpy.management.Delete(lyr)
-    if outside:
-        raise ServiceAreaGeometryError(
-            f"{what}: dissolving lost coverage: {outside} of {_count(buffer_fc)} buffer(s) "
-            "are not within the dissolved service area."
-        )
 
 
 def buffer_stops(stops_layer: str, out_path: str, miles: float, *, what: str = "Stops") -> str:
@@ -1302,13 +1400,24 @@ def dissolve_buffers(
     *,
     what: str = "Stops",
 ) -> str:
-    """Dissolve buffered polygons (all features into one or a few multipart features).
-
-    The dissolved polygons are checked to be valid and to cover every buffer.
-    """
+    """Validate the footprint. Retry measured loss once from the original buffers."""
     with _processing_input(buffer_fc, "buffer") as src:
         result = str(arcpy.management.Dissolve(src, out_path, dissolve_field=""))
-        check_dissolve_preserves_coverage(src, result, what=what)
+        try:
+            check_dissolve_preserves_coverage(src, result, what=what)
+        except DissolveCoverageLoss as exc:
+            if not arcpy.env.overwriteOutput or not hasattr(arcpy.analysis, "PairwiseDissolve"):
+                raise
+            logging.warning("%s Retrying with Pairwise Dissolve on the original buffers.", exc)
+            settings = {}
+            if hasattr(arcpy.env, "maintainCurveSegments"):
+                settings["maintainCurveSegments"] = True
+            if hasattr(arcpy.env, "curveProcessingMethod"):
+                settings["curveProcessingMethod"] = "EXACT"
+            with arcpy.EnvManager(**settings):
+                result = str(arcpy.analysis.PairwiseDissolve(src, out_path))
+            check_dissolve_preserves_coverage(src, result, what=what, attempt="pairwise")
+            logging.info("%s: Pairwise Dissolve passed the coverage check.", what)
     return result
 
 

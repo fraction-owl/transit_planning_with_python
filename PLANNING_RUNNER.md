@@ -159,6 +159,16 @@ A retry uses the current GTFS and coverage settings and writes a fresh run folde
 
 ArcPy uses a private temporary file geodatabase for the working copy and projections. Before calculating areas, it verifies the copy's location, record count and fields. If the copy remains unreadable or incomplete after brief retries, it attempts a separate export. If both attempts fail, check the coverage log for both errors. The original layer remains unchanged. Temporary files are removed at the end of the run when ArcGIS releases its locks.
 
+### Check whether Dissolve lost any coverage
+
+ArcPy screens buffers with WITHIN. A buffer can span two pieces of a dissolved area or lie along a slightly shifted boundary. The screen alone does not measure missing area. The tool subtracts all dissolved features from each flagged buffer and saves a CSV in the report folder for each attempt with flagged buffers.
+
+- `COVERED` means no measurable area remains.
+- `WITHIN_TOLERANCE` means the uncovered area fits both bounds. It cannot exceed the buffer perimeter times the dataset XY tolerance or 0.001 percent of the original buffer area. This is a numerical allowance for this check.
+- `LOSS` means the uncovered area exceeds at least one bound. When Pairwise Dissolve and overwriting are available, the script makes one new dissolve from the original buffers and checks it again. If verification still fails, the analysis stops before clipping or estimating demographics.
+
+Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. Each row shows a buffer identifier, stop ID when available, original and uncovered square metres, uncovered percentage and the allowed area. Overlapping buffers can share the same uncovered area. Summing the rows would double count those gaps. A passing retry uses the recalculated service area. The original audit stays available.
+
 ## Which analyses will run?
 
 Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
