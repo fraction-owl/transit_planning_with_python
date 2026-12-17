@@ -568,6 +568,18 @@ def active_days(cal: pd.DataFrame, exceptions: pd.DataFrame, day: str) -> set[st
     return ids - set(overrides.loc[overrides.exception_type.eq("2"), "service_id"])
 
 
+def service_seconds(delta: pd.Series) -> pd.Series:
+    """Use whole clock seconds for exact joins, including GTFS hours past 24.
+
+    Floating-point conversion of nanoseconds can turn 08:15:00 into
+    29700.000000000004 seconds. Keep missing times missing and reject
+    fractional input instead of silently changing a scheduled time.
+    """
+    if (delta.dt.microseconds.fillna(0).ne(0) | delta.dt.nanoseconds.fillna(0).ne(0)).any():
+        raise ValueError("Scheduled times must have whole-second precision.")
+    return delta.dt.days * 86400 + delta.dt.seconds
+
+
 def read_feed(
     path: Path, crosswalk_path: Path | None = None
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -629,7 +641,7 @@ def read_feed(
         .agg(start=("departure_time", "first"), finish=("arrival_time", "last"))
     )
     for col in ("start", "finish"):
-        bounds[col] = pd.to_timedelta(bounds[col]).dt.total_seconds().astype(int)
+        bounds[col] = service_seconds(pd.to_timedelta(bounds[col])).astype("int64")
     schedule = schedule.merge(
         bounds, how="left", left_on="trip_id", right_index=True, validate="one_to_one"
     )
@@ -683,7 +695,7 @@ def reconcile(
     audit = audit.rename(columns={"trip_id_scheduled": "clever_trip_id"})
     for label in ("start", "end"):
         stamp = pd.to_datetime(audit["schedule_trip_" + label].replace("", pd.NA), errors="coerce")
-        audit[label] = (stamp - pd.to_datetime(audit.service_date)).dt.total_seconds()
+        audit[label] = service_seconds(stamp - pd.to_datetime(audit.service_date))
     decisions = {}
     totals = []
     days = set(audit.service_date)
@@ -709,9 +721,11 @@ def reconcile(
                 identity = direct.get(key) or tsde.get(key)
                 method = "gtfs_id" if key in direct else "tsde_crosswalk"
                 chosen = ""
+                proposed = ""
                 if key in direct and key in tsde and direct[key] != tsde[key]:
                     method = "ambiguous_id"
                 elif identity:
+                    proposed = identity
                     candidate = details[identity]
                     if (
                         (pd.notna(item.start) and item.start != candidate.start)
@@ -739,7 +753,8 @@ def reconcile(
                     if len(candidates) != 1:
                         method = "ambiguous" if candidates else "no_exact_schedule"
                     else:
-                        candidate = details[candidates[0]]
+                        proposed = candidates[0]
+                        candidate = details[proposed]
                         if (
                             item.block_id
                             and candidate.block_id
@@ -755,12 +770,23 @@ def reconcile(
                             )
                 if chosen:
                     mapped.add(chosen)
-                decisions[item.Index] = (chosen, method)
+                decisions[item.Index] = (chosen, method, proposed)
             totals.append(
                 [day, route, len(plan), len(observed), len(mapped), len(plan) - len(mapped)]
             )
-    result = pd.DataFrame.from_dict(decisions, orient="index", columns=["gtfs_trip_id", "method"])
-    audit = audit.join(result).drop(columns=["start", "end"])
+    result = pd.DataFrame.from_dict(
+        decisions, orient="index", columns=["gtfs_trip_id", "method", "candidate_gtfs_trip_id"]
+    )
+    audit = audit.join(result)
+    # Record CLEVER minus GTFS, even for a rejected candidate. Leave unknowns blank.
+    lookup = schedule.set_index("trip_id")
+    proposed_ids = audit["candidate_gtfs_trip_id"]
+    audit["candidate_block_id"] = proposed_ids.map(lookup["block_id"]).fillna("")
+    for label, field in (("start", "start"), ("end", "finish")):
+        audit[f"{label}_delta_seconds"] = (audit[label] - proposed_ids.map(lookup[field])).astype(
+            "Int64"
+        )
+    audit = audit.drop(columns=["start", "end"])
     audit["shared_schedule_slot"] = audit.gtfs_trip_id.ne("") & audit.duplicated(
         ["service_date", "gtfs_trip_id"], keep=False
     )
@@ -775,7 +801,6 @@ def reconcile(
             "slots_without_match",
         ],
     )
-    lookup = schedule.set_index("trip_id")
     out["trip_id_scheduled"] = audit.gtfs_trip_id
     for col in ("direction_id", "shape_id"):
         out[col] = audit.gtfs_trip_id.map(lookup[col]).fillna("")

@@ -85,7 +85,7 @@ Use the CLEVER token in `tsde_trip_id` only when that identifier relationship is
 
 Review the following files in the run's `clever` directory before interpreting OTP.
 
-- `trip_match_summary.csv` and `trip_match_audit.csv` show which assignments succeeded or conflicted. Unresolved scheduled IDs stay blank.
+- `trip_match_summary.csv` and `trip_match_audit.csv` show which assignments succeeded or conflicted. Unresolved scheduled IDs stay blank. For a unique candidate, compare the proposed GTFS trip and block with the reported block. The start and end differences are CLEVER minus GTFS in whole seconds. Exact time comparisons avoid floating-point rounding without allowing real discrepancies.
 - `schedule_by_date.csv` counts distinct scheduled trips with a match. An unmatched slot alone cannot establish a cancellation.
 - `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. Conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
 - `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.

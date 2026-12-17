@@ -152,3 +152,36 @@ def test_reject_frequency_templates(tmp_path: Path, feed: Path) -> None:
     (feed / "frequencies.txt").write_text("trip_id,headway_secs\n001,1200\n")
     with pytest.raises(ValueError, match="frequencies"):
         trips.convert_to_tides_with_gtfs(runtime(), feed)
+
+
+@pytest.mark.parametrize("with_id", [True, False])
+def test_clock_second_matching_is_exact(
+    feed: Path, tmp_path: Path, monkeypatch, with_id: bool
+) -> None:
+    """Exercise both ID and time joins under a float conversion that adds a tiny error."""
+
+    def imprecise_seconds(accessor) -> pd.Series:
+        return (accessor.days * 86400 + accessor.seconds) * 1_000_000_000 * 1e-9
+
+    sample = pd.Series(pd.to_timedelta(["08:15:00", "25:00:00", None]))
+    monkeypatch.setattr(type(sample.dt), "total_seconds", imprecise_seconds)
+    assert sample.dt.total_seconds().iloc[0] != 29700
+    clock = trips.service_seconds(sample)
+    assert clock.iloc[0] == 29700 and clock.iloc[1] == 90000 and pd.isna(clock.iloc[2])
+    path = feed / "stop_times.txt"
+    path.write_text(path.read_text().replace("09:10:00", "08:15:00"))
+    row = runtime().iloc[[1]].copy()
+    row["Scheduled Start Time"] = "1/5/2026 08:15"
+    if with_id:
+        row["TripID"] = "002"
+    result = trips.convert_to_tides_with_gtfs(row, feed, audit_dir=tmp_path)
+    assert result.trip_id_scheduled.iloc[0] == "002"
+    row["Scheduled Finish Time"] = "1/5/2026 09:19:52"
+    result = trips.convert_to_tides_with_gtfs(row, feed, audit_dir=tmp_path)
+    assert result.trip_id_scheduled.iloc[0] == ""
+    if with_id:
+        audit = pd.read_csv(tmp_path / "trip_match_audit.csv", dtype=str)
+        assert audit.candidate_gtfs_trip_id.iloc[0] == "002"
+        assert audit.end_delta_seconds.iloc[0] == "-8"
+        assert audit.start_delta_seconds.iloc[0] == "0"
+        assert audit.method.iloc[0] == "id_schedule_conflict"
