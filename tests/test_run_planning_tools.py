@@ -9,6 +9,7 @@ import re
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -606,8 +607,8 @@ def test_pasted_runner_ignores_kernel_flags_and_stale_file(tmp_path: Path, monke
 
 
 def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
-    """Use requested routes for QA even if one has no event observations."""
-    from scripts.operations_tools import tides_qaqc
+    """Scope TIDES jobs with tides_routes, never with the conversion-only clever_routes."""
+    from scripts.operations_tools import otp_runtime_from_tides, tides_qaqc
 
     cfg = config(tmp_path)
     feed = runner.inspect_feed(Path(cfg["gtfs"]), "stop_code")
@@ -621,24 +622,52 @@ def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
     rejected = tmp_path / "clever/unmatched_visits.csv"
     rejected.parent.mkdir()
     rejected.touch()
-    args, _ = runner.arguments("tides_qaqc", cfg, inv, tmp_path, tmp_path / "tides_qaqc", "gpd")
-    parsed = tides_qaqc.build_arg_parser().parse_args(args)
-    assert parsed.routes == routes[:2]
-    assert parsed.unmatched_visits == str(rejected)
-    assert not parsed.stop_visits
+
+    def parsed(name: str, module: Any) -> Any:
+        args, _ = runner.arguments(name, cfg, inv, tmp_path, tmp_path / name, "gpd")
+        return module.build_arg_parser().parse_args(args)
+
+    qa = parsed("tides_qaqc", tides_qaqc)
+    assert qa.routes == sorted(set(feed.routes) - {routes[2]})
+    assert qa.unmatched_visits == str(rejected)
+    assert not qa.stop_visits
+    assert not parsed("otp", otp_runtime_from_tides).routes_include
+    cfg["tides_routes"] = ",".join(routes[:2])
+    assert parsed("tides_qaqc", tides_qaqc).routes == routes[:2]
+    assert parsed("otp", otp_runtime_from_tides).routes_include == routes[:2]
+    cfg["tides_routes"] = ",".join(routes)
+    with pytest.raises(ValueError, match="route lists exclude"):
+        parsed("tides_qaqc", tides_qaqc)
+
+
+def test_tides_routes_must_name_kept_gtfs_routes(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    route = sorted(runner.inspect_feed(Path(cfg["gtfs"]), "stop_code").routes)[0]
+    cfg["tides_routes"] = f"{route},NOT_A_ROUTE"
+    inv = runner.inventory(cfg, tmp_path, ["tides_qaqc"])
+    assert "absent from GTFS: ['NOT_A_ROUTE']" in inv.blocked["tides_routes"]
+    cfg["tides_routes"] = route
+    inv = runner.inventory(cfg, tmp_path, ["tides_qaqc"])
+    assert "tides_routes" not in inv.blocked
+    assert inv.notes["tides_routes"].startswith("tides_routes keeps 1 of ")
 
 
 def partial_clever_exports(root: Path) -> tuple[Path, Path]:
-    """Write a two-route feed and exports where B is runtime-only and lacks one day."""
+    """Write exports for a pilot of A, with timepoints, and B, runtime-only and missing a day.
+
+    Route C has runtime records too, but sits outside the pilot.
+    """
     gtfs, raw = root / "gtfs", root / "raw"
     gtfs.mkdir(parents=True)
     raw.mkdir()
     trips = [("A", "A1", 8, 0), ("A", "A2", 9, 0), ("B", "B1", 8, 30), ("B", "B2", 9, 30)]
+    trips.append(("C", "C1", 10, 0))
+    names = {"A": "Alpha", "B": "Beta", "C": "Gamma"}
     tables = {
         "agency": "agency_id,agency_name,agency_url,agency_timezone\n"
         "T,Test,https://example.com,America/New_York\n",
         "routes": "route_id,agency_id,route_short_name,route_long_name,route_type\n"
-        "A,T,A,Alpha,3\nB,T,B,Beta,3\n",
+        + "".join(f"{r},T,{r},{n},3\n" for r, n in names.items()),
         "stops": "stop_id,stop_code,stop_name,stop_lat,stop_lon\n"
         "S1,101,One,38.90,-77.03\nS2,102,Two,38.91,-77.03\nS3,103,Three,38.92,-77.03\n",
         "calendar": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
@@ -689,7 +718,7 @@ def partial_clever_exports(root: Path) -> tuple[Path, Path]:
         for route, trip, h, m in trips:
             if route == "B" and day == "1/6/2026":
                 continue
-            name = f"{route} - {'Alpha' if route == 'A' else 'Beta'}"
+            name = f"{route} - {names[route]}"
             start = f"{h:02d}:{m:02d}"
             runtime.append(
                 [
@@ -719,15 +748,19 @@ def partial_clever_exports(root: Path) -> tuple[Path, Path]:
     return gtfs, raw
 
 
-def test_clever_and_prepared_tides_share_schedule_coverage(tmp_path: Path) -> None:
-    """Keep runtime-only routes in schedule coverage, from CLEVER or prepared TIDES."""
+@pytest.mark.parametrize(("scope", "checked"), [("A,B", {"A", "B"}), ("", {"A", "B", "C"})])
+def test_clever_and_prepared_tides_share_route_scope(
+    tmp_path: Path, scope: str, checked: set[str]
+) -> None:
+    """Give CLEVER and prepared TIDES runs one route scope, set by tides_routes alone."""
     pytest.importorskip("matplotlib")
     gtfs, raw = partial_clever_exports(tmp_path)
 
     def run(label: str, **paths: str) -> Path:
         folder = tmp_path / label
         runner.templates(folder)
-        values = dict(gtfs=str(gtfs), period_start="2026-01-05", period_end="2026-01-07", **paths)
+        values = dict(gtfs=str(gtfs), period_start="2026-01-05", period_end="2026-01-07")
+        values.update(clever_routes="A,B", tides_routes=scope, **paths)
         for name in ("input_paths.txt", "run_settings.txt"):
             text = (folder / name).read_text(encoding="utf-8")
             for key, value in values.items():
@@ -784,3 +817,8 @@ def test_clever_and_prepared_tides_share_schedule_coverage(tmp_path: Path) -> No
     assert (day["trips_scheduled"], day["trips_without_record"]) == ("4", "2")
     with (otp / "otp" / "otp_by_route.csv").open(encoding="utf-8-sig") as f:
         assert {r["route_id"] for r in csv.DictReader(f)} == {"A"}
+    with (runs[0] / "tides_qaqc" / "route_date.csv").open(encoding="utf-8-sig") as f:
+        recorded = {(r["route_id"], r["service_date"]): r["recorded"] for r in csv.DictReader(f)}
+    assert {route for route, _ in recorded} == checked
+    # A route outside the conversion stays visible as missing when the scope expects it.
+    assert all(recorded[key] == "0" for key in recorded if key[0] == "C")

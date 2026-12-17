@@ -92,6 +92,7 @@ DEFAULTS = {
     "run_settings": {
         "archive_operating_days": "1111111",
         "clever_routes": "",
+        "tides_routes": "",
         "profiles": "auto",
         "include": "",
         "exclude": "",
@@ -164,6 +165,8 @@ GUIDE = {
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
 # qa, scheduled, operations, ridership, spatial, coverage, changes, history
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
+# tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
+# whatever the input. Blank uses every route that the route lists do not exclude.
 # archive_operating_days = required weekdays, Monday first (1111100 for weekdays only).
 # include and exclude take comma-separated job names. Use --list to see them.
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
@@ -205,18 +208,20 @@ JOBS = {
         "pandas openpyxl",
         "tods holidays exclusions period tods_flag",
     ),
-    "tides_qaqc": Job("operations", "operations_tools/tides_qaqc", "", "period exclusions"),
+    "tides_qaqc": Job(
+        "operations", "operations_tools/tides_qaqc", "", "period exclusions tides_routes"
+    ),
     "otp": Job(
         "operations",
         "operations_tools/otp_runtime_from_tides",
         "pandas matplotlib",
-        "tides times holidays exclusions period otp_target",
+        "tides times holidays exclusions period otp_target tides_routes",
     ),
     "ridership": Job(
         "ridership",
         "ridership_tools/ridership_from_tides",
         "pandas matplotlib",
-        "tides apc holidays exclusions period",
+        "tides apc holidays exclusions period tides_routes",
     ),
     "spacing": Job(
         "spatial", "stop_analysis/stop_spacing_flagger_{gis}", needs="shapes exclusions gis spacing"
@@ -238,6 +243,7 @@ OPTIONAL_SETTINGS = {
     "clever_folder",
     "clever_crosswalk",
     "clever_routes",
+    "tides_routes",
     "route_key",
     "gtfs",
     "gtfs_current",
@@ -710,12 +716,42 @@ def _inspect_rows(path: Path, keys: str, optional: str) -> Iterator[dict[str, st
         yield from rows(path.parent, path.name, keys)
 
 
+def tides_routes(cfg: dict[str, str], inv: Inventory) -> list[str]:
+    """Return the GTFS route_ids that TIDES analysis expects, whatever the input source.
+
+    The scope comes from GTFS and the settings, never from the routes TIDES happens to
+    contain, so QA still reports a listed route that has no records at all.
+
+    Args:
+        cfg: Settings with an optional comma-separated ``tides_routes``.
+        inv: Inventory holding the GTFS routes and the routes the route lists exclude.
+
+    Returns:
+        The listed route_ids, or every route the route lists keep when none are listed.
+
+    Raises:
+        ValueError: If a listed route_id is absent from GTFS or excluded by a route list.
+    """
+    eligible = sorted(inv.feed.routes.keys() - set(inv.excluded))
+    listed = sorted(set(split(cfg.get("tides_routes", ""))))
+    if not listed:
+        return eligible
+    unknown = [r for r in listed if r not in inv.feed.routes]
+    if unknown:
+        raise ValueError(f"tides_routes lists route_ids absent from GTFS: {unknown[:8]}")
+    excluded = [r for r in listed if r in inv.excluded]
+    if excluded:
+        raise ValueError(f"tides_routes lists routes the route lists exclude: {excluded[:8]}")
+    return listed
+
+
 def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
     """Check same-day revenue joins, GTFS compatibility, timepoints and APC counts."""
     if not cfg["stop_visits"] or not cfg["trips_performed"]:
         raise ValueError("Supply both stop_visits and trips_performed CSV or Parquet files.")
     visits, trips = Path(cfg["stop_visits"]), Path(cfg["trips_performed"])
     keys = "service_date trip_id_performed"
+    scope = set(split(cfg.get("tides_routes", "")))
     revenue = set()
     unknown = set()
     dates = set()
@@ -729,12 +765,15 @@ def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
             continue
         if row["route_id"] in inv.excluded or not row["trip_id_performed"]:
             continue
+        if scope and row["route_id"] not in scope:
+            continue
         dates.add(day)
         revenue.add((day, row["trip_id_performed"]))
         if row["route_id"] not in inv.feed.routes:
             unknown.add(row["route_id"])
     if not revenue:
-        raise ValueError("No eligible revenue trips in the selected period.")
+        where = " on the tides_routes" if scope else ""
+        raise ValueError(f"No eligible revenue trips{where} in the selected period.")
     outside = sum(not inv.feed.span[0] <= d <= inv.feed.span[1] for d in dates)
     if outside == len(dates):
         raise ValueError("TIDES dates fall entirely outside the GTFS range.")
@@ -960,6 +999,14 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
 
     if not feed.routes.keys() - excluded:
         inv.block("exclusions", "Route filters remove every route.")
+    if "tides_routes" in needed and split(cfg.get("tides_routes", "")):
+        try:
+            scope = tides_routes(cfg, inv)
+        except ValueError as exc:
+            inv.block("tides_routes", str(exc))
+        else:
+            kept = len(feed.routes.keys() - excluded)
+            inv.notes["tides_routes"] = f"tides_routes keeps {len(scope)} of {kept} routes"
     if "tides" in needed:
         try:
             check_periods(folder / "time_periods.txt")
@@ -1130,9 +1177,7 @@ def arguments(
     elif name == "tides_qaqc":
         if not cfg["trips_performed"]:
             raise ValueError("TIDES diagnostics require trips_performed.")
-        routes = eligible
-        if cfg.get("clever_folder") and cfg.get("clever_routes"):
-            routes = sorted(set(eligible).intersection(split(cfg["clever_routes"])))
+        routes = tides_routes(cfg, inv)
         if not routes:
             raise ValueError("No routes available for diagnostics.")
         args = [
@@ -1174,6 +1219,8 @@ def arguments(
             args += ["--start-date", cfg["period_start"], "--end-date", cfg["period_end"]]
         for d in inv.holidays:
             args += ["--holiday", d]
+        if split(cfg.get("tides_routes", "")):
+            args += ["--routes-include", *tides_routes(cfg, inv)]
         if inv.excluded:
             args += ["--routes-exclude", *inv.excluded]
     elif name in {"stop_diff", "route_diff"}:

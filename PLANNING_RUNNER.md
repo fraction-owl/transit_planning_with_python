@@ -69,7 +69,7 @@ python run_planning_tools.py --only tides_qaqc,otp
 
 Archive mode checks each table after writing. It preserves ordered text fields including leading zeros. It cannot recover identifiers Excel has already rounded or converted to numbers. Verify against the summary supplied with the archive. A restore produces CSV files. Analysis reads the Parquet tables directly. File size and elapsed time depend on the data, storage and report workload.
 
-Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
+Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
 
 ## Convert raw CLEVER exports
 
@@ -81,7 +81,7 @@ clever_folder = ../exports
 clever_crosswalk =
 ```
 
-In `run_settings.txt`, set both period dates for a bounded run. Optionally set `clever_routes` to a comma-separated list of route IDs. This limits operational data. The GTFS reports still use the supplied feed and their normal exclusions. The converter expects the route label before the spaced dash in CLEVER to match GTFS `route_id` after removing whitespace. It preserves internal hyphens and leading zeros.
+In `run_settings.txt`, set both period dates for a bounded run. Optionally set `clever_routes` to a comma-separated list of route IDs. This limits which records are converted. Set `tides_routes` to the same list to limit the analysis too. Otherwise QA checks every route the route lists keep and reports the others as missing. The GTFS reports still use the supplied feed and their normal exclusions. The converter expects the route label before the spaced dash in CLEVER to match GTFS `route_id` after removing whitespace. It preserves internal hyphens and leading zeros.
 
 The runner converts raw exports when diagnostics or OTP is selected. The automatic profile selects both for raw exports and skips it when only runtime records are available. Explicitly requesting OTP without timepoint visits blocks that job. A GTFS-only selection skips conversion. Timepoint reports do not contain APC counts. Use separate TIDES inputs with boarding and alighting fields for ridership.
 
@@ -149,7 +149,8 @@ The runner resolves each list to `route_id` values once, then passes each report
 | calendar, interlining, hours | A filtered copy of the schedule tables (`schedule_tables.zip`), by `route_id` |
 | headways | `--filter-out` with short names |
 | route_stops | `--routes` with the kept `route_id` values. The exporter matches each against short names and route IDs. |
-| otp, ridership | `--routes-exclude` with `route_id` values |
+| tides_qaqc | `--routes` with the kept `route_id` values, or the `tides_routes` list when set |
+| otp, ridership | `--routes-exclude` with `route_id` values, and `--routes-include` with the `tides_routes` list when set |
 | spacing | `FILTER_OUT_LIST` with `route_id` values |
 | coverage (GeoPandas) | `--routes-exclude` with short names. `--express-routes` takes `route_id` values. |
 | coverage (ArcPy) | `GTFS_ROUTE_SHORT_NAMES` with the kept short names |
