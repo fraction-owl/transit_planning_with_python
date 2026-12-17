@@ -11,21 +11,31 @@ Inputs:
     - GTFS directory containing at minimum stops.txt, routes.txt, trips.txt,
       and stop_times.txt.
     - Optional CSV of per-stop improvement flags (Y/N) joined to GTFS stops
-      on either stop_code or stop_id.
+      on either stop_code or stop_id, or the proposed GTFS stop_amenities.txt
+      (experimental; google/transit issue #608), given as IMPROVEMENTS_CSV or
+      read from inside the GTFS folder or ZIP.
     - Optional whitelist of routes (matched by route_short_name).
     - Optional blacklist of routes (matched by route_short_name).
 
 Outputs:
     - stop_improvement_summary.txt - human-readable report of counts and
-      percentages (system total, by improvement, whitelist coverage).
+      percentages (system total, by improvement, whitelist coverage). With
+      stop_amenities.txt it also counts present, absent, nearby, unknown and
+      conflicting records for every served stop, including stops with none.
     - stop_improvement_detail.csv - one row per logical stop with route
       memberships and (when supplied) improvement flags, for verification.
+    - stop_amenity_issues.csv and stop_amenity_inventory.csv - with
+      stop_amenities.txt only: problem rows by line number, and every record
+      after station records are applied to child stops.
 
 Logical stop key:
     Many GTFS feeds split a single curbside stop across multiple stop_id rows
     sharing one stop_code (e.g., for distinct platforms or directions). When
     USE_STOP_CODE is True, stops are deduplicated by stop_code; an improvement
     counts as present on a logical stop if ANY underlying platform has it.
+    stop_amenities.txt is matched on stop_id first. A station's record applies
+    to child stops without their own; platforms that share a stop_code and
+    disagree are reported as conflicting rather than merged.
 
 Typical usage:
     Quarterly board reports, capital planning prioritization, equity reporting
@@ -34,6 +44,8 @@ Typical usage:
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
 import os
 import zipfile
@@ -56,12 +68,27 @@ GTFS_PATH: Path = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip
 # physical stop_id values (platforms, bays, etc.).
 USE_STOP_CODE: bool = True
 
-# ---- Optional improvements CSV (set IMPROVEMENTS_CSV = None to skip)
+# ---- Optional improvements inventory
+# Either a CSV with one row of Y/N flags per stop, or the proposed GTFS
+# stop_amenities.txt (experimental), recognised by its stop_id, amenity_type
+# and amenity_status columns. An explicit file takes precedence. Set to None
+# to read stop_amenities.txt from GTFS_PATH; without one, improvements are skipped.
 IMPROVEMENTS_CSV: Optional[Path] = Path(r"Path\To\Your\stop_improvements.csv")
 
-# Column in IMPROVEMENTS_CSV used to join to GTFS stops. Should match the
-# logical stop key chosen above (typically stop_code or stop_id).
+# Column in a one-row-per-stop IMPROVEMENTS_CSV used to join to GTFS stops.
+# Should match the logical stop key chosen above (typically stop_code or
+# stop_id). stop_amenities.txt always uses stop_id and is reported by that key.
 IMPROVEMENTS_JOIN_FIELD: str = "stop_code"
+
+# Proposed GTFS amenity_type -> improvement column. "seating" stands in for a
+# bench: any seating counts. Other types, such as lighting, are kept in the
+# outputs but not mapped. The draft has no boarding pad type, so the ADA Pad
+# comes only from a one-row-per-stop CSV and is never inferred from the feed.
+GTFS_AMENITY_FIELDS: Dict[str, str] = {
+    "shelter": "SHELTER",
+    "seating": "BENCH",
+    "waste-containers": "TRASHCAN",
+}
 
 # Improvements to summarise: display label -> column name in the CSV.
 IMPROVEMENT_COLUMNS: Dict[str, str] = {
@@ -94,6 +121,8 @@ ROUTE_BLACKLIST: List[str] = []  # e.g. ["9999A", "9999B"]
 OUTPUT_DIR: Path = Path(r"Path\To\Your\Output_Folder")
 SUMMARY_TXT_NAME: str = "stop_improvement_summary.txt"
 DETAIL_CSV_NAME: str = "stop_improvement_detail.csv"
+ISSUES_CSV_NAME: str = "stop_amenity_issues.csv"
+INVENTORY_CSV_NAME: str = "stop_amenity_inventory.csv"
 
 # ---- Logging
 LOG_LEVEL: str = "INFO"
@@ -258,6 +287,424 @@ def load_gtfs_data(
     finally:
         if archive is not None:
             archive.close()
+
+
+# =============================================================================
+# REUSABLE HELPERS (copied from utils/stop_amenities_helpers.py)
+# =============================================================================
+
+
+def locate_stop_amenities(
+    explicit_path: Optional[Path], gtfs_path: Optional[Path]
+) -> Tuple[str, Optional[Path], str]:
+    """Choose the stop amenity inventory and tell which layout it uses.
+
+    An explicit file takes precedence. A CSV or ``.txt`` file whose header
+    names ``stop_id``, ``amenity_type`` and ``amenity_status`` uses the
+    proposed long layout. Any other explicit file, including an Excel
+    workbook, is a legacy wide table with one row per stop. Without an
+    explicit file, ``stop_amenities.txt`` inside the GTFS folder or ``.zip``
+    (at the root or in one wrapper folder) is used. The choice is logged.
+
+    Args:
+        explicit_path: A separately supplied inventory, or ``None``. A path
+            that does not exist is logged and skipped.
+        gtfs_path: The GTFS feed folder or ``.zip``, or ``None``.
+
+    Returns:
+        ``(layout, path, label)``. *layout* is ``"long"``, ``"wide"`` or
+        ``""`` when no inventory was found. *path* is the file or feed to read.
+        *label* describes the source for logs and reports.
+
+    Raises:
+        ValueError: The GTFS ``.zip`` is unreadable or holds more than one
+            ``stop_amenities.txt``.
+    """
+    if explicit_path is not None:
+        explicit = Path(explicit_path)
+        if explicit.is_file():
+            layout = "wide"
+            if explicit.suffix.lower() not in (".xlsx", ".xlsm", ".xls"):
+                with explicit.open(encoding="utf-8-sig", newline="") as handle:
+                    header = {h.strip() for h in next(csv.reader(handle), [])}
+                if {"stop_id", "amenity_type", "amenity_status"} <= header:
+                    layout = "long"
+            kind = "proposed GTFS stop_amenities layout" if layout == "long" else "one row per stop"
+            label = f"{explicit} ({kind})"
+            logging.info("Stop amenity inventory: %s", label)
+            return layout, explicit, label
+        logging.warning("Stop amenity file '%s' was not found.", explicit)
+    if gtfs_path is not None:
+        feed = Path(gtfs_path)
+        found = False
+        if feed.is_dir():
+            found = (feed / "stop_amenities.txt").is_file()
+        elif feed.is_file() and feed.suffix.lower() == ".zip":
+            try:
+                with zipfile.ZipFile(feed) as archive:
+                    members = [
+                        m
+                        for m in archive.namelist()
+                        if m.split("/")[-1] == "stop_amenities.txt" and "__MACOSX/" not in m
+                    ]
+            except zipfile.BadZipFile as exc:
+                raise ValueError(f"'{feed}' is not a valid zip archive.") from exc
+            if len(members) > 1:
+                raise ValueError(
+                    f"'{feed}' holds {len(members)} copies of stop_amenities.txt. Keep one."
+                )
+            found = bool(members)
+        if found:
+            label = f"stop_amenities.txt in GTFS feed {feed}"
+            logging.info("Stop amenity inventory: %s", label)
+            return "long", feed, label
+    logging.info("No stop amenity inventory found.")
+    return "", None, "none"
+
+
+def read_stop_amenities(path: Path) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Read proposed stop_amenities.txt rows as text, keeping each row's line number.
+
+    Values keep leading zeros and lose only surrounding spaces;
+    ``amenity_type`` is lowercased. Rows with the wrong number of fields are
+    reported instead of read.
+
+    Args:
+        path: The file itself, or a GTFS folder or ``.zip`` that contains
+            ``stop_amenities.txt``.
+
+    Returns:
+        ``(records, issues)``. *records* has ``line``, ``stop_id``,
+        ``amenity_type`` and ``amenity_status``. *issues* has ``line``,
+        ``stop_id``, ``amenity_type``, ``amenity_status``, ``issue`` and
+        ``detail``.
+
+    Raises:
+        ValueError: A required column is missing or the file cannot be read.
+    """
+    issue_columns = ["line", "stop_id", "amenity_type", "amenity_status", "issue", "detail"]
+    required = ["stop_id", "amenity_type", "amenity_status"]
+    source = Path(path)
+    name = "stop_amenities.txt"
+    records: List[Dict[str, Any]] = []
+    issues: List[Dict[str, Any]] = []
+    try:
+        if source.is_dir():
+            data = (source / name).read_bytes()
+        elif source.suffix.lower() == ".zip":
+            with zipfile.ZipFile(source) as archive:
+                members = [
+                    m
+                    for m in archive.namelist()
+                    if m.split("/")[-1] == name and "__MACOSX/" not in m
+                ]
+                if len(members) != 1:
+                    raise ValueError(f"'{source}' needs one {name}, found {len(members)}.")
+                data = archive.read(members[0])
+        else:
+            name = source.name
+            data = source.read_bytes()
+        reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+        header = [h.strip() for h in reader.fieldnames or []]
+        reader.fieldnames = header
+        missing = [c for c in required if c not in header]
+        if missing:
+            raise ValueError(f"{name} lacks required column(s) {missing}. Found {header}.")
+        for row in reader:
+            if None in row or None in row.values():
+                issues.append(
+                    {
+                        "line": reader.line_num,
+                        "stop_id": (row.get("stop_id") or "").strip(),
+                        "amenity_type": (row.get("amenity_type") or "").strip().lower(),
+                        "amenity_status": (row.get("amenity_status") or "").strip(),
+                        "issue": "wrong_column_count",
+                        "detail": f"Expected {len(header)} fields. Check commas and quotes.",
+                    }
+                )
+                continue
+            records.append(
+                {
+                    "line": reader.line_num,
+                    "stop_id": row["stop_id"].strip(),
+                    "amenity_type": row["amenity_type"].strip().lower(),
+                    "amenity_status": row["amenity_status"].strip(),
+                }
+            )
+    except (OSError, UnicodeDecodeError, csv.Error, zipfile.BadZipFile) as exc:
+        raise ValueError(f"Could not read {name} from '{source}': {exc}") from exc
+    return (
+        pd.DataFrame(records, columns=["line", *required]),
+        pd.DataFrame(issues, columns=issue_columns),
+    )
+
+
+def resolve_stop_amenities(
+    records: pd.DataFrame, stops: pd.DataFrame
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Decode statuses, check stop IDs against stops.txt and apply station records.
+
+    Draft ``amenity_status`` codes become ``present`` (1), ``absent`` (2),
+    ``nearby`` (3) or ``unknown`` (0 or blank). Any other code is reported
+    and read as ``unknown``. A ``stop_id`` missing from stops.txt is reported
+    and dropped; the detail names any stop whose ``stop_code`` has that text.
+    Repeated ``(stop_id, amenity_type)`` records are reported and combined:
+    one status when they agree, ``conflicting`` when they do not. A record on
+    a station (``location_type`` 1) applies to each child stop
+    (``location_type`` blank or 0) that has no record of its own for that
+    type. A child's own record wins, and a difference from the station is
+    reported for review.
+
+    Args:
+        records: Output of :func:`read_stop_amenities`.
+        stops: stops.txt as text, with ``stop_id`` and optionally
+            ``stop_code``, ``location_type`` and ``parent_station``.
+
+    Returns:
+        ``(resolved, issues)``. *resolved* has one row per
+        ``(stop_id, amenity_type)`` with ``status``, ``raw_status`` (original
+        codes, ``|`` between repeats), ``source`` (``stop`` or
+        ``station <id>``) and ``lines``. *issues* uses the columns of
+        :func:`read_stop_amenities`.
+    """
+    issue_columns = ["line", "stop_id", "amenity_type", "amenity_status", "issue", "detail"]
+    out_columns = ["stop_id", "amenity_type", "status", "raw_status", "source", "lines"]
+    labels = {"1": "present", "2": "absent", "3": "nearby", "0": "unknown", "": "unknown"}
+    issues: List[Dict[str, Any]] = []
+
+    def note(row: Mapping[Any, Any], issue: str, detail: str) -> None:
+        issues.append(
+            {
+                "line": row["line"],
+                "stop_id": row["stop_id"],
+                "amenity_type": row["amenity_type"],
+                "amenity_status": row["amenity_status"],
+                "issue": issue,
+                "detail": detail,
+            }
+        )
+
+    def text(column: str) -> pd.Series:
+        if column not in stops.columns:
+            return pd.Series("", index=stops.index, dtype="object")
+        return stops[column].fillna("").astype(str).str.strip()
+
+    stop_ids, codes = text("stop_id"), text("stop_code")
+    location, parents = text("location_type"), text("parent_station")
+    by_code: Dict[str, List[str]] = {}
+    for sid, code in zip(stop_ids, codes):
+        if code:
+            by_code.setdefault(code, []).append(sid)
+    known = set(stop_ids)
+
+    df = records.copy()
+    df["status"] = df["amenity_status"].map(labels)
+    for row in df[df["status"].isna()].to_dict("records"):
+        note(
+            row,
+            "invalid_status",
+            f"amenity_status {row['amenity_status']!r} is not 0, 1, 2, 3 or blank. "
+            "Read as unknown for review.",
+        )
+    df["status"] = df["status"].fillna("unknown")
+
+    keep = []
+    for row in df.to_dict("records"):
+        if not row["stop_id"]:
+            note(row, "blank_stop_id", "stop_id is required. Row ignored.")
+        elif not row["amenity_type"]:
+            note(row, "blank_amenity_type", "amenity_type is required. Row ignored.")
+        elif row["stop_id"] not in known:
+            detail = "stop_id is not in stops.txt. Row ignored."
+            if row["stop_id"] in by_code:
+                matches = ", ".join(by_code[row["stop_id"]])
+                detail += f" It matches the stop_code of {matches}; use stop_id here."
+            note(row, "orphan_stop_id", detail)
+        else:
+            keep.append(row)
+    df = pd.DataFrame(keep, columns=[*records.columns, "status"])
+
+    repeated = df[df.duplicated(["stop_id", "amenity_type"], keep=False)]
+    for _, group in repeated.groupby(["stop_id", "amenity_type"], sort=False):
+        lines = ", ".join(str(n) for n in group["line"])
+        agree = len(set(group["status"])) == 1
+        detail = f"Repeated on lines {lines}. " + (
+            "Statuses agree and count once." if agree else "Statuses differ: kept as conflicting."
+        )
+        for row in group.to_dict("records"):
+            note(row, "duplicate", detail)
+
+    explicit = (
+        df.groupby(["stop_id", "amenity_type"], sort=False)
+        .agg(
+            status=("status", lambda s: s.iloc[0] if len(set(s)) == 1 else "conflicting"),
+            raw_status=("amenity_status", "|".join),
+            lines=("line", lambda s: ";".join(str(n) for n in s)),
+        )
+        .reset_index()
+    )
+    explicit["source"] = "stop"
+
+    stations = set(stop_ids[location.eq("1")])
+    children = pd.DataFrame({"child": stop_ids, "parent": parents, "location_type": location}).loc[
+        lambda c: c["parent"].isin(stations) & c["location_type"].isin(["", "0"])
+    ]
+    inherited = explicit[explicit["stop_id"].isin(stations)].merge(
+        children[["child", "parent"]], left_on="stop_id", right_on="parent"
+    )
+    own = explicit.rename(
+        columns={"stop_id": "child", "status": "own_status", "lines": "own_lines"}
+    )[["child", "amenity_type", "own_status", "own_lines"]]
+    inherited = inherited.merge(own, on=["child", "amenity_type"], how="left")
+    has_own = inherited["own_status"].notna()
+    for row in inherited[has_own & inherited["own_status"].ne(inherited["status"])].to_dict(
+        "records"
+    ):
+        issues.append(
+            {
+                "line": row["own_lines"],
+                "stop_id": row["child"],
+                "amenity_type": row["amenity_type"],
+                "amenity_status": row["own_status"],
+                "issue": "station_child_difference",
+                "detail": (
+                    f"Station {row['parent']} says {row['status']} (line {row['lines']}). "
+                    f"The stop's own record ({row['own_status']}) is used. Review both."
+                ),
+            }
+        )
+    added = inherited[~has_own].assign(
+        stop_id=lambda d: d["child"], source=lambda d: "station " + d["parent"]
+    )
+    resolved = pd.concat([explicit[out_columns], added[out_columns]], ignore_index=True)
+    return resolved, pd.DataFrame(issues, columns=issue_columns)
+
+
+def stop_amenities_by_key(
+    resolved: pd.DataFrame, stops: pd.DataFrame, key_field: str
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Combine stop-level amenity statuses under the reporting key.
+
+    Only boarding locations (``location_type`` blank or 0) are kept; station
+    records reach them through :func:`resolve_stop_amenities`. With
+    ``key_field="stop_code"``, stops that share a code combine: one status when
+    they agree, ``conflicting`` with an ``ambiguous_stop_code`` issue when they
+    do not. A stop with a blank code cannot be reported by code and is listed
+    as an issue.
+
+    Args:
+        resolved: Output of :func:`resolve_stop_amenities`.
+        stops: The stops.txt rows to report on, as text.
+        key_field: ``"stop_id"`` or ``"stop_code"``.
+
+    Returns:
+        ``(by_key, issues)``. *by_key* has *key_field*, ``amenity_type``,
+        ``status``, ``raw_status``, ``stop_ids`` and ``lines``. *issues* uses
+        the columns of :func:`read_stop_amenities`.
+
+    Raises:
+        ValueError: stops.txt lacks *key_field*.
+    """
+    issue_columns = ["line", "stop_id", "amenity_type", "amenity_status", "issue", "detail"]
+    out_columns = [key_field, "amenity_type", "status", "raw_status", "stop_ids", "lines"]
+    if key_field not in stops.columns:
+        raise ValueError(f"stops.txt has no {key_field} column to report by.")
+    stop_ids = stops["stop_id"].fillna("").astype(str).str.strip()
+    keys = stops[key_field].fillna("").astype(str).str.strip()
+    location = (
+        stops["location_type"].fillna("").astype(str).str.strip()
+        if "location_type" in stops.columns
+        else pd.Series("", index=stops.index, dtype="object")
+    )
+    boarding = location.isin(["", "0"])
+    key_of = dict(zip(stop_ids[boarding], keys[boarding]))
+    df = resolved[resolved["stop_id"].isin(key_of.keys())].copy()
+    df[key_field] = df["stop_id"].map(key_of)
+    issues: List[Dict[str, Any]] = []
+    for sid, group in df[df[key_field].eq("")].groupby("stop_id", sort=False):
+        issues.append(
+            {
+                "line": ";".join(group["lines"]),
+                "stop_id": sid,
+                "amenity_type": ",".join(group["amenity_type"]),
+                "amenity_status": "|".join(group["raw_status"]),
+                "issue": f"blank_{key_field}",
+                "detail": f"Stop has no {key_field}, so its records cannot be reported by it.",
+            }
+        )
+    df = df[df[key_field].ne("")]
+    rows: List[Dict[str, Any]] = []
+    for (key, amenity), group in df.groupby([key_field, "amenity_type"], sort=False):
+        agree = len(set(group["status"])) == 1
+        status = group["status"].iloc[0] if agree else "conflicting"
+        single = len(group) == 1
+        raw = (
+            group["raw_status"].iloc[0]
+            if single
+            else "; ".join(f"{s}={r}" for s, r in zip(group["stop_id"], group["raw_status"]))
+        )
+        rows.append(
+            {
+                key_field: key,
+                "amenity_type": amenity,
+                "status": status,
+                "raw_status": raw,
+                "stop_ids": ",".join(group["stop_id"]),
+                "lines": ";".join(group["lines"]),
+            }
+        )
+        if not agree:
+            covered = ", ".join(f"{s} ({t})" for s, t in zip(group["stop_id"], group["status"]))
+            issues.append(
+                {
+                    "line": ";".join(group["lines"]),
+                    "stop_id": ",".join(group["stop_id"]),
+                    "amenity_type": amenity,
+                    "amenity_status": raw,
+                    "issue": f"ambiguous_{key_field}",
+                    "detail": (
+                        f"{key_field} {key} covers {covered}. Kept as conflicting for review."
+                    ),
+                }
+            )
+    return pd.DataFrame(rows, columns=out_columns), pd.DataFrame(issues, columns=issue_columns)
+
+
+def widen_stop_amenities(
+    by_key: pd.DataFrame, key_field: str, field_map: Mapping[str, str]
+) -> pd.DataFrame:
+    """Lay out one row per reporting key, keeping every amenity type.
+
+    Each mapped type (for example ``"shelter"`` to ``"SHELTER"``) gets the
+    legacy column, ``"Y"`` for present and ``"N"`` for absent and missing
+    otherwise, so nearby, unknown and conflicting stay unknown. It also gets
+    ``<FIELD>_STATUS`` and ``<FIELD>_RAW``. Every other type, such as
+    ``lighting``, keeps ``<TYPE>_STATUS`` and ``<TYPE>_RAW`` columns, with
+    hyphens written as underscores.
+
+    Args:
+        by_key: Output of :func:`stop_amenities_by_key`.
+        key_field: The reporting key column in *by_key*.
+        field_map: GTFS ``amenity_type`` to legacy column name.
+
+    Returns:
+        One row per key in *by_key*. Mapped columns always exist, even when
+        no record uses that type.
+    """
+    out = pd.DataFrame({key_field: pd.unique(by_key[key_field])})
+    mapped = set(field_map.values())
+    extra = sorted(set(by_key["amenity_type"]) - set(field_map))
+    for amenity in [*field_map, *extra]:
+        field = field_map.get(amenity) or amenity.upper().replace("-", "_")
+        if amenity not in field_map and field in mapped:
+            field = "GTFS_" + field
+        part = by_key[by_key["amenity_type"].eq(amenity)].set_index(key_field)
+        status = out[key_field].map(part["status"])
+        if amenity in field_map:
+            out[field] = status.map({"present": "Y", "absent": "N"})
+        out[f"{field}_STATUS"] = status.fillna("unknown")
+        out[f"{field}_RAW"] = out[key_field].map(part["raw_status"]).fillna("")
+    return out
 
 
 # =============================================================================
@@ -532,6 +979,64 @@ def attach_improvements(
     return out
 
 
+def attach_stop_amenities(
+    logical_stops: pd.DataFrame,
+    amenities: pd.DataFrame,
+    stop_key_field: str,
+) -> pd.DataFrame:
+    """Left-join a widened stop_amenities.txt inventory onto logical stops.
+
+    *amenities* has one row per key, so the join is many-to-one. A stop with
+    no record keeps its place in the universe as unknown: legacy columns read
+    'UNKNOWN', ``*_STATUS`` columns 'unknown' and ``*_RAW`` columns blank.
+    Absence is never assumed.
+    """
+    out = logical_stops.merge(amenities, how="left", on=stop_key_field, validate="many_to_one")
+    for col in amenities.columns:
+        if col == stop_key_field:
+            continue
+        if col.endswith("_STATUS"):
+            out[col] = out[col].fillna("unknown")
+        elif col.endswith("_RAW"):
+            out[col] = out[col].fillna("")
+        else:
+            out[col] = out[col].fillna("UNKNOWN")
+    return out
+
+
+def count_amenity_statuses(
+    logical_stops: pd.DataFrame,
+    field_map: Mapping[str, str],
+    labels: Mapping[str, str],
+) -> pd.DataFrame:
+    """Count present, absent, nearby, unknown and conflicting stops per amenity.
+
+    Args:
+        logical_stops: Logical stops after :func:`attach_stop_amenities`.
+        field_map: GTFS amenity_type -> improvement column.
+        labels: Improvement column -> display label.
+
+    Returns:
+        One row per ``*_STATUS`` column with a count per status and the total
+        number of logical stops, so the counts always reconcile to the total.
+    """
+    statuses = ["present", "absent", "nearby", "unknown", "conflicting"]
+    types = {field: amenity for amenity, field in field_map.items()}
+    rows: List[Dict[str, Any]] = []
+    for col in [c for c in logical_stops.columns if c.endswith("_STATUS")]:
+        field = col[: -len("_STATUS")]
+        if field in types:
+            label = f"{labels.get(field, field)} (GTFS {types[field]})"
+        else:
+            label = field.lower().replace("_", "-")
+        counts = logical_stops[col].value_counts()
+        row: Dict[str, Any] = {"amenity": label}
+        row.update({s: int(counts.get(s, 0)) for s in statuses})
+        row["total"] = len(logical_stops)
+        rows.append(row)
+    return pd.DataFrame(rows, columns=["amenity", *statuses, "total"])
+
+
 def compute_summary(
     logical_stops: pd.DataFrame,
     canonical_cols: Sequence[str],
@@ -592,8 +1097,13 @@ def write_summary_txt(
     summary: Mapping[str, Any],
     blacklist_short_names: List[str],
     out_path: Path,
+    inventory: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    """Write the human-readable text summary."""
+    """Write the human-readable text summary.
+
+    *inventory* (stop_amenities.txt only) adds the source, a status table from
+    :func:`count_amenity_statuses`, notes and the number of issues.
+    """
     lines: List[str] = []
     lines.append(f"Run date: {pd.Timestamp.now():%Y-%m-%d %H:%M}")
     lines.append("")
@@ -633,6 +1143,30 @@ def write_summary_txt(
     else:
         lines.append("Improvement coverage: (no improvements CSV supplied)")
 
+    if inventory is not None:
+        lines.append("")
+        lines.append("Stop amenity inventory (proposed GTFS stop_amenities.txt, experimental)")
+        lines.append("------------------------------------------------------------------------")
+        lines.append(f"Source: {inventory['source']}")
+        counts: pd.DataFrame = inventory["counts"]
+        header = (
+            f"{'Amenity':<34}{'Present':>8}{'Absent':>8}{'Nearby':>8}"
+            f"{'Unknown':>9}{'Conflicting':>13}{'Total':>8}"
+        )
+        lines.append(header)
+        lines.append("-" * len(header))
+        for row in counts.to_dict("records"):
+            lines.append(
+                f"{row['amenity']:<34}{row['present']:>8,}{row['absent']:>8,}"
+                f"{row['nearby']:>8,}{row['unknown']:>9,}{row['conflicting']:>13,}"
+                f"{row['total']:>8,}"
+            )
+        lines.extend(inventory.get("notes", []))
+        lines.append(
+            f"Inventory issues: {inventory['issues']:,}"
+            + (f" (see {inventory['issues_file']})" if inventory["issues"] else "")
+        )
+
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -645,16 +1179,21 @@ def main() -> int:
     """Run the coverage summary pipeline.
 
     Returns:
-        Process exit code: 0 on success, 1 on failure.
+        Process exit code: 0 on success, 1 on failure, including an
+        unreadable stop amenity inventory.
     """
     logging.basicConfig(level=LOG_LEVEL, format="%(levelname)s | %(message)s")
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    # Accept text paths too (notebooks, the planning runner).
+    gtfs_path = Path(GTFS_PATH)
+    output_dir = Path(OUTPUT_DIR)
+    improvements_path = Path(IMPROVEMENTS_CSV) if IMPROVEMENTS_CSV else None
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Load GTFS (only the files this analysis uses).
     gtfs_files = ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt")
-    validate_gtfs_files_exist(str(GTFS_PATH), files=gtfs_files)
-    g = load_gtfs_data(str(GTFS_PATH), files=gtfs_files)
+    validate_gtfs_files_exist(str(gtfs_path), files=gtfs_files)
+    g = load_gtfs_data(str(gtfs_path), files=gtfs_files)
     stops = g["stops"]
     routes = g["routes"]
     trips = g["trips"]
@@ -699,34 +1238,84 @@ def main() -> int:
     logical = collapse_to_logical_stops(stops_universe, stop_to_routes, stop_key_field)
     logging.info("Logical stops after dedup on %s: %d", stop_key_field, len(logical))
 
-    # 7. Optional: attach improvements.
+    # 7. Optional: attach improvements. An explicit file wins; otherwise the
+    #    feed's own stop_amenities.txt is used when it has one.
     canonical_cols: List[str] = []
-    if IMPROVEMENTS_CSV is not None:
-        if not IMPROVEMENTS_CSV.exists():
+    column_map: Dict[str, str] = dict(IMPROVEMENT_COLUMNS)
+    inventory: Optional[Dict[str, Any]] = None
+    try:
+        layout, inventory_path, source_label = locate_stop_amenities(improvements_path, gtfs_path)
+    except ValueError as exc:
+        logging.error("%s", exc)
+        return 1
+    if layout == "wide" and inventory_path is not None:
+        improvements_df, canonical_cols = load_improvements(
+            inventory_path,
+            IMPROVEMENTS_JOIN_FIELD,
+            IMPROVEMENT_COLUMNS,
+            IMPROVEMENT_ALIASES,
+        )
+        logical = attach_improvements(
+            logical,
+            improvements_df,
+            stop_key_field,
+            IMPROVEMENTS_JOIN_FIELD,
+            canonical_cols,
+        )
+    elif layout == "long" and inventory_path is not None:
+        try:
+            records, read_issues = read_stop_amenities(inventory_path)
+            resolved, resolve_issues = resolve_stop_amenities(records, stops)
+            by_key, key_issues = stop_amenities_by_key(resolved, stops_universe, stop_key_field)
+        except ValueError as exc:
+            logging.error("%s", exc)
+            return 1
+        wide = widen_stop_amenities(by_key, stop_key_field, GTFS_AMENITY_FIELDS)
+        logical = attach_stop_amenities(logical, wide, stop_key_field)
+        canonical_cols = list(GTFS_AMENITY_FIELDS.values())
+        column_map = {k: v for k, v in IMPROVEMENT_COLUMNS.items() if v in canonical_cols}
+        issues = pd.concat([read_issues, resolve_issues, key_issues], ignore_index=True)
+        if not issues.empty:
             logging.warning(
-                "IMPROVEMENTS_CSV path '%s' does not exist; skipping improvements.",
-                IMPROVEMENTS_CSV,
+                "%d stop_amenities.txt issue(s) by type: %s. See %s.",
+                len(issues),
+                issues["issue"].value_counts().to_dict(),
+                ISSUES_CSV_NAME,
             )
-        else:
-            improvements_df, canonical_cols = load_improvements(
-                IMPROVEMENTS_CSV,
-                IMPROVEMENTS_JOIN_FIELD,
-                IMPROVEMENT_COLUMNS,
-                IMPROVEMENT_ALIASES,
-            )
-            logical = attach_improvements(
-                logical,
-                improvements_df,
-                stop_key_field,
-                IMPROVEMENTS_JOIN_FIELD,
-                canonical_cols,
+        issues.to_csv(output_dir / ISSUES_CSV_NAME, index=False)
+        resolved.to_csv(output_dir / INVENTORY_CSV_NAME, index=False)
+        labels = {v: k for k, v in IMPROVEMENT_COLUMNS.items()}
+        unmapped = [k for k, v in IMPROVEMENT_COLUMNS.items() if v not in canonical_cols]
+        inventory = {
+            "source": source_label,
+            "counts": count_amenity_statuses(logical, GTFS_AMENITY_FIELDS, labels),
+            "issues": len(issues),
+            "issues_file": ISSUES_CSV_NAME,
+            "notes": [
+                "Present, absent and nearby follow draft amenity_status 1, 2 and 3. "
+                "Unknown covers 0, blank and stops with no record.",
+                "Seating stands in for a bench: any GTFS seating counts.",
+                "Conflicting means repeated records or platforms sharing the key disagree.",
+            ]
+            + [f"{name} is not in stop_amenities.txt and was not evaluated." for name in unmapped],
+        }
+        for row in inventory["counts"].to_dict("records"):
+            logging.info(
+                "%s: %d present, %d absent, %d nearby, %d unknown, %d conflicting of %d stops.",
+                row["amenity"],
+                row["present"],
+                row["absent"],
+                row["nearby"],
+                row["unknown"],
+                row["conflicting"],
+                row["total"],
             )
 
     # 8. Compute summary metrics.
     summary = compute_summary(
         logical_stops=logical,
         canonical_cols=canonical_cols,
-        column_map=IMPROVEMENT_COLUMNS,
+        column_map=column_map,
         whitelist_route_ids=whitelist_ids,
         whitelist_short_names=ROUTE_WHITELIST,
     )
@@ -741,9 +1330,9 @@ def main() -> int:
         )
 
     # 9. Write outputs.
-    txt_path = OUTPUT_DIR / SUMMARY_TXT_NAME
-    csv_path = OUTPUT_DIR / DETAIL_CSV_NAME
-    write_summary_txt(summary, ROUTE_BLACKLIST, txt_path)
+    txt_path = output_dir / SUMMARY_TXT_NAME
+    csv_path = output_dir / DETAIL_CSV_NAME
+    write_summary_txt(summary, ROUTE_BLACKLIST, txt_path, inventory)
     logical.to_csv(csv_path, index=False)
 
     logging.info("Wrote summary: %s", txt_path)

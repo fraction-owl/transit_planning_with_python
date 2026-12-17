@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import importlib
 import importlib.util
+import inspect
+import json
 import re
 import sys
 import zipfile
@@ -822,3 +824,165 @@ def test_clever_and_prepared_tides_share_route_scope(
     assert {route for route, _ in recorded} == checked
     # A route outside the conversion stays visible as missing when the scope expects it.
     assert all(recorded[key] == "0" for key in recorded if key[0] == "C")
+
+
+# ---------------------------------------------------------------------------
+# Stop amenity inventory and stop improvement standards (facilities profile)
+# ---------------------------------------------------------------------------
+
+AMENITY_FIXTURE = FIXTURES / "stop_amenities"
+
+
+def stop_project(folder: Path, ridership: bool = True) -> dict[str, str]:
+    """Settings for the basic feed, the fixture stop_amenities.txt and daily ridership by code."""
+    runner.templates(folder)
+    edit(folder, "input_paths", "gtfs", str(FIXTURES / "gtfs_basic"))
+    edit(folder, "input_paths", "python_exe", sys.executable)
+    edit(folder, "input_paths", "stop_amenities", str(AMENITY_FIXTURE / "stop_amenities.txt"))
+    if ridership:
+        usage = (AMENITY_FIXTURE / "stop_usage.csv").read_text(encoding="utf-8")
+        path = folder / "stop_ridership.csv"
+        path.write_text(
+            usage.replace("STOP_ID,XBOARDINGS", "stop_code,average_weekday_boardings"),
+            encoding="utf-8",
+        )
+        edit(folder, "input_paths", "stop_ridership", str(path))
+    return runner.settings_from(folder)
+
+
+def run_args(folder: Path, *extra: str) -> list[str]:
+    return ["--settings-dir", str(folder), "--output-dir", str(folder / "runs"), *extra]
+
+
+def test_stop_standard_defaults_match_the_flagger() -> None:
+    flagger = importlib.import_module("scripts.facilities_tools.stop_upgrades_flagger")
+    helpers = importlib.import_module("utils.stop_amenities_helpers")
+    defaults = runner.STOP_STANDARD_DEFAULTS
+    assert defaults["ridership_metric"] == flagger.THRESHOLD_METRIC
+    for key, name in flagger.STANDARD_KEYS.items():
+        assert float(defaults[key]) == flagger.AMENITIES[name]["thresh"]
+    assert set(defaults) == {"ridership_metric", *flagger.STANDARD_KEYS}
+    copy = inspect.getsource(runner.load_stop_standards)
+    assert copy == inspect.getsource(helpers.load_stop_standards)
+
+
+def test_gtfs_only_project_needs_no_stop_inputs(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    (tmp_path / f"{runner.STANDARDS_FILE}.txt").unlink()
+    assert not {"stop_survey", "stop_flags"} & set(runner.selection(cfg))
+    inv = runner.inventory(cfg, tmp_path, runner.selection(cfg))
+    assert inv.standards["file"] == "(none: defaults)"
+    assert inv.standards["values"]["shelter_min_boardings"] == 25.0
+    assert not {"stop_standards", "stop_inventory", "stop_ridership"} & set(inv.blocked)
+    assert runner.main(run_args(tmp_path, "--validate-only")) == 0
+    assert not {"stop_survey", "stop_flags"} & set(summary_rows(tmp_path))
+
+
+def test_stop_amenities_setting_adds_the_facilities_jobs(tmp_path: Path) -> None:
+    cfg = stop_project(tmp_path)
+    jobs = runner.selection(cfg)
+    assert "stop_survey" in jobs and "stop_flags" in jobs
+    inv = runner.inventory(cfg, tmp_path, ["stop_survey", "stop_flags"])
+    assert not {"stop_standards", "stop_amenities", "stop_inventory", "stop_ridership"} & set(
+        inv.blocked
+    )
+    survey = importlib.import_module("scripts.facilities_tools.stop_upgrades_survey")
+    flagger = importlib.import_module("scripts.facilities_tools.stop_upgrades_flagger")
+    for name, module in (("stop_survey", survey), ("stop_flags", flagger)):
+        _, opts = runner.arguments(name, cfg, inv, tmp_path, tmp_path, "gpd")
+        assert opts and all(hasattr(module, key) for key in opts)
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("shelter_min_boardings = -1\n", "line 1: shelter_min_boardings must be a number"),
+        ("ridership_metric = monthly_boardings\n", "Convert monthly totals"),
+        ("shelter_min_boardings = 25\nshelter_min_boardings = 20\n", "repeats line 1"),
+    ],
+)
+def test_invalid_standards_block_only_stop_flags(tmp_path: Path, body: str, message: str) -> None:
+    stop_project(tmp_path)
+    (tmp_path / f"{runner.STANDARDS_FILE}.txt").write_text(body, encoding="utf-8")
+    code = runner.main(run_args(tmp_path, "--only", "calendar,stop_survey,stop_flags"))
+    assert code == 2
+    rows = summary_rows(tmp_path)
+    assert rows["calendar"]["status"] == rows["stop_survey"]["status"] == "SUCCESS"
+    assert rows["stop_flags"]["status"] == "BLOCKED"
+    assert message in rows["stop_flags"]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("header", "name", "message"),
+    [
+        ("stop_code,monthly_boardings", "stop_ridership.csv", "lacks column(s)"),
+        ("stop_id,average_weekday_boardings", "stop_ridership.csv", "['stop_code']"),
+        ("stop_code,average_weekday_boardings", "stop_ridership.xlsx", "must be a CSV"),
+    ],
+)
+def test_stop_ridership_must_carry_the_threshold_units(
+    tmp_path: Path, header: str, name: str, message: str
+) -> None:
+    cfg = stop_project(tmp_path, ridership=False)
+    path = tmp_path / name
+    path.write_text(header + "\n1001,30\n", encoding="utf-8")
+    cfg["stop_ridership"] = str(path)
+    inv = runner.inventory(cfg, tmp_path, ["stop_flags"])
+    assert message in inv.blocked["stop_ridership"]
+    assert "stop_ridership" not in runner.JOBS["stop_survey"].needs
+
+
+def test_missing_inventory_blocks_flags_but_not_survey(tmp_path: Path) -> None:
+    cfg = stop_project(tmp_path)
+    cfg["stop_amenities"] = ""
+    inv = runner.inventory(cfg, tmp_path, ["stop_survey", "stop_flags"])
+    assert "stop_inventory" in inv.blocked
+    assert "stop_inventory" not in runner.JOBS["stop_survey"].needs
+    cfg["stop_amenities"] = str(tmp_path / "missing.txt")
+    inv = runner.inventory(cfg, tmp_path, ["stop_survey", "stop_flags"])
+    assert "not found" in inv.blocked["stop_amenities"]
+
+
+def test_auto_profile_skips_stop_flags_without_ridership(tmp_path: Path) -> None:
+    stop_project(tmp_path, ridership=False)
+    runner.main(run_args(tmp_path, "--validate-only"))
+    rows = summary_rows(tmp_path)
+    assert rows["stop_flags"]["status"] == "SKIPPED"
+    assert rows["stop_survey"]["status"] == "READY"
+
+
+def test_stop_jobs_run_end_to_end_with_snapshot_standards(tmp_path: Path) -> None:
+    stop_project(tmp_path)
+    (tmp_path / f"{runner.STANDARDS_FILE}.txt").write_text(
+        "# Raise the shelter standard by one boarding.\nshelter_min_boardings = 26\n",
+        encoding="utf-8",
+    )
+    assert runner.main(run_args(tmp_path, "--only", "stop_survey,stop_flags")) == 0
+    rows = summary_rows(tmp_path)
+    assert rows["stop_survey"]["status"] == rows["stop_flags"]["status"] == "SUCCESS"
+    run = next((tmp_path / "runs").glob("run_*"))
+    snapshot = run / "settings" / f"{runner.STANDARDS_FILE}.txt"
+    assert "shelter_min_boardings = 26" in snapshot.read_text(encoding="utf-8")
+    log = (run / "run_summary_runlog.txt").read_text(encoding="utf-8")
+    audit = json.loads(log.partition("# === END CONFIG ===\n")[2])
+    standards = audit["stop_standards"]
+    assert standards["values"]["shelter_min_boardings"] == 26.0
+    assert standards["sources"]["shelter_min_boardings"] == f"{runner.STANDARDS_FILE}.txt:2"
+    assert standards["sources"]["seating_min_boardings"] == "default"
+    detail = next(run.rglob("stop_improvement_detail.csv")).read_text(encoding="utf-8")
+    assert "SHELTER_STATUS" in detail
+    workbook = next(run.rglob("stops_needing_improvement.xlsx"))
+    openpyxl = pytest.importorskip("openpyxl")
+    sheet = openpyxl.load_workbook(workbook, read_only=True)["Shelter"]
+    assert len(list(sheet.iter_rows(values_only=True))) == 1  # header only at 26
+
+
+def test_stop_survey_runs_on_a_gtfs_only_project(tmp_path: Path) -> None:
+    runner.templates(tmp_path)
+    edit(tmp_path, "input_paths", "gtfs", str(FIXTURES / "gtfs_basic"))
+    edit(tmp_path, "input_paths", "python_exe", sys.executable)
+    (tmp_path / f"{runner.STANDARDS_FILE}.txt").unlink()
+    assert runner.main(run_args(tmp_path, "--only", "stop_survey")) == 0
+    rows = summary_rows(tmp_path)
+    assert rows["stop_survey"]["status"] == "SUCCESS"
+    assert "Route coverage only" in rows["stop_survey"]["detail"]

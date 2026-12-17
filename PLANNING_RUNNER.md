@@ -112,9 +112,44 @@ Review the following files in the run's `clever` directory before interpreting O
 - `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. Conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
 - `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.
 
+## Review stop amenities
+
+The facilities profile runs two existing scripts. `stop_survey` (`stop_upgrades_survey.py`) counts amenity status for every served stop. `stop_flags` (`stop_upgrades_flagger.py`) lists stops whose ridership meets a standard but lack the amenity. Either reads the proposed GTFS `stop_amenities.txt` or a one-row-per-stop CSV or Excel inventory. The proposal is experimental and may change. See [google/transit#608](https://github.com/google/transit/issues/608).
+
+Set these in `input_paths.txt`. Leave `stop_amenities` blank to read `stop_amenities.txt` from the GTFS feed folder or ZIP. A file named here takes precedence, and the run log names the file used.
+
+```text
+stop_amenities = C:\Data\stop_amenities.txt
+stop_ridership = C:\Data\stop_ridership.csv
+```
+
+`stop_ridership` is a CSV with a `stop_key` column, `stop_code` by default, and one row per stop. Name its boardings column for the units of the thresholds, for example:
+
+```csv
+stop_code,average_weekday_boardings
+1001,30
+1002,25
+```
+
+To change a threshold, remove the `# ` in front of that line in `stop_improvement_standards.txt`. A missing, empty or comment-only file keeps the defaults. A partial file changes only the keys it supplies.
+
+```text
+ridership_metric = average_weekday_boardings
+shelter_min_boardings = 25
+```
+
+Thresholds stay outside the GTFS feed. A repeated or unknown key, a monthly or other unsupported metric, or a negative, non-numeric or infinite threshold blocks `stop_flags` with the file, line and correction. The survey and other jobs still run. Each run copies the file to `settings` and records the values in effect and their source lines in `run_summary_runlog.txt`. The automatic profile skips `stop_flags` without `stop_ridership`. Missing ridership never makes a stop a candidate.
+
+How the draft is read:
+
+- Status 1 is present and 2 is absent. Status 0, a blank and a stop with no record are unknown, and 3 (nearby, not part of the stop) needs review. The original code stays in `*_RAW` columns, and every served stop stays in the denominator.
+- Shelter maps to SHELTER and waste containers to TRASHCAN. Seating stands in for BENCH: any seating counts. Other types, such as lighting, keep their own status columns. The pad is evaluated only from local data, never inferred from the feed.
+- IDs are checked against `stops.txt` before the reporting key is applied. A record on a station (`location_type = 1`) applies to its child stops. A child's own record takes precedence, and a difference is listed for review. Repeated records that agree count once. Platforms that share a stop code keep one status when their records agree and become `conflicting` otherwise.
+- Orphan IDs, invalid statuses, duplicates and shared codes are listed with their line numbers in `stop_amenity_issues.csv` and the Inventory Issues sheet.
+
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer adds coverage. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer adds coverage. A stop amenity inventory or stop ridership adds facilities. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
 
 | Profile | Jobs | Main output or assumption |
 | --- | --- | --- |
@@ -126,8 +161,9 @@ Choose comma-separated profiles in `run_settings.txt`. The default `auto` select
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
 | coverage | coverage | Network coverage using quarter-mile stop buffers and a compatible Census polygon shapefile |
 | changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
+| facilities | stop_survey, stop_flags | Amenity status of every served stop, and stops whose daily average boardings meet a standard but lack the amenity |
 
-The runner dispatches only these 11 jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
+The runner dispatches only these 13 jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
 
 ## Settings that affect results
 
@@ -155,10 +191,12 @@ The runner resolves each list to `route_id` values once, then passes each report
 | coverage (GeoPandas) | `--routes-exclude` with short names. `--express-routes` takes `route_id` values. |
 | coverage (ArcPy) | `GTFS_ROUTE_SHORT_NAMES` with the kept short names |
 | route_diff, stop_diff | None. They compare full feeds. |
+| stop_survey | `ROUTE_BLACKLIST` with short names |
+| stop_flags | None. It reads the stops in `stop_ridership`. |
 
 Where a script matches short names, the report is blocked rather than run when that matching can't be exact:
 
-- headways and GeoPandas coverage block when an excluded route's short name is blank or shared with a kept route.
+- headways, stop_survey and GeoPandas coverage block when an excluded route's short name is blank or shared with a kept route.
 - route_stops blocks when an excluded route's short name equals a kept route's ID.
 - ArcPy coverage blocks when a kept route's short name is blank or shared with an excluded route.
 

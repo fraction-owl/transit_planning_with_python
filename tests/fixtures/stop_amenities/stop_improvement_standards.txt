@@ -1,0 +1,5 @@
+# Test values only. Each row of stop_usage.csv represents one stop's average weekday boardings.
+ridership_metric = average_weekday_boardings
+shelter_min_boardings = 25
+seating_min_boardings = 10
+waste_containers_min_boardings = 10

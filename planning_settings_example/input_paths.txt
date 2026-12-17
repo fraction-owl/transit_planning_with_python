@@ -6,6 +6,9 @@
 # clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
+# stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
+# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
+# in stop_improvement_standards.txt, such as average_weekday_boardings.
 gtfs = 
 gtfs_current = 
 gtfs_historical = 
@@ -17,6 +20,8 @@ stop_visits =
 trips_performed = 
 proposed_gtfs = 
 demographics = 
+stop_amenities = 
+stop_ridership = 
 output_dir = 
 python_exe = 
 gis_python_exe = 
