@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import importlib
+import importlib.util
 import re
 import sys
 import zipfile
@@ -614,7 +615,6 @@ def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
     cfg.update(
         clever_folder=str(tmp_path / "raw"),
         clever_routes=",".join(routes),
-        converted_routes=routes[0],
         trips_performed="trips_performed.csv",
     )
     inv = runner.Inventory(feed, excluded=[routes[2]])
@@ -626,3 +626,161 @@ def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
     assert parsed.routes == routes[:2]
     assert parsed.unmatched_visits == str(rejected)
     assert not parsed.stop_visits
+
+
+def partial_clever_exports(root: Path) -> tuple[Path, Path]:
+    """Write a two-route feed and exports where B is runtime-only and lacks one day."""
+    gtfs, raw = root / "gtfs", root / "raw"
+    gtfs.mkdir(parents=True)
+    raw.mkdir()
+    trips = [("A", "A1", 8, 0), ("A", "A2", 9, 0), ("B", "B1", 8, 30), ("B", "B2", 9, 30)]
+    tables = {
+        "agency": "agency_id,agency_name,agency_url,agency_timezone\n"
+        "T,Test,https://example.com,America/New_York\n",
+        "routes": "route_id,agency_id,route_short_name,route_long_name,route_type\n"
+        "A,T,A,Alpha,3\nB,T,B,Beta,3\n",
+        "stops": "stop_id,stop_code,stop_name,stop_lat,stop_lon\n"
+        "S1,101,One,38.90,-77.03\nS2,102,Two,38.91,-77.03\nS3,103,Three,38.92,-77.03\n",
+        "calendar": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+        "start_date,end_date\nW,1,1,1,1,1,0,0,20260101,20260131\n",
+        "feed_info": "feed_publisher_name,feed_publisher_url,feed_lang,feed_version\n"
+        "T,https://example.com,en,F\n",
+        "trips": "route_id,service_id,trip_id,direction_id,block_id,shape_id\n"
+        + "".join(f"{r},W,{t},0,{r},{r}\n" for r, t, _, _ in trips),
+        "stop_times": "trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint\n"
+        + "".join(
+            f"{t},{h:02d}:{m + 10 * i:02d}:00,{h:02d}:{m + 10 * i:02d}:00,S{i + 1},{i + 1},1\n"
+            for _, t, h, m in trips
+            for i in range(3)
+        ),
+    }
+    for name, text in tables.items():
+        (gtfs / f"{name}.txt").write_text(text, encoding="utf-8")
+    runtime = [
+        [
+            "Vehicle",
+            "Route",
+            "Direction",
+            "TripID",
+            "Block",
+            "Trip Type",
+            "Scheduled Start Time",
+            "Scheduled Finish Time",
+            "Actual Start Time",
+            "Actual Finish Time",
+        ]
+    ]
+    points = [
+        [
+            "Date",
+            "Trip",
+            "Route",
+            "Direction",
+            "Vehicle",
+            "Timepoint Order",
+            "Timepoint ID",
+            "Actual Time",
+            "Arrival Time",
+            "Departure Time",
+            "Scheduled Passing Time",
+        ]
+    ]
+    for day in ("1/5/2026", "1/6/2026", "1/7/2026"):
+        for route, trip, h, m in trips:
+            if route == "B" and day == "1/6/2026":
+                continue
+            name = f"{route} - {'Alpha' if route == 'A' else 'Beta'}"
+            start = f"{h:02d}:{m:02d}"
+            runtime.append(
+                [
+                    route,
+                    name,
+                    "N",
+                    trip,
+                    route,
+                    "Revenue",
+                    f"{day} {start}",
+                    f"{day} {h:02d}:{m + 20:02d}",
+                    f"{day} {h:02d}:{m + 1:02d}",
+                    f"{day} {h:02d}:{m + 21:02d}",
+                ]
+            )
+            if route == "A":
+                for order, stop, offset in ((1, "S1", 0), (2, "S3", 20)):
+                    actual = f"{day} {h:02d}:{m + offset + 1:02d}"
+                    planned = f"{day} {h:02d}:{m + offset:02d}"
+                    points.append(
+                        [day, f"{start} {trip}", name, "N", route, str(order), stop]
+                        + [actual, actual, actual, planned]
+                    )
+    for name, rows in (("runtime.csv", runtime), ("timepoints.csv", points)):
+        with (raw / name).open("w", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerows(rows)
+    return gtfs, raw
+
+
+def test_clever_and_prepared_tides_share_schedule_coverage(tmp_path: Path) -> None:
+    """Keep runtime-only routes in schedule coverage, from CLEVER or prepared TIDES."""
+    pytest.importorskip("matplotlib")
+    gtfs, raw = partial_clever_exports(tmp_path)
+
+    def run(label: str, **paths: str) -> Path:
+        folder = tmp_path / label
+        runner.templates(folder)
+        values = dict(gtfs=str(gtfs), period_start="2026-01-05", period_end="2026-01-07", **paths)
+        for name in ("input_paths.txt", "run_settings.txt"):
+            text = (folder / name).read_text(encoding="utf-8")
+            for key, value in values.items():
+                line = f"{key} = {value}"
+                text = re.sub(rf"(?m)^{key} = .*$", lambda _, line=line: line, text)
+            (folder / name).write_text(text, encoding="utf-8")
+        out = folder / "runs"
+        args = ["--settings-dir", str(folder), "--only", "tides_qaqc,otp", "--output-dir", str(out)]
+        assert runner.main(args) == 0
+        assert {r["status"] for r in summary_rows(out).values()} == {"SUCCESS"}
+        return next(out.glob("run_*"))
+
+    runs = [run("clever", clever_folder=str(raw))]
+    converted = runs[0] / "clever"
+    runs.append(
+        run(
+            "csv",
+            trips_performed=str(converted / "trips_performed.csv"),
+            stop_visits=str(converted / "stop_visits.csv"),
+        )
+    )
+    if importlib.util.find_spec("pyarrow"):  # CSV runs need no PyArrow
+        from scripts.conversion_tools import tides_to_parquet
+
+        archive = tmp_path / "archive"
+        assert (
+            tides_to_parquet.main(["--input-path", str(converted), "--output-dir", str(archive)])
+            == 0
+        )
+        runs.append(
+            run(
+                "parquet",
+                trips_performed=str(archive / "trips_performed.parquet"),
+                stop_visits=str(archive / "stop_visits.parquet"),
+            )
+        )
+
+    def reports(folder: Path) -> dict[str, bytes]:
+        return {
+            p.relative_to(folder).as_posix(): p.read_bytes()
+            for job in ("otp", "tides_qaqc")
+            for p in (folder / job).rglob("*.csv")
+        }
+
+    for other in runs[1:]:
+        assert reports(other) == reports(runs[0])
+    otp = runs[0] / "otp"
+    with (otp / "trip_coverage.csv").open(encoding="utf-8-sig") as f:
+        missing = {r["trip_id"]: r["days_without_record"] for r in csv.DictReader(f)}
+    assert missing == {"A1": "0", "A2": "0", "B1": "1", "B2": "1"}
+    with (otp / "date_classification.csv").open(encoding="utf-8-sig") as f:
+        dates = {r["service_date"]: r for r in csv.DictReader(f)}
+    day = dates["2026-01-06"]
+    assert (day["trips_scheduled"], day["trips_without_record"]) == ("4", "2")
+    with (otp / "otp" / "otp_by_route.csv").open(encoding="utf-8-sig") as f:
+        assert {r["route_id"] for r in csv.DictReader(f)} == {"A"}

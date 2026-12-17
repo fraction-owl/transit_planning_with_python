@@ -1170,8 +1170,6 @@ def arguments(
             "all_day",
             "time_period",
         ]
-        if name == "otp" and cfg.get("converted_routes"):
-            args += ["--routes-include", *split(cfg["converted_routes"])]
         if cfg["period_start"]:
             args += ["--start-date", cfg["period_start"], "--end-date", cfg["period_end"]]
         for d in inv.holidays:
@@ -1461,12 +1459,6 @@ def prepare_clever(
         cfg["trips_performed"] = str(destination / "trips_performed.csv")
         if (destination / "stop_visits.csv").is_file():
             cfg["stop_visits"] = str(destination / "stop_visits.csv")
-            with (destination / "route_coverage.csv").open(encoding="utf-8-sig", newline="") as fh:
-                cfg["converted_routes"] = ",".join(
-                    row["route_id"]
-                    for row in csv.DictReader(fh)
-                    if int(row["trips_with_timepoints"])
-                )
         elif (
             "auto" in split(cfg["profiles"])
             and "otp" not in split(cfg["include"])
