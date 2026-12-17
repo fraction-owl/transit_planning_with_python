@@ -264,7 +264,8 @@ TIME_COLUMNS: Sequence[str] = (
 LATE_NIGHT_CUTOVER_HOUR: int = 4
 
 # FILTERS ---------------------------------------------------------------------
-# Optional route filters, matched against route_id as text. Empty = keep all.
+# Optional route filters, matched against route_id as text. Empty = keep all. They
+# apply before the date checks, so service on other routes cannot flag or drop a date.
 ROUTES_TO_INCLUDE: Sequence[str] = ()
 ROUTES_TO_EXCLUDE: Sequence[str] = ()
 
@@ -2855,6 +2856,56 @@ def filter_routes(
     return out
 
 
+def scope_routes(
+    stop_visits: pd.DataFrame,
+    trips_performed: pd.DataFrame,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Keep the trips on the routes analyzed and drop the stop visits of the other trips.
+
+    Runs before any date statistic, so cancellations, duplicates or missing records on a
+    route outside the filters cannot flag or exclude a service date. A visit whose trip is
+    absent from ``trips_performed`` has no known route; it is kept, so :func:`join_trips`
+    still reports it.
+
+    Args:
+        stop_visits: The TIDES ``stop_visits`` table as read.
+        trips_performed: The TIDES ``trips_performed`` table as read.
+        include: Route IDs to keep; empty keeps all.
+        exclude: Route IDs to drop.
+
+    Returns:
+        ``(stop_visits, trips_performed)`` limited to the routes analyzed.
+
+    Raises:
+        InputDataError: If no trip is left on the routes analyzed.
+    """
+    if not include and not exclude:
+        return stop_visits, trips_performed
+    route = trips_performed["route_id"].fillna("").astype(str).str.strip()
+    keep = ~route.isin({str(r).strip() for r in exclude})
+    if include:
+        keep &= route.isin({str(r).strip() for r in include})
+    if not keep.any():
+        raise InputDataError(
+            "No trips_performed rows are left after the route filters; check "
+            "ROUTES_TO_INCLUDE / ROUTES_TO_EXCLUDE."
+        )
+    keys = ["service_date", "trip_id_performed"]
+    if not keep.all() and all(c in stop_visits.columns for c in keys):
+        trip_keys = trips_performed[keys].assign(
+            service_date=_parse_dates(trips_performed["service_date"])
+        )
+        visit_keys = pd.MultiIndex.from_frame(
+            stop_visits[keys].assign(service_date=_parse_dates(stop_visits["service_date"]))
+        )
+        other = visit_keys.isin(pd.MultiIndex.from_frame(trip_keys.loc[~keep]))
+        other &= ~visit_keys.isin(pd.MultiIndex.from_frame(trip_keys.loc[keep]))
+        stop_visits = stop_visits.loc[~other]
+    return stop_visits, trips_performed.loc[keep]
+
+
 def label_blank_groups(
     df: pd.DataFrame, group_cols: Sequence[str], warn: bool = True
 ) -> pd.DataFrame:
@@ -4062,6 +4113,10 @@ def run(settings: RunSettings) -> RunResult:
     trips = load_tides_csv(settings.trips_performed_path, "trips_performed")
     if settings.routes_to_include or settings.routes_to_exclude:
         _require_columns(trips, ["route_id"], "trips_performed", "the route filters need")
+    # Limit both tables before any date statistic, so other routes cannot flag a date.
+    stop_visits, trips = scope_routes(
+        stop_visits, trips, settings.routes_to_include, settings.routes_to_exclude
+    )
 
     stop_visits, duplicate_stats = dedupe_stop_visits(stop_visits)
 

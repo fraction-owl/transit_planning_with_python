@@ -1295,3 +1295,59 @@ def test_main_reads_folders_with_custom_patterns(tmp_path: Path) -> None:
     assert "(3 file(s): events_2026-01.csv, events_2026-02.csv, events_2026-03.csv)" in log
     missing = ["--stop-visits", str(tmp_path / "missing"), "--trips-performed", str(folder)]
     assert target.main([*missing, "--output-dir", str(tmp_path / "out2")]) == 1
+
+
+def _fixture_copy(folder: Path, problems: bool) -> tuple[Path, Path]:
+    """Copy the TIDES fixtures, optionally with problems on route DC_R30 alone.
+
+    The problems are 20 extra canceled trips on 2026-01-05 and a conflicting duplicate
+    stop visit on 2026-02-02, each enough to flag its date when every route counts.
+    """
+    folder.mkdir(parents=True)
+    trips = pd.read_csv(TRIPS_PERFORMED, dtype=str, keep_default_na=False)
+    visits = pd.read_csv(STOP_VISITS, dtype=str, keep_default_na=False)
+    if problems:
+        other = trips.loc[trips["route_id"] == "DC_R30"]
+        canceled = other.loc[other["service_date"] == "2026-01-05"].iloc[[0] * 20]
+        canceled = canceled.assign(
+            trip_id_performed=[f"canceled_{i}" for i in range(20)],
+            schedule_relationship="Canceled",
+        )
+        trips = pd.concat([trips, canceled], ignore_index=True)
+        day = other.loc[other["service_date"] == "2026-02-02", "trip_id_performed"]
+        visit = visits.loc[visits["trip_id_performed"].isin(day)].iloc[[0]]
+        visits = pd.concat([visits, visit.assign(dwell="999")], ignore_index=True)
+    paths = folder / "stop_visits.csv", folder / "trips_performed.csv"
+    visits.to_csv(paths[0], index=False)
+    trips.to_csv(paths[1], index=False)
+    return paths
+
+
+def test_other_routes_cannot_flag_or_drop_a_date(tmp_path: Path) -> None:
+    """Cancellations and conflicts on DC_R30 leave a DC_R10 run unchanged."""
+
+    def run(name: str, problems: bool, **overrides: object) -> Path:
+        visits, trips = _fixture_copy(tmp_path / name, problems)
+        out = tmp_path / name / "out"
+        settings = _settings(
+            out,
+            stop_visits_path=visits,
+            trips_performed_path=trips,
+            exclude_flagged_dates=True,
+            **overrides,
+        )
+        target.run(settings)
+        return out
+
+    def tables(out: Path) -> dict[str, bytes]:
+        return {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*.csv")}
+
+    unscoped = pd.read_csv(run("unscoped", True) / "date_classification.csv", dtype=str)
+    flagged = dict(zip(unscoped["service_date"], unscoped["flagged"]))
+    assert flagged["2026-01-05"] == flagged["2026-02-02"] == "True"
+    clean = run("clean", False, routes_to_include=("DC_R10",))
+    noisy = run("noisy", True, routes_to_include=("DC_R10",))
+    assert tables(noisy) == tables(clean)
+    dates = pd.read_csv(noisy / "date_classification.csv", dtype=str).set_index("service_date")
+    assert (dates.loc[["2026-01-05", "2026-02-02"], "excluded"] == "False").all()
+    assert any(p.parts[0] == "otp" for p in map(Path, tables(noisy)))
