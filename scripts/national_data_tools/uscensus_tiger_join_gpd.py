@@ -1219,7 +1219,8 @@ def disaggregate_tract_counts_to_blocks(
     figure. This rewrites each count to the block's share —
     ``tract_total * block_weight / sum(block_weight over the tract)`` — so the parts sum
     back to the tract total and a partial-area clip downstream keeps a proportional
-    slice. Tracts whose weight sums to zero receive zero (no basis to apportion).
+    slice. Tracts whose weight sums to zero receive zero. A warning reports
+    the affected tracts and unallocated totals by field for each weight.
 
     Configured counts (*field_weights*) are written under their output column (the
     source column is dropped when the name changes). Each of *other_counts* is split
@@ -1246,6 +1247,8 @@ def disaggregate_tract_counts_to_blocks(
         if col not in field_weights
     ]
     fallback_cols: list[str] = []
+    affected_tracts: dict[str, set[str]] = {}
+    dropped_totals: dict[str, dict[str, float]] = {}
     for src, weight, out in specs:
         if src not in df.columns:
             continue
@@ -1263,10 +1266,25 @@ def disaggregate_tract_counts_to_blocks(
         values = pd.to_numeric(df[src], errors="coerce").fillna(0.0)
         weights = pd.to_numeric(df[weight], errors="coerce").fillna(0.0)
         tract_weight = weights.groupby(df[tract_key]).transform("sum")
+        lost = (tract_weight == 0) & (values != 0)
+        if lost.any():
+            # The merge repeated each tract total once per block. Count it only once.
+            by_tract = values[lost].groupby(df.loc[lost, tract_key]).first()
+            affected_tracts.setdefault(weight, set()).update(by_tract.index.astype(str))
+            dropped_totals.setdefault(weight, {})[out] = float(by_tract.sum())
         share = np.where(tract_weight > 0, weights / tract_weight, 0.0)
         df[out] = values * share
         if out != src:
             df = df.drop(columns=src)
+    for weight, totals in dropped_totals.items():
+        tracts = sorted(affected_tracts[weight])
+        logging.warning(
+            "Zero block weight (%s) in %d tract(s) [%s]. Unallocated totals by field: %s.",
+            weight,
+            len(tracts),
+            ", ".join(tracts),
+            ", ".join(f"{name}={value:.12g}" for name, value in totals.items()),
+        )
     if fallback_cols:
         logging.warning(
             "No block household counts (H9) were supplied, so household counts %s were "
