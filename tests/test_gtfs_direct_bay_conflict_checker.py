@@ -115,14 +115,16 @@ def test_no_conflict_when_different_minute_or_bay() -> None:
 
 def test_intermediate_stop_arrival_and_departure_conflict() -> None:
     data = _tables()
-    data["stop_times"] = pd.DataFrame([
-        _stop_time("A", 1, "1", "08:00:00", "08:00:00"),
-        _stop_time("A", 2, "BAY", "08:30:00", "08:31:00"),
-        _stop_time("A", 3, "2", "09:00:00", "09:00:00"),
-        _stop_time("B", 1, "1", "08:00:00", "08:00:00"),
-        _stop_time("B", 2, "BAY", "08:31:00", "08:31:00"),
-        _stop_time("B", 3, "2", "09:00:00", "09:00:00"),
-    ])
+    data["stop_times"] = pd.DataFrame(
+        [
+            _stop_time("A", 1, "1", "08:00:00", "08:00:00"),
+            _stop_time("A", 2, "BAY", "08:30:00", "08:31:00"),
+            _stop_time("A", 3, "2", "09:00:00", "09:00:00"),
+            _stop_time("B", 1, "1", "08:00:00", "08:00:00"),
+            _stop_time("B", 2, "BAY", "08:31:00", "08:31:00"),
+            _stop_time("B", 3, "2", "09:00:00", "09:00:00"),
+        ]
+    )
     events, skipped = checker.stop_visit_events(data, ["WK"])
     assert skipped == 0
     out = checker.detect_conflicts(events, "date")
