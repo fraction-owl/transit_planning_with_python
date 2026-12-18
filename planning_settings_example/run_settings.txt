@@ -8,6 +8,7 @@
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
 # Optional inclusive period in YYYY-MM-DD for hours and TIDES. Supply both dates.
 # Only confirm complete TODS when all non-revenue movements are supplied.
+# Set allow_unfiltered_census to true only to allow all counties with no codes.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
 archive_operating_days = 1111111
 clever_routes = ""
@@ -20,5 +21,6 @@ period_start =
 period_end = 
 tods_movements_complete = false
 exclude_events = false
+allow_unfiltered_census = false
 coverage_service_ids = 
 stop_scope = all_stops

@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -39,6 +39,7 @@ from typing import Any, Dict, Generator, Iterator, List, Mapping, Optional, Sequ
 # Set PROJECT_FOLDER to the repository containing scripts and planning_settings.
 PROJECT_FOLDER = r""
 VALIDATE_ONLY = False
+RESUME_COVERAGE = r""  # Prior joined.shp relative to PROJECT_FOLDER. Runs only coverage.
 ONLY_JOBS = ""  # Blank uses the settings. Examples: "otp" or "headways,hours".
 
 # Paths below are relative to the project folder unless absolute.
@@ -87,6 +88,8 @@ DEFAULTS = {
         "demographics": "",
         "stop_amenities": "",
         "stop_ridership": "",
+        "census_csv": "",
+        "census_shp": "",
         "output_dir": "",
         "python_exe": "",
         "gis_python_exe": "",
@@ -103,6 +106,7 @@ DEFAULTS = {
         "period_end": "",
         "tods_movements_complete": "false",
         "exclude_events": "false",
+        "allow_unfiltered_census": "false",
         "coverage_service_ids": "",
         "stop_scope": "all_stops",
     },
@@ -138,14 +142,13 @@ STOP_STANDARD_DEFAULTS = {
     "seating_min_boardings": "10",
     "waste_containers_min_boardings": "10",
 }
-# Written by --init for the uscensus_* scripts. The runner never reads it.
 COUNTY_FIPS = """# County FIPS list for the Census scripts in scripts/national_data_tools/:
 # uscensus_table_build.py (COUNTY_FIPS_FILE), uscensus_tiger_join_gpd.py
 # (FIPS_FILE or --fips-file) and uscensus_tiger_join_arcpy.py (FIPS_FILE).
 #
-# run_planning_tools.py --init writes this file, but the runner never reads it.
-# Edit it and point the setting at it. The script then keeps only the counties
-# listed here, in place of its inline FIPS list.
+# The planning runner reads this file when preparing coverage from census_csv
+# and census_shp. Leave demographics blank for this workflow. Prepared layers
+# are used as supplied. Standalone scripts use the file settings listed above.
 #
 # One 5-digit county FIPS code per line, leading zero included (01001, not
 # 1001). Anything after the code on the same line is ignored, so county lines
@@ -153,10 +156,11 @@ COUNTY_FIPS = """# County FIPS list for the Census scripts in scripts/national_d
 #
 #     https://transition.fcc.gov/oet/info/maps/census/fips/fips.txt
 #
-# Blank lines and anything after "#" are ignored. A file that lists no codes
-# stops the script with a message, and the Washington, DC area counties below
-# are commented out, so an unedited copy never filters to DC by mistake.
-# Remove the "# " in front of each county you want to keep.
+# Blank lines and anything after "#" are ignored. Uncomment the counties you
+# want or enter your own. The examples below are inactive. Raw preparation
+# requires codes unless you set allow_unfiltered_census = true in run_settings.txt.
+# Active codes always take precedence. Standalone scripts require a nonempty
+# list when explicitly given a FIPS file.
 
 # District of Columbia
 # 11001  District of Columbia
@@ -184,6 +188,8 @@ GUIDE = {
 # For raw CLEVER exports use clever_folder and leave both TIDES paths blank.
 # clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
+# Coverage accepts a joined demographics shapefile OR both raw Census folders.
+# For raw data, set census_csv and census_shp and edit county_fips.txt.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
 # stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
 # stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
@@ -199,6 +205,7 @@ GUIDE = {
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
 # Optional inclusive period in YYYY-MM-DD for hours and TIDES. Supply both dates.
 # Only confirm complete TODS when all non-revenue movements are supplied.
+# Set allow_unfiltered_census to true only to allow all counties with no codes.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
 """,
     "agency_settings": """# stop_key = stop_code or stop_id. Use a projected EPSG in feet.
@@ -275,6 +282,9 @@ JOBS = {
 SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
 # Settings files written before a key existed fall back to its default.
 OPTIONAL_SETTINGS = {
+    "census_csv",
+    "census_shp",
+    "allow_unfiltered_census",
     "archive_operating_days",
     "clever_folder",
     "clever_crosswalk",
@@ -312,7 +322,7 @@ def templates(folder: Path, sample: bool = False) -> None:
                 trips_performed="../sample_data/tides/trips_performed.csv",
             )
         files[name] = GUIDE[name] + "".join(
-            f'{k} = ""\n' if k.startswith("clever_") and not v else f"{k} = {v}\n"
+            f'{k} = ""\n' if k.startswith(("clever_", "census_")) and not v else f"{k} = {v}\n"
             for k, v in settings.items()
         )
     for name in LISTS:
@@ -583,7 +593,7 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("operations")
         elif cfg["stop_visits"] or cfg["trips_performed"]:
             profiles.update(("operations", "ridership"))
-        if cfg["demographics"]:
+        if cfg["demographics"] or raw_census(cfg):
             profiles.add("coverage")
         if cfg["proposed_gtfs"]:
             profiles.add("changes")
@@ -788,6 +798,7 @@ class Inventory:
     operating_trips: set[str] = field(default_factory=set)
     operating_blocks: set[str] = field(default_factory=set)
 
+    counties: list[str] = field(default_factory=list)
     holidays: list[str] = field(default_factory=list)
     period: tuple[str, str] = ("", "")
     route_entries: list[dict[str, str]] = field(default_factory=list)
@@ -996,6 +1007,138 @@ def inspect_tods(cfg: dict[str, str], inv: Inventory) -> None:
     )
 
 
+def raw_census(cfg: dict[str, str]) -> bool:
+    """Treat a partial pair as a request so the planner sees the missing input."""
+    return bool(cfg.get("census_csv") or cfg.get("census_shp"))
+
+
+def complete_shapefile(path: Path) -> bool:
+    """Require the geometry, index, attributes and coordinate system."""
+    return path.suffix.lower() == ".shp" and all(
+        path.with_suffix(ext).is_file() for ext in (".shp", ".shx", ".dbf", ".prj")
+    )
+
+
+def census_counties(path: Path, allow_all: str) -> list[str]:
+    """Validate the county list before starting any GIS work."""
+    if allow_all not in {"true", "false"}:
+        raise ValueError("allow_unfiltered_census must be true or false.")
+    codes: dict[str, None] = {}
+    try:
+        rows = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        rows = []
+    for number, row in enumerate(rows, 1):
+        words = row.partition("#")[0].split()
+        if words:
+            code = words[0]
+            if len(code) != 5 or not code.isascii() or not code.isdigit():
+                raise ValueError(f"{path.name} line {number} needs a 5-digit county FIPS code.")
+            codes[code] = None
+    if not codes and allow_all != "true":
+        raise ValueError(
+            "Add county codes to county_fips.txt or explicitly set "
+            "allow_unfiltered_census = true in run_settings.txt for all counties."
+        )
+    return list(codes)
+
+
+def joined_counties(path: Path, gis: str) -> set[str]:
+    """Read county codes from a saved join without loading its geometries or importing GIS."""
+    if not complete_shapefile(path) or not path.with_suffix(".prj").stat().st_size:
+        raise ValueError(f"Resume needs joined.shp and its SHX, DBF and PRJ files: {path}")
+    with path.open("rb") as shape:
+        header = shape.read(100)
+    if len(header) != 100 or int.from_bytes(header[32:36], "little") not in (5, 15, 25):
+        raise ValueError(f"Expected Census block polygons in {path}")
+    with path.with_suffix(".dbf").open("rb") as table:
+        head = table.read(32)
+        count = int.from_bytes(head[4:8], "little")
+        start = int.from_bytes(head[8:10], "little")
+        width = int.from_bytes(head[10:12], "little")
+        if not count or width < 2 or start < 65:
+            raise ValueError("Invalid or empty joined DBF.")
+        offset = 1
+        fields = {}
+        for _ in range((start - 33) // 32):
+            desc = table.read(32)
+            if len(desc) != 32 or offset + desc[16] > width:
+                raise ValueError("Invalid joined DBF field descriptor.")
+            name = desc[:11].split(b"\0")[0].decode("ascii", "replace").upper()
+            fields[name] = slice(offset, offset + desc[16])
+            offset += desc[16]
+        population = "POP_TOT" if gis == "arcpy" else "TOTAL_POP"
+        key = fields.get("GEOID20") or fields.get("FIPS")
+        if population not in fields or key is None:
+            raise ValueError(f"Resume with {gis} requires {population} and GEOID20 or FIPS.")
+        table.seek(start)
+        found = set()
+        for _ in range(count):
+            row = table.read(width)
+            if len(row) != width:
+                raise ValueError("Truncated joined DBF.")
+            if row[:1] == b"*":
+                continue
+            code = row[key].strip()[:5]
+            if len(code) != 5 or not code.isdigit():
+                raise ValueError("Invalid county identifier in saved join.")
+            found.add(code.decode("ascii"))
+    if not found:
+        raise ValueError("No active records in the saved Census layer.")
+    return found
+
+
+def verified_counties(path: Path, python: str, cfg: dict[str, str], inv: Inventory) -> str:
+    """Check new and resumed joins against the same settings before coverage starts."""
+    gis = gis_backend(cfg, packages(python))
+    actual = joined_counties(path, gis)
+    if inv.counties and set(inv.counties) != actual:
+        raise ValueError(
+            "Saved counties differ from county_fips.txt. "
+            f"Missing {sorted(set(inv.counties) - actual)}. "
+            f"Unexpected {sorted(actual - set(inv.counties))}. Check the inputs and rebuild."
+        )
+    return ", ".join(sorted(actual))
+
+
+def check_demographics(cfg: dict[str, str], folder: Path, inv: Inventory) -> None:
+    """Check raw or prepared inputs without importing a GIS package."""
+    if not raw_census(cfg) and not cfg.get("resume_coverage"):
+        if not complete_shapefile(Path(cfg["demographics"])):
+            raise ValueError("Provide a demographics shapefile with SHX, DBF and PRJ.")
+        return
+    if not cfg.get("resume_coverage"):
+        if cfg["demographics"]:
+            raise ValueError("Choose demographics or raw census_csv and census_shp, not both.")
+        for key in ("census_csv", "census_shp"):
+            if not cfg[key] or not Path(cfg[key]).is_dir():
+                raise ValueError(f"Provide a valid {key} directory for Census preparation.")
+    if cfg.get("census_error"):
+        raise ValueError(cfg["census_error"])
+    inv.counties = census_counties(folder / "county_fips.txt", cfg["allow_unfiltered_census"])
+    if cfg.get("resume_coverage"):
+        return
+    if not any(
+        p.name.lower().endswith((".csv", ".csv.gz", ".zip")) and p.is_file()
+        for p in Path(cfg["census_csv"]).rglob("*")
+    ):
+        raise ValueError("No CSV, CSV.GZ or ZIP downloads found under census_csv.")
+    layers = list(Path(cfg["census_shp"]).rglob("tl_*_*_tabblock20.shp"))
+    if not layers:
+        raise ValueError("Extract TIGER tl_*_*_tabblock20.shp files under census_shp.")
+    stems = {p.stem for p in layers}
+    if len(stems) != len(layers):
+        raise ValueError("Remove duplicate extracted TIGER layers under census_shp.")
+    for archive in Path(cfg["census_shp"]).rglob("tl_*_*_tabblock20.zip"):
+        if archive.stem not in stems:
+            raise ValueError(f"Extract {archive} so both GIS backends see the same layers.")
+    for path in layers:
+        if not complete_shapefile(path):
+            raise ValueError(f"Check SHX, DBF and PRJ files for {path}.")
+    scope = ", ".join(inv.counties) or "all supplied counties (explicitly enabled)"
+    inv.notes["demographics"] = f"{len(layers)} TIGER layer(s). Counties: {scope}."
+
+
 def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
     """Resolve route names, dates and optional inputs once for all selected jobs."""
     gtfs = Path(cfg["gtfs"])
@@ -1170,16 +1313,17 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             inv.blocked["proposed"] = str(exc)
     inspect_stop_inputs(cfg, folder, inv, needed)
     if "demographics" in needed:
-        shp = Path(cfg["demographics"])
-        if shp.suffix.lower() != ".shp" or not all(
-            shp.with_suffix(ext).is_file() for ext in (".shp", ".shx", ".dbf", ".prj")
-        ):
-            inv.blocked["demographics"] = "Provide a demographics shapefile with SHX, DBF and PRJ."
+        try:
+            check_demographics(cfg, folder, inv)
+        except ERRORS as exc:
+            inv.blocked["demographics"] = str(exc)
         missing = set(split(cfg["coverage_service_ids"])) - feed.services
         if missing:
             inv.blocked["demographics"] = f"Unknown coverage service_ids: {sorted(missing)}"
         if not cfg["coverage_service_ids"]:
-            inv.notes["demographics"] = "All GTFS service days combined."
+            inv.notes["demographics"] = (
+                inv.notes.get("demographics", "") + " All GTFS service days combined."
+            ).strip()
     return inv
 
 
@@ -1504,6 +1648,8 @@ def arguments(
                 "--express-routes",
                 *inv.routes["express_routes"],
             ]
+            if raw_census(cfg):
+                args.extend(["--fips", *inv.counties])
     else:
         raise ValueError(f"No adapter for {name}")
     return args, opts
@@ -1523,6 +1669,55 @@ def child_python() -> str:
     return exe
 
 
+def gis_backend(cfg: dict[str, str], available: set[str]) -> str:
+    """Resolve the same backend for Census preparation and coverage."""
+    if cfg["gis_backend"] == "auto":
+        return "arcpy" if "arcpy" in available else "gpd"
+    return cfg["gis_backend"]
+
+
+def census_command(
+    root: Path, cfg: dict[str, str], python: str, dest: Path, inv: Inventory
+) -> list[str]:
+    """Run the repository join in the coverage interpreter with an explicit scope."""
+    gis = gis_backend(cfg, packages(python))
+    script = root / "scripts" / "national_data_tools" / f"uscensus_tiger_join_{gis}.py"
+    if not script.is_file():
+        raise ValueError(f"Missing {script}")
+    output = str(dest / "joined.shp")
+    if gis == "gpd":
+        return [
+            python,
+            str(script),
+            "--input-csv-dir",
+            cfg["census_csv"],
+            "--input-shp-dir",
+            cfg["census_shp"],
+            "--output",
+            output,
+            "--intermediate-csv",
+            "",
+            "--intermediate-shp",
+            "",
+            "--fips-file",
+            "",
+            "--fips",
+            *inv.counties,
+        ]
+    options = dict(
+        INPUT_CSV_DIR=cfg["census_csv"],
+        INPUT_SHP_DIR=cfg["census_shp"],
+        INTERMEDIATE_OUTPUT_DIR=str(dest),
+        FINAL_OUTPUT_DIR=str(dest),
+        INTERMEDIATE_MERGED_SHP=str(dest / "blocks.shp"),
+        INTERMEDIATE_COMBINED_CSV=str(dest / "attributes.csv"),
+        FINAL_JOINED_FEATURES=output,
+        FIPS_FILE=None,
+        FIPS_TO_FILTER=inv.counties,
+    )
+    return [python, "-c", ADAPTER, str(script), json.dumps(options)]
+
+
 def command(
     name: str, cfg: dict[str, str], inv: Inventory, root: Path, folder: Path, dest: Path
 ) -> list[str]:
@@ -1531,9 +1726,7 @@ def command(
     spatial = "{gis}" in job.script
     python = (cfg["gis_python_exe"] if spatial else "") or cfg["python_exe"] or child_python()
     available = packages(python)
-    gis = cfg["gis_backend"]
-    if gis == "auto":
-        gis = "arcpy" if "arcpy" in available else "gpd"
+    gis = gis_backend(cfg, available)
     required = set(job.modules.split())
     if name in {"otp", "ridership", "tides_qaqc"} and any(
         Path(cfg.get(k, "")).suffix.casefold() == ".parquet"
@@ -1642,6 +1835,8 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
             return
         if result.returncode:
             raise RuntimeError(f"Child exit {result.returncode}. See {report.job}/console.log")
+        if report.job == "census" and not complete_shapefile(dest / "joined.shp"):
+            raise RuntimeError("Missing joined.shp or its sidecars. Check census/console.log.")
         if not any(
             p.is_file()
             and p.suffix.lower() in (".csv", ".xlsx", ".shp", ".gpkg", ".geojson")
@@ -1773,6 +1968,17 @@ def run_batch(
     (snapshot / "input_paths.txt").write_text(
         "".join(f"{k} = {cfg[k]}\n" for k in DEFAULTS["input_paths"]), encoding="utf-8"
     )
+    census = None
+    if "coverage" in selected and (raw_census(cfg) or cfg.get("resume_coverage")):
+        try:
+            data = (folder / "county_fips.txt").read_bytes()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            # Fail closed even when all counties were explicitly allowed.
+            cfg = dict(cfg, census_error=f"Cannot read county_fips.txt: {exc}")
+        else:
+            (snapshot / "county_fips.txt").write_bytes(data)
     reports: list[Report] = []
     commands: dict[str, list[str]] = {}
     conversion = None
@@ -1875,7 +2081,21 @@ def run_batch(
                     notes.append(f"{len(inv.omit_trips)} trips excluded from schedule tables.")
             if not issues:
                 try:
-                    commands[name] = command(name, cfg, inv, root, snapshot, run / name)
+                    if name == "coverage" and cfg.get("resume_coverage"):
+                        python = cfg["gis_python_exe"] or cfg["python_exe"] or child_python()
+                        saved = Path(cfg["demographics"])
+                        actual = verified_counties(saved, python, cfg, inv)
+                        notes.append(f"Reusing {saved}. Counties: {actual}.")
+                    if name == "coverage" and raw_census(cfg):
+                        dest = run / "census"
+                        prepared = dict(cfg, demographics=str(dest / "joined.shp"))
+                        cmd = command(name, prepared, inv, root, snapshot, run / name)
+                        commands["census"] = census_command(root, cfg, cmd[0], dest, inv)
+                        census = Report("census", "READY", inv.notes["demographics"])
+                        reports.append(census)
+                        commands[name] = cmd
+                    else:
+                        commands[name] = command(name, cfg, inv, root, snapshot, run / name)
                     if name == "archive" and validate:
                         commands[name].append("--check-only")
                 except (*ERRORS, subprocess.SubprocessError) as exc:
@@ -1892,6 +2112,7 @@ def run_batch(
                 "PROJECT_FOLDER": str(root),
                 "VALIDATE_ONLY": validate,
                 "ONLY_JOBS": ONLY_JOBS,
+                "RESUME_COVERAGE": RESUME_COVERAGE,
                 "SETTINGS_DIR": str(folder),
                 "OUTPUT_DIR": str(output),
                 "REQUIRE_RUN_LOG": REQUIRE_RUN_LOG,
@@ -1945,9 +2166,22 @@ def run_batch(
                     report.status = "FAILED"
                     report.detail = f"Hours input preparation failed: {exc}"
                     save_summary(summary, reports)
+            if report.job == "coverage" and census and census.status != "SUCCESS":
+                report.status = "BLOCKED"
+                report.detail = "Census preparation failed. See census/console.log."
+                save_summary(summary, reports)
             if report.status == "READY":
                 LOG.info("Running %s", report.job)
                 execute(report, commands[report.job], run / report.job, cfg)
+                if report.job == "census" and report.status == "SUCCESS":
+                    try:
+                        verified_counties(
+                            run / "census/joined.shp", commands["census"][0], cfg, inv
+                        )
+                    except (*ERRORS, subprocess.SubprocessError) as exc:
+                        report.status = "FAILED"
+                        report.detail = f"Joined layer check failed: {exc}"
+                        LOG.error("%s", report.detail)
                 LOG.info(
                     "%s | %s | %s warnings | %.2fs",
                     report.job,
@@ -2000,6 +2234,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--settings-dir", type=Path, default=SETTINGS_DIR, help="Settings folder")
     parser.add_argument("--output-dir", type=Path, help="Override the output folder")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--resume-coverage",
+        default=RESUME_COVERAGE,
+        metavar="JOINED_SHP",
+        help="Run only coverage using a saved Census join, relative to the repository root.",
+    )
+    mode.add_argument(
+        "--coverage-log", metavar="RUN_FOLDER", help="Show a prior coverage log and exit"
+    )
     mode.add_argument("--init", action="store_true", help="Create missing settings files only")
     mode.add_argument("--sample", action="store_true", help="Use built-in Mock DC settings")
     mode.add_argument("--list", action="store_true", help="List registered reports")
@@ -2027,6 +2270,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             LOG.info("%-12s %-14s %s.py", job.profile, name, job.script)
         return 0
     root = args.repo_dir.expanduser().resolve()
+    if args.coverage_log:
+        return 0 if show_coverage_log(root / Path(args.coverage_log).expanduser()) else 2
     folder = (root / args.settings_dir.expanduser()).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -2044,6 +2289,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     encoding="utf-8",
                 )
             cfg = settings_from(folder)
+            if args.resume_coverage:
+                if args.only and args.only != "coverage":
+                    raise ValueError(
+                        "--resume-coverage runs only coverage. Remove conflicting --only."
+                    )
+                saved = (root / Path(args.resume_coverage).expanduser()).resolve()
+                cfg.update(
+                    resume_coverage=str(saved),
+                    demographics=str(saved),
+                    census_csv="",
+                    census_shp="",
+                )
+                args.only = "coverage"
             selected = selection(cfg, args.only)
             source = None
             if args.only:
@@ -2109,6 +2367,20 @@ def run_in_notebook() -> int:
         LOG.propagate, LOG.disabled = propagate, disabled
 
 
+def show_coverage_log(folder: Path, job: str = "coverage") -> bool:
+    """Display the last messages without starting a report or opening a GIS session."""
+    log = folder / job / "console.log"
+    try:
+        with log.open(encoding="utf-8", errors="replace") as handle:
+            sys.stdout.write(f"Last messages from {log}\n")
+            sys.stdout.writelines(deque(handle, maxlen=40))
+            sys.stdout.write("\n")
+    except OSError as exc:
+        sys.stdout.write(f"Could not read {log}: {exc}\n")
+        return False
+    return True
+
+
 def show_notebook_results(folder: Path) -> Any:
     """Show the exact run just completed and return its summary for later cells."""
     summary = folder / SUMMARY_FILENAME
@@ -2120,6 +2392,19 @@ def show_notebook_results(folder: Path) -> Any:
     for row in rows:
         if row["status"] in ("FAILED", "BLOCKED"):
             sys.stdout.write(f"{row['job']} {row['status']}. {row['detail']}\n")
+        if row["job"] in {"coverage", "census"} and row["folder"]:
+            log = folder / row["folder"] / "console.log"
+            if row["status"] == "FAILED":
+                show_coverage_log(folder, row["job"])
+                continue
+            if row["job"] == "coverage" and row["status"] == "SUCCESS" and log.is_file():
+                with log.open(encoding="utf-8", errors="replace") as handle:
+                    lines = deque(handle, maxlen=40)
+                totals = False
+                for line in lines:
+                    totals = totals or "Service buffer totals" in line
+                    if totals:
+                        sys.stdout.write(line)
         if int(row["warnings"] or 0):
             log = folder / row["folder"] / "console.log"
             if log.is_file():

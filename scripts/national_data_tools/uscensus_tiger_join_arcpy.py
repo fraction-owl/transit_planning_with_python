@@ -10,7 +10,7 @@ Workflow:
        are merged to blocks on tract ID, and each tract count is split across the
        tract's blocks by block population (P1) or households (H9), so block rows
        sum back to the tract total (the same method as uscensus_tiger_join_gpd).
-    2) TIGER stage (ArcPy): discover, merge, and (optionally) FIPS-filter TIGER/Line
+    2) TIGER stage (ArcPy): discover, optionally FIPS-filter, and merge TIGER/Line
        tabblock shapefiles into a single polygon feature class. The county FIPS codes
        come from FIPS_TO_FILTER, or from a text file named in FIPS_FILE (see
        planning_settings_example/county_fips.txt); stage 1 applies the same filter.
@@ -55,6 +55,7 @@ import io
 import logging
 import os
 import re
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -1363,6 +1364,54 @@ def merge_shapefiles(
     return out_fc
 
 
+def county_query(path: str, codes: Sequence[str]) -> str:
+    """Select county codes on source fields without changing the input shapefile."""
+    grouped: dict[str, list[str]] = {}
+    for code in codes:
+        if not re.fullmatch(r"[0-9]{5}", code):
+            raise ValueError(f"Invalid county FIPS code: {code!r}")
+        grouped.setdefault(code[:2], []).append(f"'{code[2:]}'")
+    if _find_first_existing_field(path, [FIPS_FIELD_NAME]):
+        field = arcpy.AddFieldDelimiters(path, FIPS_FIELD_NAME)
+        values = ",".join(f"'{code}'" for code in codes)
+        return f"{field} IN ({values})"
+    state = _find_first_existing_field(path, STATE_CANDIDATES)
+    county = _find_first_existing_field(path, COUNTY_CANDIDATES)
+    if not state or not county:
+        raise ValueError(f"Missing TIGER state or county field in {path}")
+    state_field = arcpy.AddFieldDelimiters(path, state)
+    county_field = arcpy.AddFieldDelimiters(path, county)
+    return " OR ".join(
+        f"({state_field} = '{prefix}' AND {county_field} IN ({','.join(values)}))"
+        for prefix, values in grouped.items()
+    )
+
+
+def merge_county_blocks(paths: Sequence[str], codes: Sequence[str]) -> str:
+    """Limit Merge to selected features and release only layers created here."""
+    if not codes:
+        logging.info("Using all supplied counties.")
+        return merge_shapefiles(paths)
+    logging.info("Selected county FIPS: %s", ", ".join(codes))
+    layers: list[str] = []
+    selected: list[str] = []
+    try:
+        for path in paths:
+            name = f"tiger_{uuid.uuid4().hex}"
+            arcpy.management.MakeFeatureLayer(path, name, county_query(path, codes))
+            layers.append(name)
+            count = int(arcpy.management.GetCount(name).getOutput(0))
+            logging.info("%s: retained %d blocks before merge", path, count)
+            if count:
+                selected.append(name)
+        if not selected:
+            raise ValueError("No TIGER blocks matched the selected county FIPS codes.")
+        return merge_shapefiles(selected)
+    finally:
+        for layer in layers:
+            arcpy.management.Delete(layer)
+
+
 def load_fips_file(path: str | Path) -> list[str]:
     """Read 5-digit county FIPS codes from a text file, one code per line.
 
@@ -1745,7 +1794,9 @@ def join_blocks_to_attributes(
         scratch_gdb = _ensure_temp_gdb(out_path)
         tmp_fc = os.path.join(scratch_gdb, "joined_blocks")
         logging.info("Copying joined layer → %s (temp GDB)", tmp_fc)
-        arcpy.management.CopyFeatures(joined_view, tmp_fc)
+        # Keep POP_TOT and EMP_TOT intact through the shapefile field length limit.
+        with arcpy.EnvManager(qualifiedFieldNames=False):
+            arcpy.management.CopyFeatures(joined_view, tmp_fc)
 
         logging.info("Exporting temp GDB feature class → shapefile %s", out_path)
         arcpy.conversion.FeatureClassToFeatureClass(
@@ -1823,15 +1874,12 @@ def run_pipeline() -> int:
         df_joined.to_csv(out_csv, index=False)
         logging.info("Combined CSV written → %s (rows=%d, cols=%d)", out_csv, *df_joined.shape)
 
-        # 2) TIGER stage: discover, merge, ensure FIPS, filter, and write intermediate merged shp/fc
+        # 2) Apply county selection on each source before merging.
         logging.info("Discovering TIGER shapefiles under %s ...", INPUT_SHP_DIR)
         shp_paths = discover_tiger_datasets(INPUT_SHP_DIR, TIGER_INPUT_GLOB)
-        merged_fc_tmp = merge_shapefiles(shp_paths)
+        merged_fc_tmp = merge_county_blocks(shp_paths, fips_to_filter)
         ensure_fips_field(merged_fc_tmp, fips_field=FIPS_FIELD_NAME)
-        filtered_fc_tmp = filter_by_fips(merged_fc_tmp, fips_to_filter, fips_field=FIPS_FIELD_NAME)
-
-        # Copy merged/filtered to requested intermediate location
-        write_output(filtered_fc_tmp, INTERMEDIATE_MERGED_SHP)
+        write_output(merged_fc_tmp, INTERMEDIATE_MERGED_SHP)
 
         # 3) Join stage: join attributes to merged geometry
         join_blocks_to_attributes(

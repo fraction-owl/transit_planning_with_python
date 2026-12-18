@@ -2,9 +2,9 @@
 # uscensus_table_build.py (COUNTY_FIPS_FILE), uscensus_tiger_join_gpd.py
 # (FIPS_FILE or --fips-file) and uscensus_tiger_join_arcpy.py (FIPS_FILE).
 #
-# run_planning_tools.py --init writes this file, but the runner never reads it.
-# Edit it and point the setting at it. The script then keeps only the counties
-# listed here, in place of its inline FIPS list.
+# The planning runner reads this file when preparing coverage from census_csv
+# and census_shp. Leave demographics blank for this workflow. Prepared layers
+# are used as supplied. Standalone scripts use the file settings listed above.
 #
 # One 5-digit county FIPS code per line, leading zero included (01001, not
 # 1001). Anything after the code on the same line is ignored, so county lines
@@ -12,10 +12,11 @@
 #
 #     https://transition.fcc.gov/oet/info/maps/census/fips/fips.txt
 #
-# Blank lines and anything after "#" are ignored. A file that lists no codes
-# stops the script with a message, and the Washington, DC area counties below
-# are commented out, so an unedited copy never filters to DC by mistake.
-# Remove the "# " in front of each county you want to keep.
+# Blank lines and anything after "#" are ignored. Uncomment the counties you
+# want or enter your own. The examples below are inactive. Raw preparation
+# requires codes unless you set allow_unfiltered_census = true in run_settings.txt.
+# Active codes always take precedence. Standalone scripts require a nonempty
+# list when explicitly given a FIPS file.
 
 # District of Columbia
 # 11001  District of Columbia
