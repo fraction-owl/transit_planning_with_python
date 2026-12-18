@@ -37,7 +37,7 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 
-GTFS_DIR = Path(r"Path\To\GIS\Folder")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"Path\To\GIS\Folder")  # GTFS feed folder or .zip
 OUTPUT_DIR = Path(r"Path\To\Output_Folder")
 
 # Match against route_short_name OR route_id.
@@ -539,15 +539,15 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_DIR == Path(r"Path\To\GIS\Folder") or OUTPUT_DIR == Path(r"Path\To\Output_Folder"):
+    if GTFS_PATH == Path(r"Path\To\GIS\Folder") or OUTPUT_DIR == Path(r"Path\To\Output_Folder"):
         logging.warning(
-            "GTFS_DIR and/or OUTPUT_DIR are still set to placeholder values. "
+            "GTFS_PATH and/or OUTPUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
 
-    logging.info("Loading GTFS tables from: %s", GTFS_DIR)
-    t = load_gtfs_tables(GTFS_DIR)
+    logging.info("Loading GTFS tables from: %s", GTFS_PATH)
+    t = load_gtfs_tables(GTFS_PATH)
 
     stops = t["stops"]
     routes = t["routes"]

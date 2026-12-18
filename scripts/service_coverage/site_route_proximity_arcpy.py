@@ -50,8 +50,8 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 # ---- GTFS paths
-# Folder containing GTFS text files (stops.txt, stop_times.txt, trips.txt, routes.txt)
-GTFS_FOLDER = r"data\gtfs\your_gtfs_folder"
+# GTFS feed folder or .zip with stops.txt, stop_times.txt, trips.txt, routes.txt
+GTFS_PATH = r"data\gtfs\your_gtfs_folder"
 
 # ---- Mode and inputs
 MODE = "points_plus_parcels"  # "single_fc" | "points_plus_parcels"
@@ -376,19 +376,24 @@ def _make_stops_fc_from_gtfs(stops_df: pd.DataFrame, sr_proj: arcpy.SpatialRefer
     return pts_proj
 
 
-def _project_if_needed(fc_path: str, sr_proj: arcpy.SpatialReference) -> str:
-    """Project a feature class to `sr_proj` if needed; write output to scratch GDB."""
+def _working_copy(fc_path: str, sr_proj: arcpy.SpatialReference) -> str:
+    """Copy a feature class to the scratch GDB in `sr_proj`, projecting it if needed.
+
+    Always returns a copy, never `fc_path` itself: later steps add and fill
+    fields on the result, and input data must not be modified.
+    """
     desc = arcpy.Describe(fc_path)
     src_sr = desc.spatialReference
+    scratch = _scratch_gdb()
     if src_sr is None or src_sr.factoryCode != sr_proj.factoryCode:
-        scratch = _scratch_gdb()
-        out_fc = arcpy.management.Project(
+        return arcpy.management.Project(
             fc_path,
             _unique_fullpath(f"{Path(fc_path).stem}_proj", scratch),
             sr_proj,
         )[0]
-        return out_fc
-    return fc_path
+    return arcpy.management.CopyFeatures(
+        fc_path, _unique_fullpath(f"{Path(fc_path).stem}_work", scratch)
+    )[0]
 
 
 def _ensure_name_field(fc_path: str, name_field: str) -> str:
@@ -600,7 +605,7 @@ def _single_fc_sites(
     st_trips_routes: pd.DataFrame,
 ) -> list[dict]:
     """Process a single locations FC (points or polygons)."""
-    loc_fc = _project_if_needed(LOCATIONS_FC, sr_proj)
+    loc_fc = _working_copy(LOCATIONS_FC, sr_proj)
     loc_fc = _ensure_name_field(loc_fc, LOCATION_NAME_FIELD)
 
     shape_type = arcpy.Describe(loc_fc).shapeType.lower()
@@ -762,9 +767,9 @@ def _points_driven_sites(
     st_trips_routes: pd.DataFrame,
 ) -> list[dict]:
     """Process park-and-ride points one-by-one, with optional parcel context."""
-    # Projected inputs
-    pts_fc = _project_if_needed(ENTRANCE_POINTS_FC, sr_proj)
-    prc_fc = _project_if_needed(PARCELS_FC, sr_proj)
+    # Projected working copies (fields are added to these, never to the inputs)
+    pts_fc = _working_copy(ENTRANCE_POINTS_FC, sr_proj)
+    prc_fc = _working_copy(PARCELS_FC, sr_proj)
 
     # Names on points (preferred)
     _ = _ensure_name_field(pts_fc, ENTRANCE_NAME_FIELD or LOCATION_NAME_FIELD)
@@ -1030,9 +1035,9 @@ def main() -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if GTFS_FOLDER == r"data\gtfs\your_gtfs_folder":
+    if GTFS_PATH == r"data\gtfs\your_gtfs_folder":
         logging.warning(
-            "GTFS_FOLDER is still set to a placeholder value. "
+            "GTFS_PATH is still set to a placeholder value. "
             "Please update it in the CONFIGURATION section before running."
         )
         return 2
@@ -1055,7 +1060,7 @@ def main() -> int:
         # Load GTFS and build stop→trip→route mapping
         global gtfs  # used in helper merges for stop_name previews
         gtfs = load_gtfs_data(
-            GTFS_FOLDER,
+            GTFS_PATH,
             files=["stops.txt", "stop_times.txt", "trips.txt", "routes.txt"],
             dtype=str,
         )

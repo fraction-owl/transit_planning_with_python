@@ -1,5 +1,19 @@
 """Build a printable quick reference of GTFS service change dates from a feed archive.
 
+Use --current CURRENT --feeds-dir HISTORICAL --output-dir NEW_FOLDER
+for the runner's archive workflow, or --archive for a single folder.
+Original feeds are read only. Archive mode checks trip-backed dates,
+gaps, overlapping periods and optional independent expected starts.
+Use --check-only for validation without reading stop times. Code 2
+indicates a blocked archive. A complete run compares the most frequent
+service set on each weekday by public route name (fallback route ID),
+stop codes (fallback stop IDs), and arrival and departure strings.
+All schedules are included, even non-revenue and future service.
+A feed boundary is an effective version date. Consult route_changes.csv
+to see whether the typical schedules differ. A within-feed change or
+a missing snapshot can escape detection. Use a fresh output directory.
+
+Without --archive or --current the original calendar-only reference runs.
 Point ``FEEDS_DIR`` at a folder of GTFS feeds — zipped or unzipped, mixed
 freely, e.g. every feed snapshot an agency has published — and the script
 expands each feed's real active service dates, finds the dates where the
@@ -58,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import logging
 import os
 import sys
@@ -80,6 +95,17 @@ from openpyxl.utils import get_column_letter
 
 FEEDS_DIR: Path = Path(r"Path\To\Your\GTFS_Feeds_Folder")  # ←–– change me
 OUTPUT_DIR: Path = Path(r"Path\To\Your\Output_Folder")  # ←–– change me
+# Set CURRENT_PATH to the current ZIP, extracted feed or one-feed folder.
+# FEEDS_DIR then contains only prior versions. Use ARCHIVE_MODE for a combined folder.
+CURRENT_PATH: Optional[Path] = None
+EXPECTED_PERIODS_CSV: Optional[Path] = None
+ARCHIVE_MODE: bool = False
+CHECK_ONLY: bool = False
+OPERATING_DAYS: str = "1111111"  # Monday to Sunday. Set 1111100 for weekday service.
+PERIODS_FILENAME: str = "periods.csv"
+ISSUES_FILENAME: str = "archive_issues.csv"
+DAILY_FILENAME: str = "daily_service.csv"
+ROUTE_CHANGES_FILENAME: str = "route_changes.csv"
 OUTPUT_FILENAME: str = r"service_change_quick_reference.xlsx"
 
 # Alongside the printable XLSX, the same two tables are written as
@@ -125,6 +151,15 @@ LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 # these names' live values instead.
 _CONFIG_NAMES: tuple[str, ...] = (
     "FEEDS_DIR",
+    "CURRENT_PATH",
+    "EXPECTED_PERIODS_CSV",
+    "ARCHIVE_MODE",
+    "CHECK_ONLY",
+    "OPERATING_DAYS",
+    "PERIODS_FILENAME",
+    "ISSUES_FILENAME",
+    "DAILY_FILENAME",
+    "ROUTE_CHANGES_FILENAME",
     "OUTPUT_DIR",
     "OUTPUT_FILENAME",
     "CHANGES_CSV_FILENAME",
@@ -1956,6 +1991,564 @@ def run(
 # =============================================================================
 
 
+# ---- ARCHIVE MODE -----------------------------------------------------------
+
+
+class Snapshot(NamedTuple):
+    """One revision's service dates, including only services that have trips."""
+
+    path: Path
+    version: str
+    agency: tuple[str, ...]
+    start: dt.date
+    end: dt.date
+    active: dict[dt.date, frozenset[str]]
+    trips: dict[str, tuple[str, str]]
+    counts: Counter[str]
+    exceptions: tuple[dt.date, ...]
+
+
+class Finding(NamedTuple):
+    """An actionable archive check with an inclusive date range."""
+
+    severity: str
+    feed: str
+    start_date: str
+    end_date: str
+    problem: str
+    action: str
+
+
+def archive_inputs(path: Path) -> list[Path]:
+    """Find all candidate versions, retaining broken ZIPs for error reporting."""
+    if path.is_file() and path.suffix.lower() == ".zip":
+        return [path]
+    if not path.is_dir():
+        raise ValueError(f"Check the GTFS folder or ZIP path {path}.")
+    if _looks_like_gtfs_dir(path):
+        return [path]
+    paths = sorted(
+        p
+        for p in path.iterdir()
+        if (p.is_file() and p.suffix.lower() == ".zip") or (p.is_dir() and _looks_like_gtfs_dir(p))
+    )
+    if not paths:
+        raise ValueError(f"No feed found in {path}. Put ZIPs or extracted feeds directly here.")
+    return paths
+
+
+def checked_date(value: str, source: str) -> dt.date:
+    """Require a real, eight-digit GTFS date."""
+    try:
+        if len(value) == 8 and value.isdigit():
+            return dt.datetime.strptime(value, "%Y%m%d").date()
+    except ValueError:
+        pass
+    raise ValueError(f"{source} has invalid YYYYMMDD date {value!r}.")
+
+
+def snapshot(path: Path) -> Snapshot:
+    """Validate key calendar and trip fields before expanding a complete schedule."""
+    if path.is_dir():
+        names = {p.name for p in path.iterdir()}
+    else:
+        with zipfile.ZipFile(path) as archive:
+            names = {Path(n).name for n in archive.namelist()}
+    required = ["agency.txt", "routes.txt", "trips.txt"]
+    optional = ["feed_info.txt", "calendar.txt", "calendar_dates.txt", "frequencies.txt"]
+    for name in ["stops.txt", "stop_times.txt"]:
+        if name not in names:
+            raise ValueError(f"Missing {name}.")
+    data = load_gtfs_data(str(path), required + [n for n in optional if n in names])
+    if "frequencies" in data and not data["frequencies"].empty:
+        raise ValueError("Expand frequencies.txt to fixed trips before comparing schedules.")
+    for table, key in (("calendar", "service_id"), ("routes", "route_id"), ("trips", "trip_id")):
+        if table in data:
+            ids = data[table][key]
+            if ids.str.strip().eq("").any() or ids.duplicated().any():
+                raise ValueError(f"{table}.txt contains a missing or duplicate {key}.")
+    agencies = tuple(
+        sorted(
+            {
+                " ".join(str(a).casefold().split()) + " | " + str(tz)
+                for a, tz in zip(data["agency"]["agency_name"], data["agency"]["agency_timezone"])
+                if str(a).strip() and str(tz).strip()
+            }
+        )
+    )
+    if not agencies:
+        raise ValueError("Check agency_name and agency_timezone in agency.txt.")
+    cal = data.get("calendar")
+    exc = data.get("calendar_dates")
+    if cal is not None:
+        for row in cal.to_dict("records"):
+            start = checked_date(str(row["start_date"]), "calendar.txt")
+            end = checked_date(str(row["end_date"]), "calendar.txt")
+            if start > end or (end - start).days >= 36600 or end == dt.date.max:
+                raise ValueError(f"Review calendar.txt range {start} to {end}.")
+            if any(row[d.lower()] not in ("0", "1") for d in _DAY_NAMES):
+                raise ValueError("calendar.txt weekday flags must be 0 or 1.")
+    if exc is not None:
+        if exc.duplicated(["service_id", "date"]).any():
+            raise ValueError("Duplicate service_id/date in calendar_dates.txt.")
+        if (
+            exc["service_id"].str.strip().eq("").any()
+            or not exc["exception_type"].isin(["1", "2"]).all()
+        ):
+            raise ValueError("Check service_id and exception_type in calendar_dates.txt.")
+        for value in exc["date"].unique():
+            checked_date(str(value), "calendar_dates.txt")
+    services = expand_service_active_dates(cal, exc, max_days_per_service=36600)
+    routes = {
+        str(r["route_id"]): str(r.get("route_short_name") or r["route_id"])
+        for r in data["routes"].to_dict("records")
+    }
+    trips: dict[str, tuple[str, str]] = {}
+    for tid, sid, rid in data["trips"][["trip_id", "service_id", "route_id"]].itertuples(
+        index=False, name=None
+    ):
+        if sid not in services or rid not in routes:
+            raise ValueError(f"trips.txt trip {tid} has unknown service {sid} or route {rid}.")
+        trips[tid] = (sid, routes[rid])
+    counts = Counter(s for s, _ in trips.values())
+    active = _service_ids_by_date({s: services[s] for s in counts})
+    if not active:
+        raise ValueError("No calendar dates have scheduled trips.")
+    first, last = min(active), max(active)
+    version = ""
+    if "feed_info" in data:
+        if len(data["feed_info"]) != 1:
+            raise ValueError("Expected one row in feed_info.txt.")
+        info = data["feed_info"].iloc[0]
+        version = _cell_str(info, "feed_version")
+        a, b = (_cell_str(info, n) for n in ("feed_start_date", "feed_end_date"))
+        if a or b:
+            first, last = checked_date(a, "feed_info.txt"), checked_date(b, "feed_info.txt")
+            if first > min(active) or last < max(active):
+                raise ValueError(
+                    f"Trip dates {min(active)} to {max(active)} extend beyond feed_info.txt "
+                    f"({first} to {last}). Check calendar.txt and exception_type 1 additions."
+                )
+    if (last - first).days >= 36600:
+        raise ValueError("Review date range exceeding 100 years.")
+    exceptions = (
+        tuple(checked_date(str(v), "calendar_dates.txt") for v in exc["date"])
+        if exc is not None
+        else ()
+    )
+    return Snapshot(path, version, agencies, first, last, active, trips, counts, exceptions)
+
+
+def expected_checks(feeds: list[Snapshot], path: Path, issues: list[Finding]) -> dict[dt.date, str]:
+    """Cross-check external dates and optional versions, keeping special days visible."""
+    table = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if table.empty or "start_date" not in table:
+        raise ValueError("Expected periods CSV requires start_date in YYYY-MM-DD format.")
+    notes: dict[dt.date, str] = {}
+    seen: set[dt.date] = set()
+    for row in table.to_dict("records"):
+        day = dt.date.fromisoformat(str(row["start_date"]))
+        if day in seen:
+            raise ValueError(f"Duplicate expected period start {day}.")
+        seen.add(day)
+        version = str(row.get("feed_version", "")).strip()
+        matches = [f for f in feeds if (f.version == version if version else f.start == day)]
+        if len(matches) > 1:
+            matches = [f for f in matches if f.start == day]
+        end_value = str(row.get("end_date_inclusive", ""))
+        if len(matches) != 1:
+            issues.append(
+                Finding(
+                    "BLOCKED",
+                    version,
+                    str(day),
+                    end_value,
+                    "Missing or ambiguous expected feed",
+                    "Find the matching snapshot. Verify its effective date and feed_version.",
+                )
+            )
+            continue
+        feed = matches[0]
+        end = dt.date.fromisoformat(end_value) if end_value else feed.end
+        if end < day:
+            raise ValueError(f"Expected end {end} precedes {day}.")
+        extra = sum(not day <= d <= end for d in feed.exceptions)
+        if day != feed.start or end != feed.end or extra:
+            message = (
+                f"Use {day:%Y%m%d} to {end:%Y%m%d} inclusive in feed_info.txt. "
+                "Clip each calendar.txt row to this window, preserving narrower service ranges. "
+                f"Remove {extra} outside rows from calendar_dates.txt in a copy."
+            )
+            if day < feed.start or end > feed.end:
+                message = "Expected range extends beyond the feed. Locate the correct revision."
+            issues.append(
+                Finding(
+                    "BLOCKED",
+                    feed.path.name,
+                    str(day),
+                    str(end),
+                    f"Found {feed.start} through {feed.end} with {extra} outside exceptions.",
+                    message,
+                )
+            )
+        if row.get("review_date"):
+            review = dt.date.fromisoformat(str(row["review_date"]))
+            if review not in feed.active:
+                raise ValueError(f"{review} has no service in the expected period {day}.")
+            notes[review] = str(row.get("note") or "Review transition day before use.")
+            issues.append(
+                Finding(
+                    "REVIEW",
+                    feed.path.name,
+                    str(review),
+                    str(review),
+                    "Special transition day",
+                    notes[review],
+                )
+            )
+    return notes
+
+
+def coverage_checks(feeds: list[Snapshot], issues: list[Finding], weekdays: set[int]) -> None:
+    """Check every pair and every expected service day, including interior gaps."""
+    if not feeds:
+        return
+    one = dt.timedelta(days=1)
+    for i, feed in enumerate(feeds):
+        if feed.agency != feeds[0].agency:
+            issues.append(
+                Finding(
+                    "BLOCKED",
+                    feed.path.name,
+                    "",
+                    "",
+                    "Agency or timezone differs",
+                    "Verify agency.txt and remove unrelated feeds.",
+                )
+            )
+        for prior in feeds[:i]:
+            if prior.end < feed.start:
+                continue
+            end = min(prior.end, feed.end)
+            shared = len(prior.active.keys() & feed.active.keys())
+            issues.append(
+                Finding(
+                    "BLOCKED",
+                    f"{prior.path.name} / {feed.path.name}",
+                    str(feed.start),
+                    str(end),
+                    f"Overlapping periods with {shared} shared service days.",
+                    "Verify the later start. End the earlier copy one day before it. "
+                    "Trim calendar.txt, filter calendar_dates.txt and align feed_info.txt. "
+                    "Remove duplicate downloads.",
+                )
+            )
+    start, last = feeds[0].start, max(f.end for f in feeds)
+    if (last - start).days > 36600:
+        raise ValueError("Archive spans over 100 years. Check dates.")
+    covered = {d for feed in feeds for d in feed.active}
+    missing = [
+        start + one * i
+        for i in range((last - start).days + 1)
+        if (start + one * i).weekday() in weekdays and start + one * i not in covered
+    ]
+    while missing:
+        end = begin = missing.pop()
+        while missing and begin - missing[-1] == one:
+            begin = missing.pop()
+        issues.append(
+            Finding(
+                "BLOCKED",
+                "Archive",
+                str(begin),
+                str(end),
+                "No scheduled trips",
+                "Find the feed or check service IDs and calendar_dates.txt removals. "
+                "Check the expected days of operation.",
+            )
+        )
+
+
+def route_patterns(feed: Snapshot) -> dict[int, dict[str, Counter[bytes]]]:
+    """Compare modal schedules for each weekday using ordered stops and times."""
+    data = load_gtfs_data(str(feed.path), ["stops.txt", "stop_times.txt"])
+    stops = data["stops"]
+    if stops["stop_id"].eq("").any() or stops["stop_id"].duplicated().any():
+        raise ValueError("Missing or duplicate stop_id in stops.txt.")
+    codes = stops.get("stop_code", stops["stop_id"])
+    unique = codes.ne("") & ~codes.duplicated(keep=False)
+    keys = dict(zip(stops["stop_id"], codes.where(unique, stops["stop_id"])))
+    times = data["stop_times"]
+    times["seq"] = pd.to_numeric(times["stop_sequence"], errors="raise")
+    if times["seq"].isna().any() or not times["stop_id"].isin(keys).all():
+        raise ValueError("Check stop_sequence and stop_id in stop_times.txt.")
+    if times.duplicated(["trip_id", "seq"]).any():
+        raise ValueError("Duplicate stop_sequence within a trip in stop_times.txt.")
+    if set(times["trip_id"]) != set(feed.trips):
+        raise ValueError("Trip IDs disagree between trips.txt and stop_times.txt.")
+    times = times.sort_values(["trip_id", "seq"])
+    cols = ["trip_id", "stop_id", "arrival_time", "departure_time"]
+    by_service: dict[str, dict[str, Counter[bytes]]] = {}
+    last = ""
+    digest = hashlib.sha256()
+    for tid, stop, arr, dep in times[cols].itertuples(index=False, name=None):
+        if last != tid:
+            if last:
+                sid, route = feed.trips[last]
+                by_service.setdefault(sid, {}).setdefault(route, Counter())[digest.digest()] += 1
+            digest = hashlib.sha256()
+            last = tid
+        digest.update(repr((keys[stop], arr.zfill(8), dep.zfill(8))).encode("utf8"))
+    if last:
+        sid, route = feed.trips[last]
+        by_service.setdefault(sid, {}).setdefault(route, Counter())[digest.digest()] += 1
+    schedules: dict[int, dict[str, Counter[bytes]]] = {}
+    for dow in range(7):
+        modes = Counter(s for d, s in sorted(feed.active.items()) if d.weekday() == dow)
+        if modes:
+            routes: dict[str, Counter[bytes]] = {}
+            for service in modes.most_common(1)[0][0]:
+                for name, patterns in by_service[service].items():
+                    routes.setdefault(name, Counter()).update(patterns)
+            schedules[dow] = routes
+    return schedules
+
+
+def route_comparisons(feeds: list[Snapshot]) -> pd.DataFrame:
+    """Report changes between consecutive snapshots without treating IDs as schedules."""
+    rows = []
+    previous: dict[int, dict[str, Counter[bytes]]] = {}
+    for i, feed in enumerate(feeds):
+        try:
+            current = route_patterns(feed)
+        except (ValueError, KeyError, OSError, zipfile.BadZipFile) as exc:
+            raise ValueError(f"{feed.path.name} schedule check failed. {exc}") from exc
+        if i:
+            for dow in sorted(previous.keys() | current.keys()):
+                before, after = previous.get(dow, {}), current.get(dow, {})
+                for route in sorted(before.keys() | after.keys()):
+                    old, new = before.get(route, Counter()), after.get(route, Counter())
+                    if old != new:
+                        kind = "changed" if old and new else "added" if new else "removed"
+                        if dow not in previous or dow not in current:
+                            kind = "weekday unavailable in one period"
+                        rows.append(
+                            (
+                                feed.start,
+                                feeds[i - 1].path.name,
+                                feed.path.name,
+                                _DAY_NAMES[dow],
+                                route,
+                                kind,
+                                sum(old.values()),
+                                sum(new.values()),
+                            )
+                        )
+        previous = current
+    return pd.DataFrame(
+        rows,
+        columns=pd.Index(
+            [
+                "period_start",
+                "previous",
+                "next",
+                "day",
+                "route",
+                "change",
+                "trips_before",
+                "trips_after",
+            ]
+        ),
+    )
+
+
+def run_archive(
+    historical: Path,
+    current: Optional[Path],
+    out: Path,
+    expected: Optional[Path],
+    check_only: bool,
+    operating_days: str,
+) -> int:
+    """Validate separate feed copies and export schedules only for a coherent series."""
+    # Keep previous reports intact on a second check, including a failed recheck.
+    if any(
+        (out / n).exists()
+        for n in (
+            ISSUES_FILENAME,
+            PERIODS_FILENAME,
+            DAILY_FILENAME,
+            ROUTE_CHANGES_FILENAME,
+            CHANGES_CSV_FILENAME,
+        )
+    ):
+        out = out / datetime.now().strftime("archive_%Y%m%d_%H%M%S_%f")
+        logging.info("Existing outputs preserved. New archive report in %s", out)
+    out.mkdir(parents=True, exist_ok=True)
+    errors = (
+        OSError,
+        ValueError,
+        KeyError,
+        zipfile.BadZipFile,
+        RuntimeError,
+        EOFError,
+        OverflowError,
+    )
+    issues: list[Finding] = []
+    feeds: list[Snapshot] = []
+    paths: list[Path] = []
+    latest = None
+    notes: dict[dt.date, str] = {}
+    if len(operating_days) != 7 or set(operating_days) - set("01") or "1" not in operating_days:
+        raise ValueError("Use seven flags from Monday to Sunday, e.g. 1111100 for weekdays.")
+    for is_current, source in ((False, historical), (True, current)):
+        if source is None:
+            continue
+        try:
+            group = archive_inputs(source)
+            if is_current:
+                if len(group) != 1:
+                    raise ValueError(f"Expected one current feed, found {len(group)}.")
+                latest = group[0]
+            paths.extend(group)
+        except errors as exc:
+            issues.append(Finding("BLOCKED", str(source), "", "", str(exc), "Check input folders."))
+    for path in paths:
+        try:
+            feeds.append(snapshot(path))
+        except errors as exc:
+            issues.append(
+                Finding(
+                    "BLOCKED",
+                    path.name,
+                    "",
+                    "",
+                    str(exc),
+                    "Repair or replace this feed copy and rerun the archive check.",
+                )
+            )
+    feeds.sort(key=lambda f: f.start)
+    if latest and feeds and feeds[-1].path != latest:
+        issues.append(
+            Finding(
+                "BLOCKED",
+                latest.name,
+                "",
+                "",
+                "Current feed is out of order.",
+                "Check the current folder and effective dates.",
+            )
+        )
+    try:
+        coverage_checks(feeds, issues, {i for i, c in enumerate(operating_days) if c == "1"})
+        if expected is not None:
+            notes = expected_checks(feeds, expected, issues)
+    except errors as exc:
+        issues.append(
+            Finding("BLOCKED", "Archive", "", "", str(exc), "Verify expected periods and dates.")
+        )
+    labels = feed_labels([f.path for f in feeds])
+    periods = pd.DataFrame(
+        [
+            (f.path.name, f.version, f.start, f.end, len(f.active), str(f.path), f.path == latest)
+            for f in feeds
+        ],
+        columns=pd.Index(
+            [
+                "feed",
+                "feed_version",
+                "start_date",
+                "end_date_inclusive",
+                "active_days",
+                "path",
+                "current",
+            ]
+        ),
+    )
+    outputs = {PERIODS_FILENAME: periods}
+    if not check_only and not any(x.severity == "BLOCKED" for x in issues):
+        try:
+            outputs[ROUTE_CHANGES_FILENAME] = route_comparisons(feeds)
+        except errors as exc:
+            issues.append(
+                Finding(
+                    "BLOCKED",
+                    "Schedule",
+                    "",
+                    "",
+                    str(exc),
+                    "Check trips.txt, stops.txt and stop_times.txt.",
+                )
+            )
+    blocked = any(x.severity == "BLOCKED" for x in issues)
+    if not check_only and not blocked:
+        outputs[DAILY_FILENAME] = pd.DataFrame(
+            [
+                (
+                    d,
+                    f.path.name,
+                    "; ".join(sorted(s)),
+                    sum(f.counts[sid] for sid in s),
+                    notes.get(d, ""),
+                )
+                for f in feeds
+                for d, s in sorted(f.active.items())
+            ],
+            columns=pd.Index(
+                ["service_date", "feed", "service_ids", "scheduled_trips", "review_note"]
+            ),
+        )
+        changes = [
+            MergedChange(
+                f.start,
+                "New service period",
+                frozenset(),
+                frozenset(),
+                (labels[i - 1], labels[i]),
+                ("Effective period from archive copy",),
+            )
+            for i, f in enumerate(feeds)
+            if i
+        ]
+        outputs[CHANGES_CSV_FILENAME] = build_changes_table(changes)
+    outputs[ISSUES_FILENAME] = pd.DataFrame(issues, columns=pd.Index(Finding._fields))
+    for issue in issues:
+        logging.warning(
+            "%s | %s | %s | %s", issue.feed, issue.start_date, issue.problem, issue.action
+        )
+    summary = [
+        f"Historical folder: {historical}",
+        f"Current feed: {current}",
+        f"Expected periods: {expected}",
+        f"Operating days: {operating_days}",
+        f"Check only: {check_only}",
+        f"Blocked: {blocked}",
+        f"Findings: {len(issues)}",
+        *[f"{f.path} {f.start} to {f.end}" for f in feeds],
+    ]
+    if expected is None:
+        logging.info(
+            "No independent expected dates supplied. Hidden missing picks remain possible."
+        )
+    for filename in outputs:
+        if expected is not None and (out / filename).resolve() == expected.resolve():
+            raise ValueError("Keep the expected periods CSV separate from output files.")
+    if not write_run_log(out, summary) and REQUIRE_RUN_LOG:
+        raise OSError("Unable to write archive log.")
+    log = out / "gtfs_service_change_dates_runlog.txt"
+    for filename, frame in outputs.items():
+        path = out / filename
+        frame.to_csv(path, index=False, encoding="utf-8-sig")
+        if log.exists():
+            path.with_name(path.stem + "_runlog.txt").write_bytes(log.read_bytes())
+    logging.info(
+        "Feeds checked %d. Findings %d. Inspect %s.", len(feeds), len(issues), out / ISSUES_FILENAME
+    )
+    if blocked:
+        logging.error("Archive blocked. No new schedule comparisons or totals were released.")
+    return 2 if blocked else 0
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI parser; every flag defaults to its CONFIGURATION constant."""
     parser = argparse.ArgumentParser(
@@ -1996,6 +2589,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=logging.getLevelName(LOG_LEVEL),
         help="DEBUG / INFO / WARNING / ERROR.",
     )
+    parser.add_argument(
+        "--current",
+        type=Path,
+        default=CURRENT_PATH,
+        help="Current GTFS ZIP, extracted feed or one-feed folder.",
+    )
+    parser.add_argument(
+        "--archive",
+        action="store_true",
+        default=ARCHIVE_MODE,
+        help="Check a combined folder, using effective periods.",
+    )
+    parser.add_argument(
+        "--expected-periods",
+        type=Path,
+        default=EXPECTED_PERIODS_CSV,
+        help="CSV with start_date, optionally feed_version, end_date_inclusive, "
+        "review_date and note. Dates use YYYY-MM-DD.",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        default=CHECK_ONLY,
+        help="Validate archive calendars and trips without route comparisons.",
+    )
+    parser.add_argument(
+        "--operating-days",
+        default=OPERATING_DAYS,
+        help="Required service weekdays, Monday first, e.g. 1111100.",
+    )
     return parser
 
 
@@ -2020,6 +2643,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     try:
+        if args.archive or args.current or args.expected_periods or args.check_only:
+            return run_archive(
+                args.feeds_dir,
+                args.current,
+                args.output_dir,
+                args.expected_periods,
+                args.check_only,
+                args.operating_days,
+            )
+        logging.info("Calendar-only estimates. Use --archive for cleaned feed periods.")
         run(
             feeds_dir=args.feeds_dir,
             output_dir=args.output_dir,

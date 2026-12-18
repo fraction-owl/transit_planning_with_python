@@ -165,7 +165,7 @@ def _export(
         ]
     ).to_csv(gtfs / "stop_times.txt", index=False)
     settings: dict[str, Any] = {
-        "GTFS_FOLDER_PATH": str(gtfs),
+        "GTFS_PATH": str(gtfs),
         "BLOCK_OUTPUT_FOLDER": str(out),
         "SCENARIO_NAME": "",
         "CALENDAR_SERVICE_IDS": ["WKDY"],

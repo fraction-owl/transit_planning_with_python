@@ -227,7 +227,7 @@ def test_main_runs_after_config_edit(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     """The documented edit-CONFIG-then-run workflow must reach run()."""
     calls: list[dict] = []
     monkeypatch.setattr(cabi_mod, "run", lambda **kw: calls.append(kw))
-    monkeypatch.setattr(cabi_mod, "GTFS_DIR", tmp_path / "gtfs")
+    monkeypatch.setattr(cabi_mod, "GTFS_PATH", tmp_path / "gtfs")
     monkeypatch.setattr(cabi_mod, "STATIONS_PATH", tmp_path / "stations.geojson")
     monkeypatch.setattr(cabi_mod, "RIDERSHIP_CSV", tmp_path / "ridership.csv")
     assert cabi_mod.main([]) == 0
@@ -241,7 +241,7 @@ def test_main_runs_with_cli_flags_only(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert (
         cabi_mod.main(
             [
-                "--gtfs-dir",
+                "--gtfs-path",
                 str(tmp_path / "gtfs"),
                 "--stations-path",
                 str(tmp_path / "stations.geojson"),

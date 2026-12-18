@@ -30,9 +30,12 @@ def test_arcpy_load_gtfs_stops_missing_stops_in_zip_raises(
 ) -> None:
     name = "scripts.stop_analysis.stop_removal_impact_arcpy"
     monkeypatch.setitem(sys.modules, "arcpy", mock.MagicMock())
-    monkeypatch.delitem(sys.modules, name, raising=False)
-    mod = importlib.import_module(name)
-    monkeypatch.delitem(sys.modules, name)
+    # Drop the stub-imported module afterwards so no later test sees it.
+    sys.modules.pop(name, None)
+    try:
+        mod = importlib.import_module(name)
+    finally:
+        sys.modules.pop(name, None)
 
     zipped = tmp_path / "feed.zip"
     with zipfile.ZipFile(zipped, "w") as zf:

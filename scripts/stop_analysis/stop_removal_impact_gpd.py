@@ -64,7 +64,7 @@ from shapely.strtree import STRtree
 
 # A .zip holding the shapefile also works.
 SIDEWALK_SHP = Path(r"Path\To\Your\Sidewalks_Centerline.shp")  # Must be a functional network
-GTFS_DIR = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip with stops.txt
+GTFS_PATH = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip with stops.txt
 OUTPUT_DIR = Path(r"Path\To\Your\Output_Folder")
 
 # Plotting-only backdrop (not used for analysis)
@@ -969,11 +969,11 @@ def main() -> int:
 
     if (
         SIDEWALK_SHP == Path(r"Path\To\Your\Sidewalks_Centerline.shp")
-        or GTFS_DIR == Path(r"Path\To\Your\GTFS_Folder")
+        or GTFS_PATH == Path(r"Path\To\Your\GTFS_Folder")
         or OUTPUT_DIR == Path(r"Path\To\Your\Output_Folder")
     ):
         logging.warning(
-            "SIDEWALK_SHP and/or GTFS_DIR and/or OUTPUT_DIR are still set to placeholder values. "
+            "SIDEWALK_SHP and/or GTFS_PATH and/or OUTPUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -990,7 +990,7 @@ def main() -> int:
     seg_index, _seg_geoms, wkb_to_eid = build_segment_index(segments)
 
     logging.info("Loading GTFS stops …")
-    stops = load_gtfs_stops(GTFS_DIR, TARGET_CRS)
+    stops = load_gtfs_stops(GTFS_PATH, TARGET_CRS)
     logging.info("Total unique stops: %d", len(stops))
 
     logging.info("Snapping stops (virtual connectors) …")

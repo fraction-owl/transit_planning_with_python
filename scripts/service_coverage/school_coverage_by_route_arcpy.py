@@ -3,15 +3,13 @@
 ArcPy port of ``school_coverage_by_route_gpd.py`` for environments running
 ArcGIS Pro's bundled Python (no geopandas/shapely). Like the geopandas
 version, it is an intermediate ("prep") script: it turns a point layer of
-schools into a single, route-keyed feature table that the modeling pipeline
-(``scripts/modeling/prep_features_public.py`` → ``monthly_ridership_model.py``)
-can join onto the ridership anchor by ``route_id``.
+schools into a single, route-keyed feature table that can be joined to
+route-level ridership by ``route_id``.
 
 It buffers each route's stops (a simple fixed-radius catchment is intentional
 for now) and, for every route, counts the schools whose point falls inside the
 catchment and sums their enrollment. The result is one row per route_id with
-``schools_served`` and ``enrollment_served`` — the exact columns the
-orchestrator registry already describes for ``school_coverage_by_route.csv``.
+``schools_served`` and ``enrollment_served``.
 
 Inputs
 ------
@@ -70,7 +68,7 @@ import pandas as pd
 # === BEGIN CONFIG ===
 
 # Top-level directories
-GTFS_DIR = Path(r"Path\To\Your\GTFS_Data")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"Path\To\Your\GTFS_Data")  # GTFS feed folder or .zip
 SCHOOLS_PATH = Path(r"Path\To\Your\Schools_Data")  # school point file, or a folder of them
 OUTPUT_DIR = Path(r"Path\To\Your\Output_Folder")  # where the rollup CSV is written
 
@@ -108,7 +106,7 @@ ROUTE_FILTER: List[str] = []
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 
-# Output filename — matches the orchestrator registry's school_coverage_by_route.csv.
+# Output filename.
 OUTPUT_CSV_NAME = "school_coverage_by_route.csv"
 
 # Projected spatial reference (WKID) used for buffering and the point-in-polygon
@@ -720,12 +718,12 @@ def main() -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     if (
-        GTFS_DIR == Path(r"Path\To\Your\GTFS_Data")
+        GTFS_PATH == Path(r"Path\To\Your\GTFS_Data")
         or SCHOOLS_PATH == Path(r"Path\To\Your\Schools_Data")
         or OUTPUT_DIR == Path(r"Path\To\Your\Output_Folder")
     ):
         logging.warning(
-            "GTFS_DIR, SCHOOLS_PATH, and/or OUTPUT_DIR are still set to their default "
+            "GTFS_PATH, SCHOOLS_PATH, and/or OUTPUT_DIR are still set to their default "
             "placeholder paths. Update the CONFIGURATION section before running."
         )
         return 2
@@ -733,8 +731,8 @@ def main() -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     target_sr = arcpy.SpatialReference(PROJECTED_CRS_WKID)
 
-    logging.info("Loading GTFS from %s", GTFS_DIR)
-    tables = _load_gtfs_tables(GTFS_DIR, need_shapes=USE_SHAPE_BUFFER)
+    logging.info("Loading GTFS from %s", GTFS_PATH)
+    tables = _load_gtfs_tables(GTFS_PATH, need_shapes=USE_SHAPE_BUFFER)
 
     logging.info("Building route catchments (use_shape_buffer=%s)", USE_SHAPE_BUFFER)
     route_buffers = _prepare_route_buffers(

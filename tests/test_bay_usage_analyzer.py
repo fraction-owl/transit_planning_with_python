@@ -722,7 +722,7 @@ def test_step2_end_to_end_on_step1_output(tmp_path: Path, monkeypatch: pytest.Mo
     shutil.copytree(Path(__file__).parent / "fixtures" / "gtfs_basic", fixture)
     (fixture / "frequencies.txt").unlink()
     step1_out = tmp_path / "step1"
-    monkeypatch.setattr(step1, "GTFS_FOLDER_PATH", str(fixture))
+    monkeypatch.setattr(step1, "GTFS_PATH", str(fixture))
     monkeypatch.setattr(step1, "BLOCK_OUTPUT_FOLDER", str(step1_out))
     monkeypatch.setattr(step1, "CALENDAR_SERVICE_IDS", ["WKDY"])
     monkeypatch.setattr(step1, "WRITE_PER_BLOCK_FILES", False)
@@ -814,7 +814,7 @@ def test_step2_discloses_estimated_times_and_trip_only_blocks(
     for name, text in tables.items():
         (feed / f"{name}.txt").write_text(text, encoding="utf-8")
     settings = {
-        "GTFS_FOLDER_PATH": str(feed),
+        "GTFS_PATH": str(feed),
         "BLOCK_OUTPUT_FOLDER": str(tmp_path / "step1"),
         "SCENARIO_NAME": "",
         "CALENDAR_SERVICE_IDS": ["WKDY"],

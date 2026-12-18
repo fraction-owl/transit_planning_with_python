@@ -50,7 +50,7 @@ def _blocks(gtfs: Path, tods: Path, out: Path) -> pd.DataFrame:
 
 def _workbooks(gtfs: Path, tods: Path, out: Path) -> tuple[int, dict[str, pd.DataFrame]]:
     with (
-        patch.object(pbs, "GTFS_FOLDER_PATH", str(gtfs)),
+        patch.object(pbs, "GTFS_PATH", str(gtfs)),
         patch.object(pbs, "BASE_OUTPUT_PATH", str(out)),
         patch.object(pbs, "TODS_PATH", str(tods)),
         patch.object(pbs, "FILTER_ROUTE_SHORT_NAMES", []),

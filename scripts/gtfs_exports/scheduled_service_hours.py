@@ -46,6 +46,9 @@ Outputs
 - ``service_hours.xlsx``: the same period totals as Excel formulas, traceable
   through Calendar, Services and Blocks sheets to each trip's start and end time,
   with a layover-as-revenue switch, so totals can be checked and adjusted by hand.
+- When the runner supplies operating_routes, operating_non_revenue_by_date.csv
+  lists the recorded movements of those isolated internal blocks. Report time
+  and pay are separate from this vehicle schedule.
 - A run-log sidecar capturing the verbatim CONFIGURATION block.
 
 Typical usage
@@ -192,6 +195,7 @@ class Config:
     holiday_service_day_type: str = HOLIDAY_SERVICE_DAY_TYPE
     layover_in_revenue_hours: bool = LAYOVER_IN_REVENUE_HOURS
     tods_movements_complete: bool = TODS_MOVEMENTS_COMPLETE
+    operating_routes: List[str] = field(default_factory=list)
 
 
 # =============================================================================
@@ -961,7 +965,7 @@ def block_hours(movements: pd.DataFrame, places: Mapping[str, tuple[str, str]]) 
             "nonrevenue_trips": len(legs) - len(revenue),
             "start": _clock(min(leg["start"] for leg in legs)),
             "end": _clock(max(leg["end"] for leg in legs)),
-            "has_tods": len(legs) > len(revenue),
+            "has_tods": any(leg.get("tods_trip_type", "") for leg in legs),
             "overlaps": overlaps,
             "location_jumps": jumps,
         }
@@ -1912,6 +1916,40 @@ def write_run_log(output_dir: Path, summary_lines: List[str]) -> bool:
 # =============================================================================
 
 
+def classify_operating_work(movements: pd.DataFrame, routes: Sequence[str]) -> pd.DataFrame:
+    """Keep internal GTFS work out of revenue counts and report its recorded legs.
+
+    Only isolated operating blocks are supported. Preserve the supplement's
+    categories and leave all system totals subject to the completeness gate.
+    """
+    internal = movements["route_id"].isin(routes) & (movements["category"] == "revenue")
+    keys = ["service_set", "block_id"]
+    ids = movements.loc[internal, keys].drop_duplicates()
+    if ids["block_id"].eq("").any():
+        raise ValueError("Operating work needs populated block IDs.")
+    movements.loc[internal, "category"] = "other_nonrevenue"
+    work = movements.merge(ids, on=keys, how="inner", validate="many_to_one")
+    if work["category"].eq("revenue").any():
+        raise ValueError("Review shared operating and passenger blocks before counting hours.")
+    work = work.sort_values([*keys, "start", "end"])
+    previous = work.groupby(keys)["end"].shift()
+    if (previous.notna() & previous.ne(work["start"])).any():
+        raise ValueError("Review gaps or overlaps on internal work before assigning time.")
+    return work
+
+
+def write_operating_work(work: pd.DataFrame, calendar: pd.DataFrame, output_dir: Path) -> None:
+    """Write the known scheduled legs by date without imputing pay or missing time."""
+    columns = ["service_set", "service_id", "block_id", "trip_id", "route_id", "category"]
+    detail = work[columns].copy()
+    detail["start_time"] = work["start"].map(_clock)
+    detail["end_time"] = work["end"].map(_clock)
+    detail["recorded_minutes"] = (work["end"] - work["start"]) / 60
+    dates = calendar[["period", "date", "service_set"]]
+    daily = dates.merge(detail, on="service_set", how="inner")
+    daily.to_csv(output_dir / "operating_non_revenue_by_date.csv", index=False)
+
+
 def run(cfg: Config) -> dict[str, pd.DataFrame]:
     """Compute every table and write the CSVs and run log.
 
@@ -1958,8 +1996,13 @@ def run(cfg: Config) -> dict[str, pd.DataFrame]:
     if idle:
         logging.warning("Service(s) with trips that never run, left out: %s", ", ".join(idle))
     movements = expand_by_service_set(schedule.movements, sets)
+    operating = None
+    if cfg.operating_routes:
+        operating = classify_operating_work(movements, cfg.operating_routes)
     blocks = block_hours(movements, schedule.stop_places)
     known = movement_coverage_confirmed(blocks, schedule.tods_supplied, cfg.tods_movements_complete)
+    if cfg.operating_routes and cfg.tods_movements_complete and not blocks["has_tods"].all():
+        raise ValueError("Cannot confirm complete movements with missing service blocks.")
     services = service_hours(blocks)
     set_day_types: dict[str, set[str]] = {}
     for service_set, day_type in zip(days["service_set"], days["day_type"]):
@@ -1979,6 +2022,8 @@ def run(cfg: Config) -> dict[str, pd.DataFrame]:
         tables[key] = table
 
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
+    if operating is not None:
+        write_operating_work(operating, calendar, cfg.output_dir)
     for key, filename in (
         ("block", BLOCK_FILENAME),
         ("service", SERVICE_FILENAME),

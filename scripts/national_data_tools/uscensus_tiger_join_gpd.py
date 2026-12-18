@@ -127,7 +127,8 @@ FIPS_TO_FILTER: List[str] = [
 ]
 
 #: Optional text file of county FIPS codes, one per line, used instead of
-#: FIPS_TO_FILTER when set. See sample_data/county_fips_example.txt.
+#: FIPS_TO_FILTER when set. See planning_settings_example/county_fips.txt;
+#: run_planning_tools.py --init writes an editable copy to planning_settings/.
 FIPS_FILE: str | Path | None = None  # e.g. r"C:\Data\county_fips.txt"
 
 # ---- Outputs ----------------------------------------------------------------
@@ -372,8 +373,8 @@ def _dedupe_extracted_zip_members(paths: Sequence[str]) -> list[str]:
     """Drop loose '*-Data.csv' files that duplicate a '-Data.csv' member of a ZIP.
 
     ``_read_csv_any`` reads a Census ZIP's '-Data.csv' member directly, so when
-    the same archive has also been unzipped in place — which the feature-prep
-    orchestrator does by default, and a human may do manually — the scanned root
+    the same archive has also been unzipped in place — as a person or a calling
+    script may do — the scanned root
     holds both the ``*.zip`` and the extracted ``*-Data.csv``. Bucketing both
     would concatenate the identical table twice (duplicate GEO_ID rows). A loose
     CSV is treated as redundant only when its base name matches a member of a ZIP
@@ -1555,9 +1556,21 @@ def _read_shapefile(path: str) -> GeoDataFrame:
     return gdf
 
 
-def merge_shapefiles(shp_paths: Sequence[str]) -> GeoDataFrame:
-    """Load and concatenate multiple shapefiles. All inputs must share a CRS."""
-    gdfs: list[GeoDataFrame] = [_read_shapefile(p) for p in shp_paths]
+def merge_shapefiles(shp_paths: Sequence[str], *, fips_values: Sequence[str] = ()) -> GeoDataFrame:
+    """Keep only selected rows from each file before concatenating compatible layers."""
+    logging.info("Selected county FIPS: %s", ", ".join(fips_values) or "all supplied counties")
+    gdfs: list[GeoDataFrame] = []
+    for path in shp_paths:
+        layer = _read_shapefile(path)
+        if fips_values:
+            ensure_fips_column(layer)
+            layer = layer.loc[layer["FIPS"].isin(fips_values)].copy()
+            logging.info("%s: retained %d blocks before merge", path, len(layer))
+            if layer.empty:
+                continue
+        gdfs.append(layer)
+    if not gdfs:
+        raise ValueError("No TIGER blocks matched the selected county FIPS codes.")
 
     crs_set = {str(gdf.crs) for gdf in gdfs}
     if len(crs_set) != 1:
@@ -2061,7 +2074,7 @@ def _skip_placeholder_output(path: str | None, placeholder: str, flag: str) -> s
 
     The two intermediate artifacts are optional, so leaving their path un-edited
     must not abort the whole run -- only the required input/output paths do that.
-    This is exactly the case the prep_features_public orchestrator hits: it wires
+    This is the case when a caller passes
     ``--input-csv-dir``/``--input-shp-dir``/``--output`` but not the
     intermediates, so they fall back to the placeholder constants.
 
@@ -2194,8 +2207,8 @@ def run(
     )
 
     # Optional intermediates left at their placeholder mean "don't write them",
-    # not "abort": coerce to blank so a run wired with only --output (the
-    # orchestrator's pattern) proceeds instead of bailing with "No processing".
+    # not "abort": coerce to blank so a run wired with only --output proceeds
+    # instead of bailing with "No processing".
     intermediate_combined_csv = _skip_placeholder_output(
         intermediate_combined_csv, _DEFAULT_INTERMEDIATE_COMBINED_CSV, "--intermediate-csv"
     )
@@ -2253,9 +2266,8 @@ def run(
         # -------- Stage 2: TIGER merge + FIPS filter --------
         logging.info("Stage 2/3: discovering & merging TIGER shapefiles under %s", input_shp_dir)
         shp_paths = discover_tiger_datasets(input_shp_dir, tiger_input_glob, prefer="shp")
-        blocks_gdf = merge_shapefiles(shp_paths)
+        blocks_gdf = merge_shapefiles(shp_paths, fips_values=fips_to_filter)
         ensure_fips_column(blocks_gdf)
-        blocks_gdf = filter_by_fips(blocks_gdf, fips_to_filter)
 
         if not _is_blank(intermediate_merged_shp):
             write_geo(blocks_gdf, intermediate_merged_shp)
@@ -2363,7 +2375,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=FIPS_FILE,
         help=(
             "Text file of county FIPS codes, one per line, used instead of --fips "
-            "(see sample_data/county_fips_example.txt)."
+            "(see planning_settings_example/county_fips.txt)."
         ),
     )
     parser.add_argument(

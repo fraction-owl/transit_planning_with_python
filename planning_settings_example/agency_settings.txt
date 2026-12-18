@@ -1,0 +1,7 @@
+# stop_key = stop_code or stop_id. Use a projected EPSG in feet.
+# route_key = auto, route_id or route_short_name sets how route lists are read.
+agency = Mock DC Transit
+timezone = America/New_York
+projected_epsg = 2248
+stop_key = stop_code
+route_key = auto

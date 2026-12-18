@@ -1,8 +1,7 @@
-"""Compute route-level GTFS supply & competition features (PART A feature generator).
+"""Compute route-level GTFS supply & competition features.
 
-This is a feature-generation script for the cross-sectional route boardings model
-(engine 1). It reads a GTFS feed directly (haversine distances; GeoPandas only for the
-CBD layer) and emits one row per route for ``route_performance_model.py`` (PART B).
+It reads a GTFS feed directly (haversine distances; GeoPandas only for the CBD layer)
+and emits one row per route.
 
 Features produced (one row per route, keyed on ``route_id`` = GTFS route_short_name):
 
@@ -45,7 +44,7 @@ Outputs:
     with the verbatim config block, feed SHA-256, and the analysis date actually selected.
 
 Typical usage:
-    Update the paths in CONFIGURATION (or pass ``--gtfs-dir`` / ``--output-dir`` /
+    Update the paths in CONFIGURATION (or pass ``--gtfs-path`` / ``--output-dir`` /
     ``--analysis-weekday`` / ``--cbd-path``) and run from a shell or a Jupyter notebook.
 """
 
@@ -78,15 +77,14 @@ CONFIG_END_MARKER: Final[str] = "# === END CONFIG ==="
 # =============================================================================
 # === BEGIN CONFIG ===
 
-# Root folder for this run's inputs. Standalone, point it at the analysis
-# request's input folder; under the orchestrator, this is the directory
-# prep_features_public drops the feed/data into. Phase-2 inputs (WMATA feed, Metro
+# Root folder for this run's inputs. Point it at the analysis request's input
+# folder. Phase-2 inputs (WMATA feed, Metro
 # shapefile, service-type file) live here as siblings of the GTFS feed.
 INPUT_DIR: Final[Path] = Path(r"Path\To\Your\Input_Folder")  # <<< EDIT ME
 
 # GTFS feed folder or .zip. Resolved under INPUT_DIR by default; repoint to an absolute
 # path (e.g. the shared G:\ data drive) if the feed isn't copied per request.
-GTFS_DIR: Final[Path] = INPUT_DIR / "your_gtfs_name"  # <<< EDIT ME
+GTFS_PATH: Final[Path] = INPUT_DIR / "your_gtfs_name"  # <<< EDIT ME
 
 # Weekday to characterize (monday..friday). The script picks the date with the
 # most active weekday service_ids so a holiday-skewed date isn't used, then
@@ -99,12 +97,12 @@ ANALYSIS_WEEKDAY: Final[str] = "tuesday"  # <<< EDIT ME
 # on any schedule; otherwise 0). Leave as None to skip the column.
 CBD_PATH: Final[Optional[Path]] = None
 
-# Where the feature CSV and run log are written (the bundle dir PART B reads).
+# Where the feature CSV and run log are written.
 OUTPUT_DIR: Final[Path] = Path(r"Path\To\Your\prepped_features")  # <<< EDIT ME
 OUTPUT_CSV_NAME: Final[str] = "gtfs_route_features.csv"
 
-# Name of the join-key column written to the output. The NTD anchor in PART B
-# keys on "route_id" whose values are public route numbers (e.g. 101), which is
+# Name of the join-key column written to the output. NTD ridership tables
+# key on "route_id" whose values are public route numbers (e.g. 101), which is
 # GTFS route_short_name — so we surface route_short_name under this name.
 ROUTE_KEY_OUT: Final[str] = "route_id"
 
@@ -127,8 +125,7 @@ LOG_LEVEL: int = logging.INFO
 def _canonical_key(series: pd.Series) -> pd.Series:
     """Normalize a join-key column so this output matches the NTD anchor reliably.
 
-    Kept BYTE-IDENTICAL to the copy in route_performance_model.py / prep_features_public.py:
-    collapse to a trimmed, upper-cased, space-free string and strip a single
+    Collapse to a trimmed, upper-cased, space-free string and strip a single
     trailing ``.0`` — the same folding as ntd_anchor_builder's normalise_route,
     so an anchor keyed ``RT5`` matches this output keyed ``"Rt 5"``.
     """
@@ -1032,7 +1029,7 @@ def write_run_log(
     feed_files: dict[str, str],
     analysis_date: dt.date,
     n_routes: int,
-    gtfs_dir: Path = GTFS_DIR,
+    gtfs_dir: Path = GTFS_PATH,
     analysis_weekday: str = ANALYSIS_WEEKDAY,
     cbd_path: Optional[Path] = CBD_PATH,
 ) -> None:
@@ -1042,7 +1039,7 @@ def write_run_log(
     cbd_line = f"{cbd_path}  sha256={_sha256_file(cbd_path)}" if cbd_path else "(none)"
     lines = [
         "=" * 72,
-        "GTFS ROUTE FEATURE EXTRACTION RUN LOG (PART A)",
+        "GTFS ROUTE FEATURE EXTRACTION RUN LOG",
         "=" * 72,
         f"Run timestamp:   {dt.datetime.now().isoformat(timespec='seconds')}",
         f"GTFS feed:       {gtfs_dir}",
@@ -1079,8 +1076,8 @@ def run(
     """Build the route-level GTFS feature table and write it to ``output_dir``.
 
     Unset args fall back to the config block at the top of this file, so both
-    ``m.GTFS_DIR = ...; m.run()`` after a plain import and the orchestrator's
-    ``--gtfs-dir/--output-dir`` invocation work from the same body.
+    ``m.GTFS_PATH = ...; m.run()`` after a plain import and a
+    ``--gtfs-path/--output-dir`` command-line invocation work from the same body.
     """
     logging.basicConfig(
         level=LOG_LEVEL,
@@ -1088,13 +1085,13 @@ def run(
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    gtfs_dir = GTFS_DIR if gtfs_dir is None else Path(gtfs_dir)
+    gtfs_dir = GTFS_PATH if gtfs_dir is None else Path(gtfs_dir)
     output_dir = OUTPUT_DIR if output_dir is None else Path(output_dir)
     analysis_weekday = ANALYSIS_WEEKDAY if analysis_weekday is None else analysis_weekday
     cbd_path = CBD_PATH if cbd_path is None else Path(cbd_path)
 
     if "Path\\To\\Your" in str(gtfs_dir) or "Path\\To\\Your" in str(output_dir):
-        logging.warning("Set GTFS_DIR and OUTPUT_DIR (marked '# <<< EDIT ME') before running.")
+        logging.warning("Set GTFS_PATH and OUTPUT_DIR (marked '# <<< EDIT ME') before running.")
         return None
 
     # Read the CBD layer first so a bad path or layer fails before the slow GTFS work.
@@ -1137,7 +1134,7 @@ def run(
     if templates:
         # Each frequencies.txt row repeats a template trip; counting the template
         # once would understate trips, revenue hours and miles, so stop rather
-        # than write misleading model inputs.
+        # than write misleading features.
         listed = ", ".join(templates[:5]) + (", ..." if len(templates) > 5 else "")
         raise ValueError(
             f"{len(templates)} selected trip(s) ({listed}) are frequency-based trips in "
@@ -1288,13 +1285,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Compute route-level GTFS supply & competition features (Part A feature "
-            "generator). Defaults come from the CONFIGURATION block at the top of this file."
+            "Compute route-level GTFS supply & competition features. "
+            "Defaults come from the CONFIGURATION block at the top of this file."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
-        "--gtfs-dir", type=Path, default=GTFS_DIR, help="Path to the GTFS feed folder or .zip."
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        type=Path,
+        default=GTFS_PATH,
+        help="Path to the GTFS feed folder or .zip.",
     )
     parser.add_argument(
         "--output-dir",
@@ -1338,14 +1340,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    if "Path\\To\\Your" in str(args.gtfs_dir) or "Path\\To\\Your" in str(args.output_dir):
+    if "Path\\To\\Your" in str(args.gtfs_path) or "Path\\To\\Your" in str(args.output_dir):
         logging.warning(
-            "GTFS_DIR and/or OUTPUT_DIR are still placeholders. Update the CONFIGURATION "
-            "block or pass --gtfs-dir/--output-dir before running."
+            "GTFS_PATH and/or OUTPUT_DIR are still placeholders. Update the CONFIGURATION "
+            "block or pass --gtfs-path/--output-dir before running."
         )
         return 2
     run(
-        gtfs_dir=args.gtfs_dir,
+        gtfs_dir=args.gtfs_path,
         output_dir=args.output_dir,
         analysis_weekday=args.analysis_weekday,
         cbd_path=args.cbd_path,

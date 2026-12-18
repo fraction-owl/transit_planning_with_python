@@ -247,7 +247,7 @@ def test_run_analysis_applies_stop_whitelist_file(
     out_dir = tmp_path / "out"
     args = argparse.Namespace(
         work_dir=str(tmp_path),
-        gtfs_input="gtfs",
+        gtfs_path="gtfs",
         excel_file=excel,
         districts_fc="districts.shp",
         district_field="DISTRICT",
@@ -285,6 +285,25 @@ def test_per_stop_values_are_not_rounded(mod: types.ModuleType, tmp_path: Path) 
     df = pd.DataFrame(_ridership(["1"], [1.24], [1.24]))
     vals = mod.load_stop_ridership(_excel(tmp_path, df))["1"]
     assert vals["total"] == pytest.approx(vals["boardings"] + vals["alightings"])
+
+
+def test_zero_ridership_stops_in_a_district_do_not_raise(mod: types.ModuleType) -> None:
+    # Stops with no recorded activity (common in a whitelist of stops proposed
+    # for removal) still joined to a district: not a join-key mismatch.
+    zero = {"boardings": 0.0, "alightings": 0.0, "total": 0.0}
+    district_df, alloc_df, diag = mod.allocate_ridership_to_districts(
+        {"1": {"A"}}, {"1": zero}, {"1"}
+    )
+    assert district_df.set_index("district").loc["A", "boardings"] == 0.0
+    assert district_df["pct_boardings"].tolist() == [0.0]
+    assert alloc_df["stop_key"].tolist() == ["1"]
+    assert diag["matched"]["boardings"] == 0.0
+
+
+def test_no_stop_in_any_district_still_fails_loud(mod: types.ModuleType) -> None:
+    ridership = {"1": {"boardings": 5.0, "alightings": 0.0, "total": 5.0}}
+    with pytest.raises(ValueError, match="join-key mismatch"):
+        mod.allocate_ridership_to_districts({}, ridership, set())
 
 
 def test_split_district_totals_reconcile(mod: types.ModuleType) -> None:
@@ -401,7 +420,7 @@ def test_failed_run_log_removes_workbook(
     monkeypatch.setattr(mod, "write_run_log", lambda *a, **k: False)
     args = argparse.Namespace(
         work_dir=str(tmp_path),
-        gtfs_input="gtfs",
+        gtfs_path="gtfs",
         excel_file="ridership.xlsx",
         districts_fc="districts.shp",
         district_field="DISTRICT",

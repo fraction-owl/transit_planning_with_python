@@ -450,7 +450,7 @@ def test_main_runs_with_only_required_gtfs_files(
         [f"{first_key},N", f"{first_key},Y"],
     )
     out_dir = tmp_path / "out"
-    monkeypatch.setattr(target, "GTFS_DIR", gtfs_dir)
+    monkeypatch.setattr(target, "GTFS_PATH", gtfs_dir)
     monkeypatch.setattr(target, "USE_STOP_CODE", use_stop_code)
     monkeypatch.setattr(target, "IMPROVEMENTS_CSV", csv_path)
     monkeypatch.setattr(target, "IMPROVEMENTS_JOIN_FIELD", join_field)

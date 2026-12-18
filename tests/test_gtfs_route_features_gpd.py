@@ -296,7 +296,7 @@ def test_no_collision_passes_new_columns_through() -> None:
 
 def test_main_end_to_end_on_gtfs_basic(tmp_path: Path) -> None:
     feed = _gtfs_basic_without_frequencies(tmp_path)
-    assert main(["--gtfs-dir", str(feed), "--output-dir", str(tmp_path)]) == 0
+    assert main(["--gtfs-path", str(feed), "--output-dir", str(tmp_path)]) == 0
     assert (tmp_path / "gtfs_route_features_runlog.txt").exists()
 
     features = pd.read_csv(tmp_path / "gtfs_route_features.csv").set_index("route_id")
@@ -407,7 +407,7 @@ def test_run_ignores_frequency_trips_that_are_not_selected(tmp_path: Path) -> No
 def test_main_end_to_end_stops_on_gtfs_basic_frequency_trip(tmp_path: Path) -> None:
     # gtfs_basic's T2 (a weekday R1 trip) is repeated by frequencies.txt.
     with pytest.raises(ValueError, match=r"\(T2\) are frequency-based"):
-        main(["--gtfs-dir", str(GTFS_BASIC), "--output-dir", str(tmp_path)])
+        main(["--gtfs-path", str(GTFS_BASIC), "--output-dir", str(tmp_path)])
 
 
 # ---------------------------------------------------------------------------
@@ -427,7 +427,7 @@ def test_serves_cbd_on_the_mock_dc_feed_and_cbd_fixture(tmp_path: Path) -> None:
     with zipfile.ZipFile(MOCK_GTFS_DC_ZIP) as zf:
         zf.extractall(tmp_path / "feed")
     out_dir = tmp_path / "out"
-    argv = ["--gtfs-dir", str(tmp_path / "feed" / "dc"), "--output-dir", str(out_dir)]
+    argv = ["--gtfs-path", str(tmp_path / "feed" / "dc"), "--output-dir", str(out_dir)]
 
     assert main([*argv, "--cbd-path", str(MOCK_CBD_ZIP)]) == 0
 
@@ -451,10 +451,10 @@ def test_main_reads_zipped_feed_like_extracted_folder(tmp_path: Path) -> None:
     folder_out, zip_out = tmp_path / "out_folder", tmp_path / "out_zip"
 
     assert (
-        main(["--gtfs-dir", str(tmp_path / "feed" / "dc"), "--output-dir", str(folder_out), *cbd])
+        main(["--gtfs-path", str(tmp_path / "feed" / "dc"), "--output-dir", str(folder_out), *cbd])
         == 0
     )
-    assert main(["--gtfs-dir", str(MOCK_GTFS_DC_ZIP), "--output-dir", str(zip_out), *cbd]) == 0
+    assert main(["--gtfs-path", str(MOCK_GTFS_DC_ZIP), "--output-dir", str(zip_out), *cbd]) == 0
 
     pd.testing.assert_frame_equal(
         pd.read_csv(zip_out / "gtfs_route_features.csv", dtype={"route_id": str}),
@@ -482,7 +482,7 @@ def test_serves_cbd_counts_a_stop_served_only_on_another_schedule(tmp_path: Path
     )
     cbd_path = _write_layer(cbd, tmp_path / "cbd.shp")
 
-    argv = ["--gtfs-dir", str(feed), "--output-dir", str(tmp_path / "out")]
+    argv = ["--gtfs-path", str(feed), "--output-dir", str(tmp_path / "out")]
     assert main([*argv, "--cbd-path", str(cbd_path)]) == 0
 
     features = pd.read_csv(tmp_path / "out" / "gtfs_route_features.csv").set_index("route_id")

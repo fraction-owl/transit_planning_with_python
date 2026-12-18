@@ -25,11 +25,16 @@ applying the supplements to the base feed only adds data.
 
 Each region also gets dated copies of its feed (ARCHIVE_EDITIONS), one per calendar
 year, for scripts that compare a sequence of feeds (gtfs_route_diff.py,
-gtfs_route_timeline.py, gtfs_service_change_dates.py). The DC copies are:
-    dc_2024  no Sunday service; route 30 every 20 min on weekdays; $1.75
-             local fare and no free fare (route 50H charges the local fare)
-    dc_2025  service change only: Sunday service starts and route 30 runs
-             every 15 min on weekdays; fares unchanged
+gtfs_route_timeline.py, gtfs_service_change_dates.py, gtfs_stop_diff.py,
+gtfs_linear_diff_gpd.py). The DC copies are:
+    dc_2024  no route 40; route 15 (Maryland Street Local, weekday and
+             Saturday, on a street no other route uses); no Sunday service;
+             route 10's weekday service ends at 23:00, without the late-night
+             tail; route 30 every 20 min on weekdays; $1.75 local fare and no
+             free fare (route 50H charges the local fare)
+    dc_2025  service change only: route 15 is discontinued, route 40 starts,
+             Sunday service starts, route 10's weekday late-night tail is
+             added and route 30 runs every 15 min on weekdays; fares unchanged
     dc_2026  fare change only: local fare $2.00, FREE fare added and route
              50H moved to it; identical to the single dc/ feed
 
@@ -264,7 +269,9 @@ class RouteSpec:
         short_name: Public route designator (e.g., ``"10"``).
         long_name: Public route name.
         shape_kind: Geometry archetype: ``"ns"``, ``"ew"``, ``"nwse"``,
-            ``"nesw"``, or ``"loop"``.
+            ``"nesw"``, ``"loop"``, or ``"ns_cross"`` (north-south on a cross
+            street, with its own stops). The single ``"ns"`` route's stops are
+            shared with the loop.
         stop_spacing_ft: Target spacing between stops along the shape (feet).
         avg_speed_mph: Average revenue speed for runtime computation.
         windows_by_service: Maps service_id to a list of operating windows.
@@ -383,6 +390,13 @@ class FeedEdition:
             route's Sunday windows are dropped.
         headway_overrides: ``(route short_name, service_id)`` -> headway in
             minutes, applied to every window of that route and service.
+        dropped_routes: Short names of lineup routes (``_route_specs``) that
+            this edition does not run.
+        extra_routes: Routes this edition runs that are not in the lineup,
+            written after the lineup's routes.
+        window_overrides: ``(route short_name, service_id)`` -> the windows
+            that replace that route's windows for that service, e.g. to change
+            its span. ``headway_overrides`` apply to the replacement windows.
     """
 
     year: int
@@ -390,27 +404,50 @@ class FeedEdition:
     route_fares: Dict[str, str] = field(default_factory=dict)
     sunday_service: bool = True
     headway_overrides: Dict[Tuple[str, str], int] = field(default_factory=dict)
+    dropped_routes: Tuple[str, ...] = ()
+    extra_routes: Tuple[RouteSpec, ...] = ()
+    window_overrides: Dict[Tuple[str, str], Tuple[ServiceWindow, ...]] = field(default_factory=dict)
 
 
 # The single feed written to OUTPUT_DIR/<region>/ (tests/fixtures/mock_gtfs_dc.zip).
 BASE_EDITION = FeedEdition(year=int(FEED_START_DATE[:4]))
+
+# Route 15 runs only in the 2024 copy: the 2025 service change discontinues it
+# and starts route 40. It rides cross street C2 (S Maryland St), which no other
+# route uses, so its stops and alignment are its own.
+ROUTE_15 = RouteSpec(
+    short_name="15",
+    long_name="Maryland Street Local",
+    shape_kind="ns_cross",
+    stop_spacing_ft=STOP_SPACING_LOCAL_FT,
+    avg_speed_mph=AVG_SPEED_LOCAL_MPH,
+    windows_by_service={
+        "weekday": [("06:00", "20:00", 30)],
+        "saturday": [("08:00", "18:00", 60)],
+    },
+)
 
 # Dated copies written to OUTPUT_DIR/<region>_archive/<region>_<year>/, oldest
 # first (tests/fixtures/mock_gtfs_dc_archive.zip). Consecutive copies differ in
 # either service or fares, never both, so each change can be traced to one
 # transition. Set to () to skip the archive.
 ARCHIVE_EDITIONS: Tuple[FeedEdition, ...] = (
-    # Before both changes: no Sunday service, route 30 every 20 min on weekdays,
-    # prior fares with route 50H on the local fare.
+    # Before both changes: route 15 instead of route 40, no Sunday service,
+    # route 10's weekday service ending at 23:00 (no late-night tail), route 30
+    # every 20 min on weekdays, prior fares with route 50H on the local fare.
     FeedEdition(
         year=2024,
         fares=PRIOR_FARE_ATTRIBUTES,
         route_fares={"50H": "LOCAL"},
         sunday_service=False,
         headway_overrides={("30", "weekday"): 20},
+        dropped_routes=("40",),
+        extra_routes=(ROUTE_15,),
+        window_overrides={("10", "weekday"): (("05:00", "23:00", 30),)},
     ),
-    # Service change only: Sunday service starts and route 30 goes to every
-    # 15 min on weekdays. Fares are unchanged.
+    # Service change only: route 15 is discontinued, route 40 starts, Sunday
+    # service starts, route 10's weekday late-night tail is added (a longer
+    # span) and route 30 goes to every 15 min on weekdays. Fares are unchanged.
     FeedEdition(year=2025, fares=PRIOR_FARE_ATTRIBUTES, route_fares={"50H": "LOCAL"}),
     # Fare change only: local fare $1.75 -> $2.00, FREE fare added and route 50H
     # moved to it; express fare unchanged. Service is unchanged.
@@ -425,24 +462,41 @@ def _shift_years(yyyymmdd: str, edition: FeedEdition) -> str:
 
 
 def _edition_specs(edition: FeedEdition) -> Tuple[RouteSpec, ...]:
-    """Return the route lineup with one edition's service and fare changes applied.
+    """Return the route lineup with one edition's route, service and fare changes applied.
 
     Raises:
-        ValueError: If an override names a route or route/service not in the lineup.
+        ValueError: If the edition drops a route not in the lineup, adds one already
+            in it, or overrides a route or route/service it does not run.
     """
     base_specs = _route_specs()
-    windows_known = {(s.short_name, sid) for s in base_specs for sid in s.windows_by_service}
-    unknown = sorted(set(edition.route_fares) - {s.short_name for s in base_specs})
-    unknown += [f"{r}/{sid}" for r, sid in sorted(set(edition.headway_overrides) - windows_known)]
+    base_names = [s.short_name for s in base_specs]
+    extra_names = [s.short_name for s in edition.extra_routes]
+    problems = [f"drops unknown route {r}" for r in edition.dropped_routes if r not in base_names]
+    problems += [
+        f"adds route {r} twice or already in the lineup"
+        for r in sorted(set(extra_names))
+        if r in base_names or extra_names.count(r) > 1
+    ]
+    if problems:
+        raise ValueError(f"FeedEdition {edition.year} {'; '.join(problems)}")
+
+    lineup = [s for s in base_specs if s.short_name not in edition.dropped_routes]
+    lineup += edition.extra_routes
+    windows_known = {(s.short_name, sid) for s in lineup for sid in s.windows_by_service}
+    unknown = sorted(set(edition.route_fares) - {s.short_name for s in lineup})
+    overridden = set(edition.headway_overrides) | set(edition.window_overrides)
+    unknown += [f"{r}/{sid}" for r, sid in sorted(overridden - windows_known)]
     if unknown:
         raise ValueError(f"FeedEdition {edition.year} names unknown routes or services: {unknown}")
 
     specs: List[RouteSpec] = []
-    for spec in base_specs:
+    for spec in lineup:
         windows = {
             sid: [
                 (start, end, edition.headway_overrides.get((spec.short_name, sid), headway))
-                for start, end, headway in wins
+                for start, end, headway in edition.window_overrides.get(
+                    (spec.short_name, sid), wins
+                )
             ]
             for sid, wins in spec.windows_by_service.items()
             if edition.sunday_service or sid != "sunday"
@@ -836,6 +890,7 @@ def _headsign_for(spec: RouteSpec, direction_id: int) -> str:
     """Return a simple, generic trip headsign per archetype and direction."""
     mapping = {
         "ns": ("Northbound", "Southbound"),
+        "ns_cross": ("Northbound", "Southbound"),
         "ew": ("Eastbound", "Westbound"),
         "nwse": ("Southeast", "Northwest"),
         "nesw": ("Southwest", "Northeast"),

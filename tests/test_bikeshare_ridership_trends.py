@@ -73,9 +73,9 @@ def test_load_trips_from_directory(tmp_path: Path, trips: pd.DataFrame) -> None:
 
 
 def test_load_trips_from_nested_directories(tmp_path: Path, trips: pd.DataFrame) -> None:
-    # The prep_features_public.py orchestrator unzips each monthly archive into its own
-    # subfolder, so the CSVs land one level below the directory handed to
-    # load_trips. Confirm the directory loader recurses into those subfolders.
+    # Unzipping each monthly archive into its own subfolder leaves the CSVs
+    # one level below the directory handed to load_trips. Confirm the
+    # directory loader recurses into those subfolders.
     cols = [c for c in trips.columns if c not in ("month", "source_file")]
     months = ["2024-05", "2024-06"]
     for month in months:

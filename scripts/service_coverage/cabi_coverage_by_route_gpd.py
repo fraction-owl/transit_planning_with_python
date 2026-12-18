@@ -3,17 +3,14 @@
 This is an intermediate ("prep") script in the same spirit as
 ``school_coverage_by_route_gpd.py`` and ``points_of_interest_coverage_gpd.py``:
 it turns the bikeshare station point layer into a single, route-keyed feature
-table that the modeling pipeline (``scripts/modeling/prep_features_public.py``
-→ ``monthly_ridership_model.py``) can join onto the ridership anchor by
-``route_id``.
+table that can be joined to route-level ridership by ``route_id``.
 
 It buffers each route's stops (a simple fixed-radius catchment is intentional
 for now) and, for every route, counts the bikeshare stations whose point falls
 inside the catchment and sums their average daily ridership by day type. The
 result is one row per route_id with ``cabi_stations_served``,
 ``cabi_weekday_riders_served``, ``cabi_saturday_riders_served``, and
-``cabi_sunday_riders_served`` — the columns the orchestrator registry
-describes for ``cabi_coverage_by_route.csv``.
+``cabi_sunday_riders_served``.
 
 Inputs
 ------
@@ -40,7 +37,7 @@ Outputs
 Typical usage
 -------------
 Update the paths in the CONFIGURATION section (or pass the matching CLI flags,
-e.g. ``--gtfs-dir``, ``--stations-path``, ``--ridership-csv``, ``--output-dir``)
+e.g. ``--gtfs-path``, ``--stations-path``, ``--ridership-csv``, ``--output-dir``)
 and run from a shell or a Jupyter notebook.
 
 Assumptions
@@ -80,7 +77,7 @@ from shapely.ops import unary_union
 # === BEGIN CONFIG ===
 
 # Top-level directories
-GTFS_DIR = Path(r"data/gtfs")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"data/gtfs")  # GTFS feed folder or .zip
 # A station file may also be a .zip holding the shapefile.
 STATIONS_PATH = Path(r"data/gbfs")  # station point file, or a folder holding one
 RIDERSHIP_CSV = Path(r"data/station_daytype_ridership.csv")  # day-type averages
@@ -115,7 +112,7 @@ ROUTE_FILTER: list[str] = []
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 
-# Output filename — matches the orchestrator registry's cabi_coverage_by_route.csv.
+# Output filename.
 OUTPUT_CSV_NAME = "cabi_coverage_by_route.csv"
 
 # Projected CRS used for buffering and the spatial join.
@@ -655,13 +652,13 @@ def run(
 ) -> pd.DataFrame:
     """Build the route-level bikeshare coverage rollup and write it to CSV.
 
-    Unset args fall back to the CONFIGURATION block, so ``m.GTFS_DIR = ...;
+    Unset args fall back to the CONFIGURATION block, so ``m.GTFS_PATH = ...;
     m.run()`` works after a plain import.
 
     Returns:
         The summary DataFrame that was written to disk.
     """
-    gtfs_dir = Path(GTFS_DIR if gtfs_dir is None else gtfs_dir)
+    gtfs_dir = Path(GTFS_PATH if gtfs_dir is None else gtfs_dir)
     stations_path = Path(STATIONS_PATH if stations_path is None else stations_path)
     ridership_csv = Path(RIDERSHIP_CSV if ridership_csv is None else ridership_csv)
     output_dir = Path(OUTPUT_DIR if output_dir is None else output_dir)
@@ -754,7 +751,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--gtfs-dir", type=Path, default=GTFS_DIR, help="GTFS feed folder or .zip.")
+    parser.add_argument(
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        type=Path,
+        default=GTFS_PATH,
+        help="GTFS feed folder or .zip.",
+    )
     parser.add_argument(
         "--stations-path",
         type=Path,
@@ -812,7 +816,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 # was customized nowhere. Comparing args against the live CONFIG constants
 # instead would always match whenever a flag is omitted (argparse defaults to
 # those constants), wrongly blocking the edit-CONFIG-then-run workflow.
-_PLACEHOLDER_GTFS_DIR = Path(r"data/gtfs")
+_PLACEHOLDER_GTFS_PATH = Path(r"data/gtfs")
 _PLACEHOLDER_STATIONS_PATH = Path(r"data/gbfs")
 _PLACEHOLDER_RIDERSHIP_CSV = Path(r"data/station_daytype_ridership.csv")
 
@@ -833,7 +837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     unset = [
         (name, flag)
         for name, flag, arg_value, config_value, placeholder in (
-            ("GTFS_DIR", "--gtfs-dir", args.gtfs_dir, GTFS_DIR, _PLACEHOLDER_GTFS_DIR),
+            ("GTFS_PATH", "--gtfs-path", args.gtfs_path, GTFS_PATH, _PLACEHOLDER_GTFS_PATH),
             (
                 "STATIONS_PATH",
                 "--stations-path",
@@ -860,7 +864,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     run(
-        gtfs_dir=args.gtfs_dir,
+        gtfs_dir=args.gtfs_path,
         stations_path=args.stations_path,
         ridership_csv=args.ridership_csv,
         output_dir=args.output_dir,

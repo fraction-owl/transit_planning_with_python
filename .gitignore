@@ -18,3 +18,9 @@ htmlcov/
 .coverage
 *.cover
 logs/
+
+# Planning runner: local settings folders and run outputs.
+# planning_settings_example/ is the tracked copy of what --init writes.
+/planning_settings*/
+!/planning_settings_example/
+/planning_runs/

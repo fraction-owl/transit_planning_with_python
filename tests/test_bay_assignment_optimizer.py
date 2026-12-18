@@ -196,7 +196,7 @@ def test_occupancy_matches_step1_export(
     _, _, _, standards = study(cfg)
     out = tmp_path / "step1"
     settings = {
-        "GTFS_FOLDER_PATH": str(gtfs),
+        "GTFS_PATH": str(gtfs),
         "BLOCK_OUTPUT_FOLDER": str(out),
         "SCENARIO_NAME": "",
         "CALENDAR_SERVICE_IDS": ["WKDY"],

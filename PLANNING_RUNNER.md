@@ -1,0 +1,228 @@
+# Planning batch runner
+
+`run_planning_tools.py` sits at the repository root, beside the `scripts` and `sample_data` folders. `planning_settings_example/` shows the settings files that `--init` writes. `--init` creates your own copy in `planning_settings/`. That includes the county list for [raw Census preparation](#prepare-census-data-for-coverage). Git ignores `planning_settings/`, any other `planning_settings*` folder and `planning_runs/`, so local paths, results and agency-specific edits stay out of commits.
+
+## First run
+
+From the repository root, try the non-GIS reports on the repository's Mock DC Transit data.
+
+```shell
+python run_planning_tools.py --sample
+```
+
+For agency data, set `gtfs` in `planning_settings/input_paths.txt` to a ZIP or an extracted feed folder. Use plain paths, including UNC paths. Relative data paths resolve from the settings directory. Optional paths can stay blank. Use the Python environment that normally runs the repository scripts.
+
+```shell
+python run_planning_tools.py --init
+python run_planning_tools.py --validate-only
+python run_planning_tools.py
+```
+
+Initialization creates missing files without changing existing ones. Check the newest `planning_runs/run_*/run_summary.csv`. Validation writes a plan and settings snapshot. When selected, archive checks and raw CLEVER conversion run during validation so the runner can inspect the inputs. Each execution uses a new folder. For a quick review including the 1,000-foot spacing check, run the following.
+
+```shell
+python run_planning_tools.py --only calendar,headways,interlining,hours,spacing
+```
+
+In Jupyter, start from the repository root or add it to your Python path.
+
+```python
+from run_planning_tools import main
+
+main(["--sample"])
+main(["--validate-only"])
+# After reviewing the preflight, run the configured profiles.
+main([])
+```
+
+For a second project, use `--settings-dir planning_settings_summer --init`, edit the new files and pass that same settings directory on future calls. A relative settings directory resolves against `--repo-dir`. An explicit `--output-dir` resolves against the working directory.
+
+## Run from one notebook cell
+
+After creating the settings folder, paste the entire contents of `run_planning_tools.py` into one Jupyter cell. Set `PROJECT_FOLDER` to the repository root if your notebook starts elsewhere. Keep the scripts and settings on disk. The cell ignores kernel flags, shows up to six warning lines per job, and leaves `run_folder`, `run_summary` and `exit_code` available. Set `ONLY_JOBS` to a comma-separated list to narrow the run.
+
+## Check a historical archive
+
+Set `gtfs_current` to the current feed or a folder with exactly one feed. The existing `gtfs` setting still works. Set `gtfs_historical` to a separate folder of prior ZIPs or extracted feeds to enable the history profile. The archive compares complete schedules, including internal routes. Set `archive_operating_days` to seven flags starting with Monday, for example `1111100` for weekday service.
+
+An optional `gtfs_expected_periods` CSV can identify a missing revision hidden by a long-running calendar. Use ISO dates in `start_date` and optional columns `end_date_inclusive`, `feed_version`, `review_date` and `note`. The runner does not look up service changes online.
+
+Run `python run_planning_tools.py --only archive --validate-only` first. Read `archive/archive_issues.csv`. For a blocked archive, verify dates against the published changes and correct a copy of the feed. Check the weekday ranges in `calendar.txt`, additions and removals in `calendar_dates.txt`, and dates in `feed_info.txt`. Rerun the check before comparing routes. To diagnose separately, run `scripts/field_tools/gtfs_service_change_dates.py` with `--current`, `--feeds-dir`, `--output-dir` and `--check-only`. A review note flags a date that needs human verification.
+
+## Analyze prepared TIDES data
+
+Set both paths in `input_paths.txt` and leave `clever_folder` blank. A path names one table. Keep alternate copies in separate directories to avoid ambiguous folder discovery. CSV remains supported without PyArrow. Parquet requires PyArrow in both the runner and the interpreter running each report.
+
+```text
+trips_performed = ../archive/trips_performed.parquet
+stop_visits = ../archive/stop_visits.parquet
+```
+
+Use the standalone converter for native CSVs, XLSX tables or completed CLEVER output. The following commands assume a directory with the two standard CSV filenames. Use fresh output directories and keep the original exports until the archive and a restore have been checked.
+
+```shell
+python scripts/conversion_tools/tides_to_parquet.py --input-path exports --output-dir archive
+python scripts/conversion_tools/tides_to_parquet.py --mode verify --input-path archive
+python scripts/conversion_tools/tides_to_parquet.py --mode restore --input-path archive --output-dir restored
+python run_planning_tools.py --only tides_qaqc,otp
+```
+
+Archive mode checks each table after writing. It preserves ordered text fields including leading zeros. It cannot recover identifiers Excel has already rounded or converted to numbers. Verify against the summary supplied with the archive. A restore produces CSV files. Analysis reads the Parquet tables directly. File size and elapsed time depend on the data, storage and report workload.
+
+Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
+
+## Convert raw CLEVER exports
+
+In `input_paths.txt`, set `clever_folder` to the folder containing Event Runtime Analysis and optional Stop Visit Events CSVs. Leave `stop_visits` and `trips_performed` blank. Add the new keys manually to existing settings files if needed. Relative paths start at the settings folder.
+
+```ini
+gtfs_current = ../current/gtfs.zip
+clever_folder = ../exports
+clever_crosswalk =
+```
+
+In `run_settings.txt`, set both period dates for a bounded run. Optionally set `clever_routes` to a comma-separated list of route IDs. This limits which records are converted. Set `tides_routes` to the same list to limit the analysis too. Otherwise QA checks every route the route lists keep and reports the others as missing. The GTFS reports still use the supplied feed and their normal exclusions. The converter expects the route label before the spaced dash in CLEVER to match GTFS `route_id` after removing whitespace. It preserves internal hyphens and leading zeros.
+
+The runner converts raw exports when diagnostics or OTP is selected. The automatic profile selects both for raw exports and skips it when only runtime records are available. Explicitly requesting OTP without timepoint visits blocks that job. A GTFS-only selection skips conversion. Timepoint reports do not contain APC counts. Use separate TIDES inputs with boarding and alighting fields for ridership.
+
+To run just the combined converter, choose a new output directory outside the raw tree.
+
+```shell
+python scripts/conversion_tools/clever_to_tides.py --folder exports --gtfs current/gtfs.zip --output converted --start 2026-01-05 --end 2026-01-11
+```
+
+The converter reads nested CSVs by header, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
+
+### How to interpret matches
+
+The performed key uses service date, CLEVER trip token and vehicle. It stays the same when a GTFS trip is assigned. The schedule lookup checks the active service, including calendar exceptions and scheduled times beyond midnight. Runtime starts before 03:00 belong to the preceding service day by default. Stop Visit Events must carry the operating date in `Date`.
+
+The converter first checks the GTFS ID, then an optional feed-specific crosswalk, then a unique exact scheduled start and finish on the same route and date. A conflicting time or block prevents assignment. The crosswalk must match `feed_info.feed_version` and needs these CSV headers.
+
+```csv
+feed_version,route,tsde_trip_id,gtfs_service_id,gtfs_trip_id,gtfs_block_id
+```
+
+Use the CLEVER token in `tsde_trip_id` only when that identifier relationship is known. Without a usable crosswalk the converter still checks IDs and times. Expand frequency-based schedules before matching.
+
+Review the following files in the run's `clever` directory before interpreting OTP.
+
+- `trip_match_summary.csv` and `trip_match_audit.csv` show which assignments succeeded or conflicted. Unresolved scheduled IDs stay blank. For a unique candidate, compare the proposed GTFS trip and block with the reported block. The start and end differences are CLEVER minus GTFS in whole seconds. Exact time comparisons avoid floating-point rounding without allowing real discrepancies.
+- `schedule_by_date.csv` counts distinct scheduled trips with a match. An unmatched slot alone cannot establish a cancellation.
+- `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. Conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
+- `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.
+
+## Prepare Census data for coverage
+
+Choose one input method in `input_paths.txt`. Both require the current GTFS feed.
+
+- For a prepared layer, set `demographics` to a compatible polygon shapefile with its SHX, DBF and PRJ files. Leave both raw paths blank. The runner uses the layer's existing geographic scope and ignores `county_fips.txt`.
+- For raw downloads, leave `demographics` blank and supply both directories. If the settings and Census directories are siblings, use the following entries.
+
+```ini
+demographics = ""
+census_csv = ../Census/census_csv
+census_shp = ../Census/census_shp
+```
+
+The runner searches nested directories for Census tables (CSV, CSV.GZ or ZIP) and extracted TIGER blocks named `tl_*_*_tabblock20.shp`. Include each state once, with its sidecars. A ZIP may stay beside its extracted copy. ArcPy requires block-level P1. GeoPandas uses TIGER POP20. Supply block-level H9 for household counts. Without it GeoPandas uses housing units, including vacant units. Review optional table warnings before interpreting the results.
+
+Edit `county_fips.txt` in your settings directory. Enter one five-digit county or independent city code per line. Preserve leading zeros. The runner reads the first word, ignores names and comments, and removes duplicates. All example entries are commented out. For example, these two entries include Fairfax County and the independent City of Fairfax.
+
+```text
+51059 Fairfax County
+51600 Fairfax city
+```
+
+A missing or empty list blocks raw coverage by default. For an intentional all-county run, leave the list empty and set `allow_unfiltered_census = true` in `run_settings.txt`. Active codes still apply. Malformed codes block preparation in either mode. Existing settings directories can add the new keys by hand. `--init` only creates missing files.
+
+```shell
+python run_planning_tools.py --only coverage --validate-only
+python run_planning_tools.py --only coverage
+```
+
+Validation checks paths, filenames, sidecars, code format and package availability. It does not open the Census tables or run a spatial join. Verify the listed counties in `run_summary.csv`. During execution the `census` step prepares `census/joined.shp` for `coverage` in the same run folder and GIS environment. ArcPy selects features on each source layer. GeoPandas reads one layer at a time and retains matching rows before combining them. Review `census/console.log` for retained counts. Zero matching blocks fail preparation. Before coverage, the runner checks the completed layer against every selected county. Other eligible reports can run independently.
+
+### Retry coverage after a completed join
+
+Keep `joined.shp` and its sidecars together. You can rerun only coverage without editing the raw paths or rebuilding the layer. Replace `run_example` with the previous run folder. These command paths resolve from the repository root.
+
+```shell
+python run_planning_tools.py --coverage-log planning_runs/run_example
+python run_planning_tools.py --resume-coverage planning_runs/run_example/census/joined.shp --validate-only
+python run_planning_tools.py --resume-coverage planning_runs/run_example/census/joined.shp
+```
+
+For a pasted notebook cell, set `RESUME_COVERAGE` near the top of the runner to the joined shapefile path. Leave `ONLY_JOBS` blank or set it to `coverage`. Clear `RESUME_COVERAGE` after the retry. To read a prior log without running a report, call `show_coverage_log(Path("planning_runs/run_example"))` in a subsequent cell. Failed Census and coverage jobs show the last 40 log lines in the notebook.
+
+A retry uses the current GTFS and coverage settings and writes a fresh run folder. It checks the saved block geography and the population field for the selected GIS backend. Use the same backend that produced the layer. The saved counties must match the active list exactly. If you explicitly allow an empty list, the runner reports the counties found and cannot check for omitted counties. Rebuild after changing data vintages or geographic scope. To adopt a layer permanently as an ordinary prepared input, set `demographics` and clear the raw paths.
+
+ArcPy uses a private temporary file geodatabase for the working copy and projections. Before calculating areas, it verifies the copy's location, record count and fields. If the copy remains unreadable or incomplete after brief retries, it attempts a separate export. If both attempts fail, check the coverage log for both errors. The original layer remains unchanged. Temporary files are removed at the end of the run when ArcGIS releases its locks.
+
+### Check whether Dissolve lost any coverage
+
+ArcPy screens buffers with WITHIN. A buffer can span two pieces of a dissolved area or lie along a slightly shifted boundary. The screen alone does not measure missing area. The tool subtracts all dissolved features from each flagged buffer and saves a CSV in the report folder for each attempt with flagged buffers.
+
+- `COVERED` means no measurable area remains.
+- `WITHIN_TOLERANCE` means the uncovered area fits both bounds. It cannot exceed the buffer perimeter times the dataset XY tolerance or 0.001 percent of the original buffer area. This is a numerical allowance for this check.
+- `LOSS` means the uncovered area exceeds at least one bound. When Pairwise Dissolve and overwriting are available, the script makes one new dissolve from the original buffers and checks it again. If verification still fails, the analysis stops before clipping or estimating demographics.
+
+Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. Each row shows a buffer identifier, stop ID when available, original and uncovered square metres, uncovered percentage and the allowed area. Overlapping buffers can share the same uncovered area. Summing the rows would double count those gaps. A passing retry uses the recalculated service area. The original audit stays available.
+
+## Which analyses will run?
+
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
+
+| Profile | Jobs | Main output or assumption |
+| --- | --- | --- |
+| history | archive | Feed periods, calendar issues, trip counts by date and route changes |
+| qa | calendar | Service IDs, calendar and representative day counts |
+| scheduled | headways, route_stops, interlining, hours | Representative weekday headways and span, stop lists, shared blocks and scheduled service hours |
+| operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, and an agency target comparison |
+| ridership | ridership | TIDES ridership and load summaries where counts are available |
+| spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
+| coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
+| changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
+
+The runner dispatches only these 11 jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
+
+## Settings that affect results
+
+- **Scope.** GTFS is required. Supply a pair of TIDES files or the raw CLEVER exports described above. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
+- **Holidays.** GTFS determines scheduled service, including date exceptions. The TIDES scripts infer a separate Holiday category when regular service is replaced. Add dates to the optional `holidays.txt` if you want a date in that category even when ordinary service runs. Dates in this file also label the service-hours calendar. That report uses weekday/weekend labels otherwise, so add any dates you want explicitly labeled Holiday there. The runner disables the automatic federal holiday list for hours. The calendar inspector retains its own federal holiday reference for QA. No listed date is dropped or assigned a different schedule.
+- **Route lists.** One route per line. `route_key` in `agency_settings.txt` sets how each line is read. `auto`, the default and the value used when the key is missing, matches `route_id` or `route_short_name` and rejects a line that matches more than one route. `route_id` and `route_short_name` match only that field, and a short name can select several route IDs. Each run writes `route_lists.csv` with every entry, its status (`matched`, `no match` or `ambiguous`) and the matched route IDs and short names. [How route lists reach each report](#how-route-lists-reach-each-report) shows what each report receives. Event routes stay in service unless `exclude_events = true`. The express list is resolved and passed to GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
+- **Schedule tables.** Where exclusions apply, the runner saves `schedule_tables.zip` for calendar, hours and interlining. It contains only the tables these tools need. Never publish it as a GTFS feed. If excluded trips share blocks with retained trips, check the blocked reports before using block-based results. The other filtered jobs use native route selectors.
+- **Internal operating work.** List internal routes in `non_revenue_routes.txt` and repeat only the routes to retain in hours in `operating_non_revenue_routes.txt`. These must occupy isolated, continuous blocks. Inspect `hours/operating_non_revenue_by_date.csv` for recorded movements. These durations do not establish pay.
+- **TODS.** Supply a matching TODS 2.1 movement supplement folder or ZIP. Only use `tods_movements_complete = true` when every pull-out, pull-in and deadhead is present. Shared block IDs alone cannot prove completeness. Without confirmation, total vehicle and non-revenue hours stay blank. A configured invalid supplement blocks hours instead of falling back silently.
+- **OTP.** The 85% target is a performance benchmark. The child script retains its default scoring window and timepoint rules. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
+- **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Configure [Census inputs](#prepare-census-data-for-coverage) for coverage. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.
+
+## How route lists reach each report
+
+The runner resolves each list to `route_id` values once, then passes each report what its script matches on.
+
+| Job | Exclusions passed as |
+| --- | --- |
+| calendar, interlining, hours | A filtered copy of the schedule tables (`schedule_tables.zip`), by `route_id` |
+| headways | `--filter-out` with short names |
+| route_stops | `--routes` with the kept `route_id` values. The exporter matches each against short names and route IDs. |
+| tides_qaqc | `--routes` with the kept `route_id` values, or the `tides_routes` list when set |
+| otp, ridership | `--routes-exclude` with `route_id` values, and `--routes-include` with the `tides_routes` list when set |
+| spacing | `FILTER_OUT_LIST` with `route_id` values |
+| coverage (GeoPandas) | `--routes-exclude` with short names. `--express-routes` takes `route_id` values. |
+| coverage (ArcPy) | `GTFS_ROUTE_SHORT_NAMES` with the kept short names |
+| route_diff, stop_diff | None. They compare full feeds. |
+
+Where a script matches short names, the report is blocked rather than run when that matching can't be exact:
+
+- headways and GeoPandas coverage block when an excluded route's short name is blank or shared with a kept route.
+- route_stops blocks when an excluded route's short name equals a kept route's ID.
+- ArcPy coverage blocks when a kept route's short name is blank or shared with an excluded route.
+
+## Troubleshooting and verification
+
+The runner checks core columns, calendar bounds, block availability, route lists, selected keys, observation joins, time periods, APC availability, supplement overlap and package discovery. A problem with the GTFS core tables or a setting every report shares stops the whole run. A problem with any other input, a route list, `holidays.txt` or a setting that only some reports read blocks only those reports, with the reason in `run_summary.csv`. Full GTFS validation, ArcGIS licensing, Census field suitability and complete operations coverage still need separate review. The scripts may surface additional findings at runtime. Each child has its own `console.log`. Warning counts are counts of log lines containing “warning”, not counts of data problems.
+
+Review `run_summary.csv` and `run_summary_runlog.txt`. Exit codes are 0 for success, 1 for a runtime failure, 2 for a configuration problem or blocked job, and 130 for interruption. Independent jobs continue after a failure. To reproduce settings, pass a previous run's `settings` folder with `--settings-dir`, repeating any `--only` selection. Original input files must still be accessible. Run folders contain local paths and can include schedule data.
+
+Validated with repository revision `90f2cf3`. Run the regression checks with `python -m pytest tests/test_run_planning_tools.py -o addopts=""`. Python 3.9 and 3.12 were exercised. GeoPandas ran end to end. ArcPy settings were tested without a licensed ArcGIS installation.

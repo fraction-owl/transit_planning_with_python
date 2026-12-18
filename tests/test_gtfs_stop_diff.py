@@ -874,3 +874,174 @@ def test_main_returns_zero_on_success(before_feed: Path, after_feed: Path, tmp_p
 def test_main_returns_one_for_missing_source(tmp_path: Path) -> None:
     argv = ["--before", str(tmp_path / "missing"), "--after", str(tmp_path / "missing")]
     assert main([*argv, "--out", str(tmp_path / "out")]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Stop clusters (optional; needs geopandas)
+# ---------------------------------------------------------------------------
+
+# Lon/lat boxes about 180 ft across. "Oak" holds B3 and the concept's new 2005
+# (~36 ft apart), "Elm" holds B4/1004, "Main 1st" holds B1/1001.
+OAK_BOX = ("Oak", -77.1005, 38.8195, -77.0995, 38.8205)
+ELM_BOX = ("Elm", -77.1005, 38.8295, -77.0995, 38.8305)
+MAIN_BOX = ("Main 1st", -77.1005, 38.7995, -77.0995, 38.8005)
+
+
+def write_clusters(
+    path: Path,
+    boxes: list[tuple[str, float, float, float, float]],
+    crs: str | None = "EPSG:2248",
+) -> Path:
+    """Write lon/lat boxes as a polygon layer, projected to *crs* when given."""
+    geopandas = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+
+    frame = geopandas.GeoDataFrame(
+        {"NAME": [name for name, *_ in boxes]},
+        geometry=[box(*bounds) for _, *bounds in boxes],
+        crs="EPSG:4326",
+    )
+    frame = frame.to_crs(crs) if crs is not None else frame.set_crs(None, allow_override=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_file(path)
+    return path
+
+
+def test_run_compare_counts_bay_moves_within_clusters(
+    before_feed: Path, after_feed: Path, tmp_path: Path
+) -> None:
+    clusters = write_clusters(tmp_path / "clusters.shp", [OAK_BOX, ELM_BOX, MAIN_BOX])
+    summary = run_compare(
+        before_dir=before_feed,
+        after_dir=after_feed,
+        out_dir=tmp_path / "out",
+        unmatched_policy="error",
+        stop_clusters_path=clusters,
+        stop_cluster_name_field="NAME",
+    )
+    # Stop-level counts are unchanged by clusters.
+    assert summary["removed_from_scope_count"] == 1
+    assert summary["added_to_scope_count"] == 2
+    assert summary["stop_clusters_used"] is True
+    assert summary["removed_cluster_still_served_count"] == 1
+    assert summary["removed_excluding_cluster_moves_count"] == 0
+    assert summary["added_cluster_already_served_count"] == 1
+    assert summary["added_excluding_cluster_moves_count"] == 1
+    assert summary["clusters_removed_from_scope_count"] == 0
+    assert summary["clusters_new_to_scope_count"] == 1
+
+    run_dir = Path(summary["output_directory"])
+    removed = pd.read_csv(run_dir / "removed_from_scope.csv", dtype=str, keep_default_na=False)
+    assert removed[
+        ["stop_code", "stop_cluster", "cluster_after_scope_stops"]
+    ].to_numpy().tolist() == [["1003", "Oak", "2005"]]
+    assert removed.loc[0, "cluster_still_served"] == "True"
+    assert "move within the cluster" in removed.loc[0, "interpretation"]
+    new_codes = pd.read_csv(run_dir / "new_stop_codes.csv", dtype=str, keep_default_na=False)
+    assert new_codes.loc[0, "cluster_before_scope_stops"] == "1003"
+    existing = pd.read_csv(
+        run_dir / "existing_stops_new_to_scope.csv", dtype=str, keep_default_na=False
+    )
+    assert existing.loc[0, "cluster_already_served"] == "False"
+
+    table = pd.read_csv(run_dir / "stop_clusters.csv", dtype=str, keep_default_na=False)
+    rows = table.set_index("stop_cluster")
+    assert rows.loc["Oak", "status"] == "stops_changed_within_cluster"
+    assert rows.loc["Oak", "before_only_stops"] == "1003"
+    assert rows.loc["Oak", "after_only_stops"] == "2005"
+    assert rows.loc["Elm", "status"] == "cluster_new_to_scope"
+    assert rows.loc["Elm", "other_current_routes"] == "200"
+    assert rows.loc["Main 1st", "status"] == "same_stops"
+    assert "stop_clusters" in openpyxl.load_workbook(run_dir / "stops_comparison.xlsx").sheetnames
+    settings = json.loads((run_dir / "run_settings.json").read_text(encoding="utf-8"))
+    assert settings["stop_clusters_path"] == str(clusters)
+    assert settings["stop_cluster_name_field"] == "NAME"
+
+
+def test_run_compare_without_clusters_reports_none(
+    before_feed: Path, after_feed: Path, tmp_path: Path
+) -> None:
+    summary = run_compare(
+        before_dir=before_feed,
+        after_dir=after_feed,
+        out_dir=tmp_path / "out",
+        unmatched_policy="error",
+    )
+    assert summary["stop_clusters_used"] is False
+    assert summary["removed_excluding_cluster_moves_count"] is None
+    assert not (Path(summary["output_directory"]) / "stop_clusters.csv").exists()
+
+
+def test_load_stop_clusters_reads_zip_and_numbers_unnamed(tmp_path: Path) -> None:
+    shp = write_clusters(tmp_path / "shp" / "clusters.shp", [OAK_BOX, ("", *ELM_BOX[1:])])
+    archive = tmp_path / "clusters.zip"
+    with zipfile.ZipFile(archive, "w") as zipped:
+        for part in shp.parent.iterdir():
+            zipped.write(part, f"wrapper/{part.name}")
+    named = gsd.load_stop_clusters(archive, "NAME")
+    assert named["stop_cluster"].tolist() == ["Oak", "Cluster 2"]
+    numbered = gsd.load_stop_clusters(shp)
+    assert numbered["stop_cluster"].tolist() == ["Cluster 1", "Cluster 2"]
+
+
+@pytest.mark.filterwarnings("ignore:'crs' was not provided")
+def test_load_stop_clusters_rejects_missing_field_and_crs(tmp_path: Path) -> None:
+    shp = write_clusters(tmp_path / "a" / "clusters.shp", [OAK_BOX])
+    with pytest.raises(ValueError, match="no field 'GEO_NAME'"):
+        gsd.load_stop_clusters(shp, "GEO_NAME")
+    no_crs = write_clusters(tmp_path / "b" / "clusters.shp", [OAK_BOX], crs=None)
+    with pytest.raises(ValueError, match="no CRS"):
+        gsd.load_stop_clusters(no_crs)
+
+
+def test_assign_stop_clusters_skips_bad_coordinates_and_rejects_overlap(tmp_path: Path) -> None:
+    stops = stops_frame(
+        [
+            {"stop_id": "B3", "stop_lat": 38.82, "stop_lon": -77.1},
+            {"stop_id": "B1", "stop_lat": 38.80, "stop_lon": -77.1},
+            {"stop_id": "X", "stop_lat": np.nan, "stop_lon": np.nan,
+             "coordinate_status": "missing_required_or_partial"},
+        ]
+    )  # fmt: skip
+    clusters = gsd.load_stop_clusters(write_clusters(tmp_path / "a" / "c.shp", [OAK_BOX]), "NAME")
+    assert gsd.assign_stop_clusters(stops, clusters, "before").tolist() == ["Oak", "", ""]
+    overlapping = write_clusters(tmp_path / "b" / "c.shp", [OAK_BOX, ("Oak 2", *OAK_BOX[1:])])
+    with pytest.raises(ValueError, match="more than one stop cluster"):
+        gsd.assign_stop_clusters(stops, gsd.load_stop_clusters(overlapping, "NAME"), "before")
+
+
+def test_summarize_clusters_statuses() -> None:
+    def scope(rows: list[tuple[str, str, str]]) -> pd.DataFrame:
+        return pd.DataFrame(rows, columns=["comparison_key", "stop_cluster", "scope_routes"])
+
+    before = scope([("1", "Gone", "10"), ("2", "Same", "20"), ("3", "Moved", "30"), ("9", "", "")])
+    after = scope([("2", "Same", "20"), ("4", "Moved", "30"), ("5", "New", "40")])
+    full = before.assign(other_routes=["", "", "77", ""])
+    table = gsd.summarize_clusters(before, after, full).set_index("stop_cluster")
+    assert table["status"].to_dict() == {
+        "Gone": "cluster_removed_from_scope",
+        "Moved": "stops_changed_within_cluster",
+        "New": "cluster_new_to_scope",
+        "Same": "same_stops",
+    }
+    assert table.loc["Moved", "other_current_routes"] == "77"
+
+
+def test_stop_clusters_without_geopandas_explains_dependency(
+    before_feed: Path, after_feed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gsd, "gpd", None)
+    with pytest.raises(ImportError, match="needs geopandas"):
+        run_compare(
+            before_dir=before_feed,
+            after_dir=after_feed,
+            out_dir=tmp_path / "out",
+            stop_clusters_path=tmp_path / "clusters.shp",
+        )
+    assert not (tmp_path / "out").exists()
+
+
+def test_parse_args_stop_cluster_flags() -> None:
+    args = parse_args(["--stop-clusters", "c.shp", "--stop-cluster-name-field", "NAME"])
+    assert args.stop_clusters == Path("c.shp")
+    assert args.stop_cluster_name_field == "NAME"

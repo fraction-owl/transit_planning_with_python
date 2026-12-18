@@ -447,7 +447,7 @@ def test_run_step1_writes_real_block_workbooks(
     import scripts.gtfs_exports.block_status_timeline_exporter as mod
 
     fixture = _gtfs_basic_without_frequencies(tmp_path)
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(fixture))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(fixture))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", ["WKDY"])
 
@@ -502,7 +502,7 @@ def test_run_step1_writes_real_block_workbooks(
 
 def _point_at_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fixture = _gtfs_basic_without_frequencies(tmp_path)
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(fixture))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(fixture))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", ["WKDY"])
     monkeypatch.setattr(mod, "WRITE_PER_BLOCK_FILES", False)
@@ -648,7 +648,7 @@ def test_run_step1_uses_configured_stop_clusters(
 
 def test_extract_config_block_matches_source() -> None:
     block = mod.extract_config_block(Path(mod.__file__))
-    assert block.lstrip().startswith("GTFS_FOLDER_PATH")
+    assert block.lstrip().startswith("GTFS_PATH")
     assert "REQUIRE_RUN_LOG: bool = True" in block
 
 
@@ -656,7 +656,7 @@ def test_run_step1_service_date_and_scenario_subfolder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fixture = _gtfs_basic_without_frequencies(tmp_path)
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(fixture))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(fixture))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path))
     monkeypatch.setattr(mod, "SCENARIO_NAME", "alt")
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", [])
@@ -676,7 +676,7 @@ def test_run_step1_service_date_with_no_service_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fixture = Path(__file__).parent / "fixtures" / "gtfs_basic"
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(fixture))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(fixture))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", [])
     monkeypatch.setattr(mod, "SERVICE_DATE", "20260703")  # removed in calendar_dates.txt
@@ -687,7 +687,7 @@ def test_run_step1_service_date_with_no_service_raises(
 def test_run_step1_rejects_selected_frequency_trips(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(_GTFS_BASIC))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(_GTFS_BASIC))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", ["WKDY"])
     # T2 is repeated by frequencies.txt; one template cannot stand for its vehicles.
@@ -700,7 +700,7 @@ def test_run_step1_rejects_selected_frequency_trips(
 def test_run_step1_ignores_frequency_trips_outside_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(_GTFS_BASIC))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(_GTFS_BASIC))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", ["WKDY"])
     monkeypatch.setattr(mod, "WRITE_PER_BLOCK_FILES", False)
@@ -718,7 +718,7 @@ def test_run_step1_accepts_feed_without_optional_files(
     for name in ("trips.txt", "stop_times.txt", "stops.txt", "routes.txt"):
         shutil.copy(_GTFS_BASIC / name, feed / name)
     (feed / "calendar_dates.txt").write_text("", encoding="utf-8")  # zero-byte: skipped
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(feed))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(feed))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path / "out"))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", ["WKDY"])
     monkeypatch.setattr(mod, "WRITE_PER_BLOCK_FILES", False)
@@ -733,7 +733,7 @@ def test_run_step1_reads_zip_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     with zipfile.ZipFile(archive, "w") as handle:
         for path in feed.iterdir():
             handle.write(path, f"wrapper/{path.name}")  # nested one folder deep
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(archive))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(archive))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path / "out"))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", ["WKDY"])
     monkeypatch.setattr(mod, "WRITE_PER_BLOCK_FILES", False)
@@ -760,7 +760,7 @@ def test_run_step1_extends_timeline_past_default_hours(
         }
     )
     pd.concat([stop_times, late_times]).to_csv(feed / "stop_times.txt", index=False)
-    monkeypatch.setattr(mod, "GTFS_FOLDER_PATH", str(feed))
+    monkeypatch.setattr(mod, "GTFS_PATH", str(feed))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path / "out"))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", ["WKDY"])
     monkeypatch.setattr(mod, "WRITE_PER_BLOCK_FILES", False)
@@ -976,7 +976,7 @@ def _feed(tmp_path: Path, **tables: str) -> Path:
 def _export(feed: Path, out: Path, monkeypatch: pytest.MonkeyPatch, **settings: object) -> Path:
     """Run Step 1 on *feed* into *out* and return *out*."""
     base = {
-        "GTFS_FOLDER_PATH": str(feed),
+        "GTFS_PATH": str(feed),
         "BLOCK_OUTPUT_FOLDER": str(out),
         "SCENARIO_NAME": "",
         "CALENDAR_SERVICE_IDS": ["WKDY"],

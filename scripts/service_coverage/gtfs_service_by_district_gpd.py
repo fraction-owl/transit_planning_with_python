@@ -6,7 +6,7 @@ to an Excel file.
 
 Inputs:
     - DISTRICTS_SHP: Shapefile of district boundaries.
-    - GTFS_DIR: Folder containing GTFS files: routes.txt, stops.txt,
+    - GTFS_PATH: Folder containing GTFS files: routes.txt, stops.txt,
       trips.txt, and stop_times.txt.
     - Configuration constants for buffer size, EPSG, and district ID field.
 
@@ -39,7 +39,7 @@ import pandas as pd
 DISTRICTS_SHP = r"Path\To\Your\Districts.shp"
 
 # Path to GTFS folder on G: drive
-GTFS_DIR = r"Path\To\Your\GTFS_data"
+GTFS_PATH = r"Path\To\Your\GTFS_data"
 GTFS_FILES = [
     "routes.txt",
     "stops.txt",
@@ -461,12 +461,12 @@ def main() -> int:
     )
 
     if (
-        GTFS_DIR == r"Path\To\Your\GTFS_data"
+        GTFS_PATH == r"Path\To\Your\GTFS_data"
         or DISTRICTS_SHP == r"Path\To\Your\Districts.shp"
         or OUTPUT_DIR == r"Path\To\Your\Output_Folder"
     ):
         logging.warning(
-            "GTFS_DIR, DISTRICTS_SHP, and/or OUTPUT_DIR are still set to placeholder values. "
+            "GTFS_PATH, DISTRICTS_SHP, and/or OUTPUT_DIR are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2
@@ -474,7 +474,7 @@ def main() -> int:
     # ------------------------------------------------------------------ 2 — GTFS
     try:
         gtfs_data = load_gtfs_data(
-            GTFS_DIR,
+            GTFS_PATH,
             files=GTFS_FILES,  # ["routes.txt", "stops.txt", "trips.txt", "stop_times.txt"]
             dtype=str,
         )

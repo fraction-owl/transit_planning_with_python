@@ -20,7 +20,7 @@ stops flagged for one or more conflicts:
 - ``stop_conflicts.shp``: optional shapefile copy of the flagged stops.
 - Working copies of the stops in ``OUTPUT_DIR`` for ArcPy to read:
   ``stops_dedup_tmp.csv`` when deduplicating, and ``stops_from_zip_tmp.txt``
-  when ``GTFS_DIR`` is a ``.zip``.
+  when ``GTFS_PATH`` is a ``.zip``.
 
 Typical usage
 -------------
@@ -58,7 +58,7 @@ OVERWRITE_OUTPUT: bool = True
 
 # --- Input: specify exactly ONE of the following for stops ---
 STOPS_TXT_PATH: str = r""  # e.g., r"C:\data\gtfs\stops.txt"
-GTFS_DIR: str = r"data\gtfs_feed_2025_10_30"  # GTFS feed folder or .zip holding stops.txt
+GTFS_PATH: str = r"data\gtfs_feed_2025_10_30"  # GTFS feed folder or .zip holding stops.txt
 
 # --- Optional context layers (any may be empty). Can be shapefile or FC (any geometry type).
 ROADWAYS_PATH: str = r"data\gis_layers\context_data.gdb\transportation\road_centerlines"
@@ -158,9 +158,9 @@ def open_gtfs_file(
 def _validate_config() -> None:
     """Validate configuration choices (paths, outputs, exclusivity)."""
     has_stops_txt = bool(STOPS_TXT_PATH.strip())
-    has_gtfs_dir = bool(GTFS_DIR.strip())
+    has_gtfs_dir = bool(GTFS_PATH.strip())
     if has_stops_txt == has_gtfs_dir:
-        raise ValueError("Specify exactly one of STOPS_TXT_PATH or GTFS_DIR.")
+        raise ValueError("Specify exactly one of STOPS_TXT_PATH or GTFS_PATH.")
 
     if not any([EXPORT_CSV, EXPORT_XLSX, EXPORT_FC, EXPORT_SHP]):
         raise ValueError("Enable at least one export format.")
@@ -169,7 +169,7 @@ def _validate_config() -> None:
 def _resolve_stops_path(out_dir: Path) -> str:
     """Return a filesystem path to stops.txt based on configuration.
 
-    ArcPy tools cannot read a file inside a zip, so when GTFS_DIR is a ``.zip``
+    ArcPy tools cannot read a file inside a zip, so when GTFS_PATH is a ``.zip``
     its stops.txt is copied to ``stops_from_zip_tmp.txt`` in *out_dir* and that
     copy's path is returned.
     """
@@ -178,14 +178,14 @@ def _resolve_stops_path(out_dir: Path) -> str:
         if not p.exists():
             raise FileNotFoundError(f"stops.txt not found at: {p}")
         return str(p)
-    if os.path.isdir(GTFS_DIR):
-        p = Path(GTFS_DIR) / "stops.txt"
+    if os.path.isdir(GTFS_PATH):
+        p = Path(GTFS_PATH) / "stops.txt"
         if not p.exists():
-            raise FileNotFoundError(f"stops.txt not found in GTFS_DIR: {GTFS_DIR}")
+            raise FileNotFoundError(f"stops.txt not found in GTFS_PATH: {GTFS_PATH}")
         return str(p)
     out_dir.mkdir(parents=True, exist_ok=True)
     tmp_txt = out_dir / "stops_from_zip_tmp.txt"
-    with open_gtfs_file(GTFS_DIR, "stops.txt") as handle, tmp_txt.open("wb") as out:
+    with open_gtfs_file(GTFS_PATH, "stops.txt") as handle, tmp_txt.open("wb") as out:
         shutil.copyfileobj(handle, out)
     return str(tmp_txt)
 
@@ -431,10 +431,10 @@ def main() -> int:
     )
     if (
         OUTPUT_DIR == r"projects\my_stop_analysis\output"
-        or GTFS_DIR == r"data\gtfs_feed_2025_10_30"
+        or GTFS_PATH == r"data\gtfs_feed_2025_10_30"
     ):
         logging.warning(
-            "OUTPUT_DIR and/or GTFS_DIR are still set to placeholder values. "
+            "OUTPUT_DIR and/or GTFS_PATH are still set to placeholder values. "
             "Please update them in the CONFIGURATION section before running."
         )
         return 2

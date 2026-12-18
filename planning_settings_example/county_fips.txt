@@ -1,0 +1,37 @@
+# County FIPS list for the Census scripts in scripts/national_data_tools/:
+# uscensus_table_build.py (COUNTY_FIPS_FILE), uscensus_tiger_join_gpd.py
+# (FIPS_FILE or --fips-file) and uscensus_tiger_join_arcpy.py (FIPS_FILE).
+#
+# The planning runner reads this file when preparing coverage from census_csv
+# and census_shp. Leave demographics blank for this workflow. Prepared layers
+# are used as supplied. Standalone scripts use the file settings listed above.
+#
+# One 5-digit county FIPS code per line, leading zero included (01001, not
+# 1001). Anything after the code on the same line is ignored, so county lines
+# copied from the FCC's list work as they are:
+#
+#     https://transition.fcc.gov/oet/info/maps/census/fips/fips.txt
+#
+# Blank lines and anything after "#" are ignored. Uncomment the counties you
+# want or enter your own. The examples below are inactive. Raw preparation
+# requires codes unless you set allow_unfiltered_census = true in run_settings.txt.
+# Active codes always take precedence. Standalone scripts require a nonempty
+# list when explicitly given a FIPS file.
+
+# District of Columbia
+# 11001  District of Columbia
+
+# Maryland
+# 24031  Montgomery County
+# 24033  Prince George's County
+
+# Virginia
+# 51013  Arlington County
+# 51059  Fairfax County
+# 51107  Loudoun County
+# 51153  Prince William County
+# 51510  Alexandria city
+# 51600  Fairfax city
+# 51610  Falls Church city
+# 51683  Manassas city
+# 51685  Manassas Park city

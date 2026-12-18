@@ -1,6 +1,6 @@
 """Process OTP-by-timepoint exports into monthly route/direction/variation deliverables.
 
-This script ingests an OTP-by-timepoint CSV export and produces analysis-ready outputs that treat
+This script reads an OTP-by-timepoint CSV or joined TIDES Parquet file. It treats
 each unique (Short Route, Direction, Variation) as its own pattern. It converts the source data to
 a monthly grain (YYYY-MM) to avoid relying on potentially meaningless day-level dates in the
 export.
@@ -167,7 +167,9 @@ def build_argparser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("-i", "--input", default=CSV_PATH, help="Path to the input CSV.")
+    p.add_argument(
+        "-i", "--input", default=CSV_PATH, help="Path to the input CSV or joined TIDES Parquet."
+    )
     p.add_argument(
         "-t",
         "--timepoints",
@@ -269,7 +271,8 @@ def construct_output_path(inp: Path, outdir: str | Path, explicit: str | None) -
     """Resolve the path for the long-table CSV output."""
     if explicit:
         return Path(explicit)
-    return Path(outdir) / f"{inp.stem}{OUT_SUFFIX}{inp.suffix}"
+    suffix = ".csv" if inp.suffix.casefold() == ".parquet" else inp.suffix
+    return Path(outdir) / f"{inp.stem}{OUT_SUFFIX}{suffix}"
 
 
 def normalize_timepoint_order_column(df: pd.DataFrame) -> pd.DataFrame:
@@ -626,6 +629,57 @@ def save_variation_line_plot(
     plt.close()
 
 
+def _parquet_frame(
+    path: Path, keep_text: bool = False, columns: list[str] | None = None
+) -> pd.DataFrame:
+    """Read one flat TIDES file directly, preserving the CSV loader's null rules."""
+    try:
+        from importlib import import_module
+
+        import numpy as np
+
+        pa = import_module("pyarrow")
+        pq = import_module("pyarrow.parquet")
+    except (ImportError, OSError) as exc:
+        raise ValueError(
+            f"Reading {path.name} requires PyArrow in this Python environment."
+        ) from exc
+    try:
+        with path.open("rb") as source:
+            reader = pq.ParquetFile(source)
+            names = reader.schema_arrow.names
+            if not all(names) or len(names) != len(set(names)):
+                raise ValueError("Blank or duplicate column names")
+            if columns == []:
+                return pd.DataFrame(columns=names)
+            selected = None if columns is None else [c for c in columns if c in names]
+            table = reader.read(columns=selected)
+            # Convert typed native exports before pandas can round nullable integer IDs.
+            if any(field.type != pa.string() for field in table.schema):
+                table = table.cast(pa.schema([(c, pa.string()) for c in table.column_names]))
+            frame = table.to_pandas(ignore_metadata=True, strings_to_categorical=True)
+        # Match the installed CSV parser, including differences across pandas releases.
+        from pandas._libs.parsers import STR_NA_VALUES  # ty: ignore[import-not-found]
+
+        missing = {""} if keep_text else STR_NA_VALUES
+        # Normalize distinct labels once. A code of -1 selects the final null entry.
+        result = {}
+        for name in frame.columns:
+            column = frame[name]
+            if not isinstance(column.dtype, pd.CategoricalDtype):
+                result[name] = column.mask(column.isin(missing) | column.isna(), np.nan)
+                continue
+            labels = column.cat.categories
+            lookup = np.empty(len(labels) + 1, dtype=object)
+            lookup[:-1] = labels.to_numpy()
+            lookup[:-1][labels.isin(missing)] = np.nan
+            lookup[-1] = np.nan
+            result[name] = lookup[column.cat.codes.to_numpy()]
+        return pd.DataFrame(result, copy=False)
+    except Exception as exc:
+        raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
+
+
 def preprocess_tides_data(df: pd.DataFrame) -> pd.DataFrame:
     """Convert TIDES operational data (trips+stops) into the internal analysis format.
 
@@ -924,12 +978,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    df_raw = pd.read_csv(input_path, dtype=dict.fromkeys(TIDES_TEXT_COLUMNS, str))
+    if input_path.suffix.casefold() == ".parquet":
+        try:
+            df_raw = _parquet_frame(input_path)
+        except ValueError as exc:
+            logging.error("%s", exc)
+            return 1
+    else:
+        df_raw = pd.read_csv(input_path, dtype=dict.fromkeys(TIDES_TEXT_COLUMNS, str))
 
     # Detect TIDES signature
     tides_signature = ["service_date", "schedule_departure_time", "actual_departure_time"]
     is_tides = all(c in df_raw.columns for c in tides_signature)
 
+    if input_path.suffix.casefold() == ".parquet" and not is_tides:
+        logging.error("Supply a joined TIDES visit table with scheduled and actual departures.")
+        return 1
     if is_tides:
         df_raw = preprocess_tides_data(df_raw)
         # TIDES data implies directions are IDs (e.g. 0, 1) and should not be normalized

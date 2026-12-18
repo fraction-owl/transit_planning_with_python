@@ -1,8 +1,8 @@
 """Build the NTD regression anchor table from monthly ridership workbooks.
 
 Collapses the per-service-period NTD monthly workbooks (Weekday / Saturday /
-Sunday rows) into the anchor table consumed by the ridership regression
-(PART B). The anchor holds the dependent variable plus the "service supplied"
+Sunday rows) into an anchor table for a route-level ridership regression.
+The anchor holds the dependent variable plus the "service supplied"
 predictors, broken out for all three service days on a daily-average basis and
 keyed to whatever grain the model expects:
 
@@ -706,8 +706,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     Every option defaults to the matching CONFIGURATION constant, so the script
     behaves identically when run with no flags (notebook / ArcGIS Pro) and can be
-    fully driven by an orchestrator (e.g. ``prep_features_private.py``) when
-    flags are supplied.
+    fully driven from the command line when flags are supplied.
     """
     p = argparse.ArgumentParser(
         description="Build the NTD regression anchor from monthly ridership workbooks.",

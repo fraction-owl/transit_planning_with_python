@@ -5,7 +5,7 @@ ArcPy and the Python standard library; pandas and additional GIS extensions are
 not required.
 
 Inputs:
-    GTFS_FOLDER: a GTFS feed folder or .zip with routes.txt, trips.txt, and shapes.txt.
+    GTFS_PATH: a GTFS feed folder or .zip with routes.txt, trips.txt, and shapes.txt.
     DISTRICTS_FC: district polygons (shapefile or feature class) with a name field.
 
 Method:
@@ -74,7 +74,7 @@ import arcpy
 # =============================================================================
 # === BEGIN CONFIG ===
 
-GTFS_FOLDER = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"Path\To\Your\GTFS_Folder")  # GTFS feed folder or .zip
 DISTRICTS_FC = Path(r"Path\To\Your\Districts.shp")
 OUTPUT_DIR = Path(r"Path\To\Your\Output_Folder")
 
@@ -184,7 +184,7 @@ def open_gtfs_file(
 
 def read_gtfs(filename: str, required: Set[str]) -> Iterator[Dict[str, str]]:
     """Read a GTFS table without coercing identifiers or literal 'NA' values."""
-    with open_gtfs_file(GTFS_FOLDER, filename) as raw:
+    with open_gtfs_file(GTFS_PATH, filename) as raw:
         with io.TextIOWrapper(raw, encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
             missing = required - set(reader.fieldnames or [])
@@ -211,7 +211,7 @@ def natural_key(value: str) -> List[Tuple[int, Any]]:
 
 def load_routes_and_trips() -> Tuple[Dict[str, RouteInfo], Dict[str, Set[str]], Counter]:
     """Load selected routes and unique shape references, rejecting incomplete data."""
-    LOGGER.info("Reading routes.txt and trips.txt from %s", GTFS_FOLDER)
+    LOGGER.info("Reading routes.txt and trips.txt from %s", GTFS_PATH)
     all_routes: Dict[str, RouteInfo] = {}
     for row in read_gtfs("routes.txt", {"route_id"}):
         route_id = row["route_id"]
@@ -812,7 +812,7 @@ def run_analysis(run_dir: Path) -> None:
         qa_rows,
     )
     settings = {
-        "gtfs_folder": str(GTFS_FOLDER),
+        "gtfs_path": str(GTFS_PATH),
         "districts_fc": str(DISTRICTS_FC),
         "district_name_field": district_field,
         "district_labels": list(districts),
@@ -865,10 +865,10 @@ def main() -> int:
         missing = []
         for name in ("routes.txt", "trips.txt", "shapes.txt"):
             try:
-                with open_gtfs_file(GTFS_FOLDER, name):
+                with open_gtfs_file(GTFS_PATH, name):
                     pass
             except (FileNotFoundError, ValueError):
-                missing.append(str(GTFS_FOLDER / name))
+                missing.append(str(GTFS_PATH / name))
         if not arcpy.Exists(str(DISTRICTS_FC)):
             missing.append(str(DISTRICTS_FC))
         if missing:

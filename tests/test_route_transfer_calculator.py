@@ -284,7 +284,7 @@ def test_main_skips_connector_stop_with_no_pickup(
     (feed / "calendar.txt").write_text(
         "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday\nWK,1,1,1,1,1,0,0\n"
     )
-    argv = ["--gtfs-dir", str(feed), "--output-dir", str(tmp_path / "out")]
+    argv = ["--gtfs-path", str(feed), "--output-dir", str(tmp_path / "out")]
 
     (feed / "stop_times.txt").write_text(stop_times.format(hub_pickup="1"))
     assert rtc.main(argv) == 0
@@ -411,7 +411,7 @@ def _transfers_from_main(
         "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" + stop_times
     )
     out = tmp_path / "out"
-    assert rtc.main(["--gtfs-dir", str(feed), "--output-dir", str(out)]) == 0
+    assert rtc.main(["--gtfs-path", str(feed), "--output-dir", str(out)]) == 0
     summary = pd.read_csv(out / "route_transfers_summary.csv", keep_default_na=False)
     return summary["transfer_routes"].tolist()
 
@@ -498,7 +498,7 @@ def test_main_applies_calendar_date_exceptions(
     monkeypatch.setattr(rtc, "TARGET_ROUTE_TOKENS", {"A"})
     feed = _exception_service_feed(tmp_path)
     out = tmp_path / "out"
-    assert rtc.main(["--gtfs-dir", str(feed), "--output-dir", str(out), *extra_args]) == 0
+    assert rtc.main(["--gtfs-path", str(feed), "--output-dir", str(out), *extra_args]) == 0
     summary = pd.read_csv(out / "route_transfers_summary.csv", keep_default_na=False)
     assert summary["transfer_routes"].tolist() == expected
 
@@ -533,7 +533,7 @@ def test_main_counts_only_connections_touching_the_analysed_date(
         + "TC,09:00:00,09:00:00,A0,1\nTC,09:10:00,09:10:00,B9,2\n"
     )
     out = tmp_path / "out"
-    argv = ["--gtfs-dir", str(feed), "--output-dir", str(out), "--service-date", service_date]
+    argv = ["--gtfs-path", str(feed), "--output-dir", str(out), "--service-date", service_date]
     assert rtc.main(argv) == 0
     summary = pd.read_csv(out / "route_transfers_summary.csv", keep_default_na=False)
     assert summary["transfer_routes"].tolist() == expected
@@ -541,7 +541,7 @@ def test_main_counts_only_connections_touching_the_analysed_date(
 
 def test_main_rejects_a_service_date_with_no_service(tmp_path: Path) -> None:
     feed = _exception_service_feed(tmp_path)
-    argv = ["--gtfs-dir", str(feed), "--output-dir", str(tmp_path / "out")]
+    argv = ["--gtfs-path", str(feed), "--output-dir", str(tmp_path / "out")]
     assert rtc.main([*argv, "--service-date", "20251225"]) == 1
     assert rtc.main([*argv, "--service-date", "Nov 27"]) == 2
 
@@ -608,7 +608,7 @@ def _two_route_feed(
     for name, text in extra_files.items():
         (feed / name).write_text(text)
     out = tmp_path / "out"
-    assert rtc.main(["--gtfs-dir", str(feed), "--output-dir", str(out)]) == 0
+    assert rtc.main(["--gtfs-path", str(feed), "--output-dir", str(out)]) == 0
     summary = pd.read_csv(out / "route_transfers_summary.csv", keep_default_na=False)
     return summary["transfer_routes"].tolist()
 
@@ -775,17 +775,17 @@ def test_parse_args_defaults_to_weekday_filter() -> None:
 
 
 def test_parse_args_overrides() -> None:
-    args = rtc.parse_args(["--gtfs-dir", "merged_feed", "--output-dir", "out", "--day", "all"])
-    assert args.gtfs_dir == "merged_feed"
+    args = rtc.parse_args(["--gtfs-path", "merged_feed", "--output-dir", "out", "--day", "all"])
+    assert args.gtfs_path == "merged_feed"
     assert str(args.output_dir) == "out"
     assert args.day == "all"
 
 
 def test_parse_args_rejects_unknown_tokens() -> None:
-    # Strict parsing: a stray flag (e.g. a mismatched orchestrator cmd template)
+    # Strict parsing: a stray flag (e.g. a mismatched command template)
     # fails loudly with argparse's exit code 2 instead of being silently ignored.
     with pytest.raises(SystemExit) as excinfo:
-        rtc.parse_args(["--input-dir", "somewhere", "--gtfs-dir", "feed_a"])
+        rtc.parse_args(["--input-dir", "somewhere", "--gtfs-path", "feed_a"])
     assert excinfo.value.code == 2
 
 
@@ -795,7 +795,7 @@ def test_parse_args_rejects_unknown_tokens() -> None:
 
 
 def test_main_end_to_end_on_gtfs_basic(tmp_path: Path) -> None:
-    assert rtc.main(["--gtfs-dir", str(GTFS_BASIC), "--output-dir", str(tmp_path)]) == 0
+    assert rtc.main(["--gtfs-path", str(GTFS_BASIC), "--output-dir", str(tmp_path)]) == 0
 
     # Only shared stops fall inside the 0.25-mile walk. At them, R2 leaves
     # S3-S5 25 minutes after R1 arrives; every other pairing waits 35+ minutes.

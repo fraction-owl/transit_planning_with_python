@@ -74,7 +74,7 @@ from openpyxl.worksheet.properties import PageSetupProperties
 
 # REQUIRED: Paste your paths between the quotes on these two lines.
 # Keep the r prefix and omit any trailing backslash.
-GTFS_FOLDER_PATH = r""  # Input folder containing GTFS .txt files, or a GTFS .zip file.
+GTFS_PATH = r""  # Input folder containing GTFS .txt files, or a GTFS .zip file.
 BASE_OUTPUT_PATH = r""  # Output folder for the Excel files; created if needed.
 
 REQUIRED_GTFS_FILES = [
@@ -1755,9 +1755,9 @@ def main() -> int:
     )
 
     missing_paths = False
-    if not GTFS_FOLDER_PATH.strip():
+    if not GTFS_PATH.strip():
         logging.warning(
-            "GTFS_FOLDER_PATH is blank. Paste the input GTFS folder or .zip path "
+            "GTFS_PATH is blank. Paste the input GTFS folder or .zip path "
             "between its quotes in CONFIGURATION."
         )
         missing_paths = True
@@ -1773,7 +1773,7 @@ def main() -> int:
 
     logging.info("========================================================")
     logging.info("GTFS Block Schedule Printable Generator")
-    logging.info("Input GTFS Folder: %s", GTFS_FOLDER_PATH)
+    logging.info("Input GTFS feed:   %s", GTFS_PATH)
     logging.info("Output Folder:     %s", BASE_OUTPUT_PATH)
     if FILTER_ROUTE_SHORT_NAMES:
         logging.info("Filtering for Routes: %s", FILTER_ROUTE_SHORT_NAMES)
@@ -1786,13 +1786,13 @@ def main() -> int:
 
     try:
         gtfs_data = load_gtfs_data(
-            gtfs_path=GTFS_FOLDER_PATH,
+            gtfs_path=GTFS_PATH,
             files=REQUIRED_GTFS_FILES,
             dtype=str,
         )
-        optional_files = available_gtfs_files(GTFS_FOLDER_PATH, OPTIONAL_GTFS_FILES)
+        optional_files = available_gtfs_files(GTFS_PATH, OPTIONAL_GTFS_FILES)
         if optional_files:
-            gtfs_data.update(load_gtfs_data(GTFS_FOLDER_PATH, files=optional_files, dtype=str))
+            gtfs_data.update(load_gtfs_data(GTFS_PATH, files=optional_files, dtype=str))
 
         trips_df = gtfs_data["trips"]
         stop_times_df = gtfs_data["stop_times"]

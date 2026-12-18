@@ -270,7 +270,7 @@ def test_build_stop_route_direction_index_reads_zipped_feed(tmp_path: Path) -> N
 def test_main_runs_on_zipped_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     gtfs = _make_gtfs_dir_with_direction(tmp_path)
     out_dir = tmp_path / "out"
-    monkeypatch.setattr(target, "GTFS_DIR", _zip_feed(gtfs, tmp_path / "gtfs.zip"))
+    monkeypatch.setattr(target, "GTFS_PATH", _zip_feed(gtfs, tmp_path / "gtfs.zip"))
     monkeypatch.setattr(target, "OUT_DIR", out_dir)
     monkeypatch.setattr(target, "THRESHOLD_FEET", 5000.0)
     monkeypatch.setattr(target, "EXCLUDE_OPPOSITE_DIRECTION_SAME_ROUTE_PAIRS", False)

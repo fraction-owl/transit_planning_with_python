@@ -4,8 +4,7 @@ Private employer, university, hospital, and residential shuttles overlap public 
 markets, but agencies rarely hold them in analysis-ready form — the typical source is a
 hand-maintained spreadsheet with partial addresses and coordinates, blank rows, and
 free-text notes. This script turns that registry into three products so planners can
-see where private shuttles run and the modeling pipeline can test whether they move
-ridership.
+see where private shuttles run.
 
 Outputs
 -------
@@ -25,17 +24,15 @@ Outputs
 
 With a GTFS folder, it also writes ``private_shuttle_coverage_by_route.csv``: per
 ``route_id``, the shuttle sites inside the route's catchment (``shuttle_sites_served``)
-and the transit-feeder subset (``shuttle_feeder_sites_served``). Registered in
-``scripts/modeling/orchestrator_jobs_public.json``, it joins the ridership anchor so
-``monthly_ridership_model.py`` and ``ridership_ml_model.py`` can test whether shuttle
-presence helps explain route-level ridership. Set ``ACTIVE_AS_OF`` (or ``--as-of``) to
-the anchor's period to count only shuttles active then; unknown dates count as active.
+and the transit-feeder subset (``shuttle_feeder_sites_served``). Set ``ACTIVE_AS_OF``
+(or ``--as-of``) to a date to count only shuttles active then; unknown dates count as
+active.
 
 Typical usage
 -------------
 Update the paths in the CONFIGURATION section (or pass the matching CLI flags, e.g.
-``--shuttles-csv``, ``--gtfs-dir``, ``--output-dir``) and run from a shell or a Jupyter
-notebook. Without ``--gtfs-dir`` the script runs in prep-only mode (no route rollup).
+``--shuttles-csv``, ``--gtfs-path``, ``--output-dir``) and run from a shell or a Jupyter
+notebook. Without ``--gtfs-path`` the script runs in prep-only mode (no route rollup).
 Run unedited in an interactive session, it prompts for the registry CSV and the
 optional GTFS folder instead of exiting.
 
@@ -88,7 +85,7 @@ SELF_PATH: Final[Path] = (
 # are read with the engines requirements.txt / ArcGIS Pro already bundle
 # (xlrd for legacy .xls, openpyxl for .xlsx).
 SHUTTLES_CSV = Path(r"data/private_shuttles.csv")  # the operator registry file
-GTFS_DIR: Path | None = None  # GTFS feed folder or .zip; None → skip the route rollup
+GTFS_PATH: Path | None = None  # GTFS feed folder or .zip; None → skip the route rollup
 OUTPUT_DIR = Path(r"output")  # where all outputs are written
 
 # Excel registries only: which sheet to read — a 0-based index or a sheet
@@ -125,8 +122,7 @@ WRITE_POI_LAYER = True
 POI_LAYER_FILENAME = "Private_Shuttle_Stops.shp"
 POI_ID_COLUMN = "NAME"
 
-# Output filenames. The coverage name matches the orchestrator registry's
-# private_shuttle_coverage_by_route.csv entry.
+# Output filenames.
 CLEAN_CSV_NAME = "private_shuttles_clean.csv"
 NEEDS_GEOCODING_CSV_NAME = "private_shuttles_needs_geocoding.csv"
 COVERAGE_CSV_NAME = "private_shuttle_coverage_by_route.csv"
@@ -137,7 +133,7 @@ ROUTE_FILTER: list[str] = []  # only these route_id values; empty = all
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 # Count only shuttles active on this date (e.g. "2026-06-01" — match it to the
-# ridership anchor's period). None counts every site regardless of its dates;
+# ridership period you compare against). None counts every site regardless of its dates;
 # sites with an unknown start or end date are always treated as active.
 ACTIVE_AS_OF: str | None = None
 
@@ -994,7 +990,7 @@ def run(
 
     Unset args fall back to the CONFIGURATION block, so ``m.SHUTTLES_CSV = ...;
     m.run()`` works after a plain import. The route rollup only runs when a
-    GTFS folder is configured (``GTFS_DIR`` or ``--gtfs-dir``); without one the
+    GTFS folder is configured (``GTFS_PATH`` or ``--gtfs-path``); without one the
     script is a pure registry-prep step. When *active_as_of* (or
     ``ACTIVE_AS_OF``) is set, the rollup counts only shuttles active on that
     date; the clean registry, worklist, and POI layer always keep every site.
@@ -1009,7 +1005,7 @@ def run(
             ``REQUIRE_RUN_LOG`` is enabled.
     """
     shuttles_csv = Path(SHUTTLES_CSV if shuttles_csv is None else shuttles_csv)
-    gtfs_dir = GTFS_DIR if gtfs_dir is None else Path(gtfs_dir)
+    gtfs_dir = GTFS_PATH if gtfs_dir is None else Path(gtfs_dir)
     output_dir = Path(OUTPUT_DIR if output_dir is None else output_dir)
     use_shape_buffer = USE_SHAPE_BUFFER if use_shape_buffer is None else use_shape_buffer
     buffer_dist_ft = BUFFER_DIST_FT if buffer_dist_ft is None else buffer_dist_ft
@@ -1061,7 +1057,7 @@ def run(
 
     coverage: pd.DataFrame | None = None
     if gtfs_dir is None:
-        logging.info("No GTFS folder configured; skipping the route coverage rollup.")
+        logging.info("No GTFS feed configured; skipping the route coverage rollup.")
     else:
         logging.info("Loading GTFS from %s", gtfs_dir)
         tables = _load_gtfs_tables(Path(gtfs_dir), need_shapes=use_shape_buffer)
@@ -1237,9 +1233,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Excel registries only: sheet name or 0-based index to read.",
     )
     parser.add_argument(
-        "--gtfs-dir",
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
         type=Path,
-        default=GTFS_DIR,
+        default=GTFS_PATH,
         help="GTFS feed folder or .zip; omit to skip the route rollup.",
     )
     parser.add_argument(
@@ -1327,8 +1325,8 @@ def _guided_path_setup(args: argparse.Namespace) -> bool:
         args.shuttles_csv = prompt_for_path(
             "Path to the private-shuttle registry (a CSV or Excel operator spreadsheet): "
         )
-        if args.gtfs_dir is None:
-            args.gtfs_dir = prompt_for_path(
+        if args.gtfs_path is None:
+            args.gtfs_path = prompt_for_path(
                 "GTFS feed folder or .zip for the route rollup (press Enter to skip it): ",
                 allow_skip=True,
             )
@@ -1370,7 +1368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         run(
             shuttles_csv=args.shuttles_csv,
-            gtfs_dir=args.gtfs_dir,
+            gtfs_dir=args.gtfs_path,
             output_dir=args.output_dir,
             use_shape_buffer=args.use_shape_buffer,
             buffer_dist_ft=args.buffer_ft,

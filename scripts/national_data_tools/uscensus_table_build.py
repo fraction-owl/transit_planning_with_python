@@ -8,7 +8,7 @@ statistics.
 
 Supports input as CSV, GZ, or ZIP files (containing '-Data.csv'), and can filter
 by county FIPS codes, listed inline (COUNTY_FIPS_FILTER) or in a text file
-(COUNTY_FIPS_FILE; see sample_data/county_fips_example.txt). Output may be
+(COUNTY_FIPS_FILE; see planning_settings_example/county_fips.txt). Output may be
 saved as a flat CSV. Tract counts are split across each tract's blocks by block
 population (P1) or households (H9), the same count allocation
 uscensus_tiger_join_gpd uses, so every count column can be summed over blocks;
@@ -76,7 +76,8 @@ COUNTY_FIPS_FILTER: list[str] = [
 ]
 
 #: Optional text file of county FIPS codes, one per line, used instead of
-#: COUNTY_FIPS_FILTER when set. See sample_data/county_fips_example.txt.
+#: COUNTY_FIPS_FILTER when set. See planning_settings_example/county_fips.txt;
+#: run_planning_tools.py --init writes an editable copy to planning_settings/.
 COUNTY_FIPS_FILE: str | Path | None = None  # e.g. r"C:\Data\county_fips.txt"
 
 # -----------------------------------------------------------------------------
@@ -214,8 +215,8 @@ def _dedupe_extracted_zip_members(paths: Sequence[str]) -> list[str]:
     """Drop loose '*-Data.csv' files that duplicate a '-Data.csv' member of a ZIP.
 
     ``_read_csv_any`` reads a Census ZIP's '-Data.csv' member directly, so when
-    the same archive has also been unzipped in place — which the feature-prep
-    orchestrator does by default, and a human may do manually — the scanned root
+    the same archive has also been unzipped in place — as a person or a calling
+    script may do — the scanned root
     holds both the ``*.zip`` and the extracted ``*-Data.csv``. Bucketing both
     would concatenate the identical table twice (duplicate GEO_ID rows). A loose
     CSV is treated as redundant only when its base name matches a member of a ZIP

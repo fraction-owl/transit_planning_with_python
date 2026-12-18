@@ -1,17 +1,15 @@
-"""Roll school counts and total enrollment up to GTFS routes for modeling joins.
+"""Roll school counts and total enrollment up to GTFS routes.
 
 This is an intermediate ("prep") script in the same spirit as
 ``points_of_interest_coverage_gpd.py`` and the route-level output of
 ``gtfs_service_demographics_gpd.py``: it turns a point layer of schools into a
-single, route-keyed feature table that the modeling pipeline
-(``scripts/modeling/prep_features_public.py`` → ``monthly_ridership_model.py``) can join onto the
-ridership anchor by ``route_id``.
+single, route-keyed feature table that can be joined to route-level ridership
+by ``route_id``.
 
 It buffers each route's stops (a simple fixed-radius catchment is intentional
 for now) and, for every route, counts the schools whose point falls inside the
 catchment and sums their enrollment. The result is one row per route_id with
-``schools_served`` and ``enrollment_served`` — the exact columns the orchestrator
-registry already describes for ``school_coverage_by_route.csv``.
+``schools_served`` and ``enrollment_served``.
 
 Inputs
 ------
@@ -33,7 +31,7 @@ Outputs
 Typical usage
 -------------
 Update the paths in the CONFIGURATION section (or pass the matching CLI flags,
-e.g. ``--gtfs-dir``, ``--schools-path``, ``--output-dir``) and run from a shell
+e.g. ``--gtfs-path``, ``--schools-path``, ``--output-dir``) and run from a shell
 or a Jupyter notebook.
 
 Assumptions
@@ -71,7 +69,7 @@ from shapely.ops import unary_union
 # === BEGIN CONFIG ===
 
 # Top-level directories
-GTFS_DIR = Path(r"data/gtfs")  # GTFS feed folder or .zip
+GTFS_PATH = Path(r"data/gtfs")  # GTFS feed folder or .zip
 # A school file may also be a .zip holding the shapefile.
 SCHOOLS_PATH = Path(r"data/schools")  # school point file, or a folder of them
 OUTPUT_DIR = Path(r"output")  # where the rollup CSV is written
@@ -110,7 +108,7 @@ ROUTE_FILTER: list[str] = []
 USE_SHAPE_BUFFER = False  # False → buffer stops (simple catchment); True → route geometry
 BUFFER_DIST_FT = 1320.0  # ¼ mile in feet
 
-# Output filename — matches the orchestrator registry's school_coverage_by_route.csv.
+# Output filename.
 OUTPUT_CSV_NAME = "school_coverage_by_route.csv"
 
 # Projected CRS used for buffering and the spatial join.
@@ -667,13 +665,13 @@ def run(
 ) -> pd.DataFrame:
     """Build the route-level school coverage rollup and write it to CSV.
 
-    Unset args fall back to the CONFIGURATION block, so ``m.GTFS_DIR = ...;
+    Unset args fall back to the CONFIGURATION block, so ``m.GTFS_PATH = ...;
     m.run()`` works after a plain import.
 
     Returns:
         The summary DataFrame that was written to disk.
     """
-    gtfs_dir = Path(GTFS_DIR if gtfs_dir is None else gtfs_dir)
+    gtfs_dir = Path(GTFS_PATH if gtfs_dir is None else gtfs_dir)
     schools_path = Path(SCHOOLS_PATH if schools_path is None else schools_path)
     output_dir = Path(OUTPUT_DIR if output_dir is None else output_dir)
     use_shape_buffer = USE_SHAPE_BUFFER if use_shape_buffer is None else use_shape_buffer
@@ -761,7 +759,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--gtfs-dir", type=Path, default=GTFS_DIR, help="GTFS feed folder or .zip.")
+    parser.add_argument(
+        "--gtfs-path",
+        "--gtfs-dir",  # earlier name, still accepted
+        dest="gtfs_path",
+        type=Path,
+        default=GTFS_PATH,
+        help="GTFS feed folder or .zip.",
+    )
     parser.add_argument(
         "--schools-path",
         type=Path,
@@ -813,7 +818,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 # was customized nowhere. Comparing args against the live CONFIG constants
 # instead would always match whenever a flag is omitted (argparse defaults to
 # those constants), wrongly blocking the edit-CONFIG-then-run workflow.
-_PLACEHOLDER_GTFS_DIR = Path(r"data/gtfs")
+_PLACEHOLDER_GTFS_PATH = Path(r"data/gtfs")
 _PLACEHOLDER_SCHOOLS_PATH = Path(r"data/schools")
 
 
@@ -833,7 +838,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     unset = [
         (name, flag)
         for name, flag, arg_value, config_value, placeholder in (
-            ("GTFS_DIR", "--gtfs-dir", args.gtfs_dir, GTFS_DIR, _PLACEHOLDER_GTFS_DIR),
+            ("GTFS_PATH", "--gtfs-path", args.gtfs_path, GTFS_PATH, _PLACEHOLDER_GTFS_PATH),
             (
                 "SCHOOLS_PATH",
                 "--schools-path",
@@ -853,7 +858,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     run(
-        gtfs_dir=args.gtfs_dir,
+        gtfs_dir=args.gtfs_path,
         schools_path=args.schools_path,
         output_dir=args.output_dir,
         use_shape_buffer=args.use_shape_buffer,

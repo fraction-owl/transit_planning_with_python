@@ -14,12 +14,12 @@ Standard tables are split by day type, found from GTFS and ``HOLIDAYS`` the same
 ``ridership_from_tides.py``. ``TRIP_TIME_BASIS`` places a trip in a time period and hour by
 its scheduled (default) or actual start; ``STOP_TIME_BASIS`` places a stop visit or a
 segment by the scheduled (default) or actual time at its stop. Time periods come from
-``TIME_PERIODS``, a ``TIME_PERIODS_FILE`` (see ``sample_data/time_periods_example.txt``)
+``TIME_PERIODS``, a ``TIME_PERIODS_FILE`` (see ``planning_settings_example/time_periods.txt``)
 or ``--time-period`` flags, and must cover the day exactly once.
 
 Inputs
 ------
-- TIDES ``stop_visits.csv`` and ``trips_performed.csv`` (for example from
+- TIDES stop_visits and trips_performed files in CSV or Parquet format (for example from
   ``convert_to_tides_stop_visits.py`` and ``convert_to_tides_trips_performed.py``), or a
   folder of each, combined by ``STOP_VISITS_PATTERN`` / ``TRIPS_PERFORMED_PATTERN``.
 - Optional: GTFS feeds covering the TIDES dates, and a time-periods ``.txt`` file.
@@ -109,6 +109,7 @@ OUTPUT_DIR: str = r"Path\To\Your\Output_Folder"
 # an earlier one is skipped; files with different columns or shared service dates
 # are reported. Repeated rows then meet the usual duplicate checks: exact copies are
 # dropped, and where copies differ the row from the earliest-named file is kept.
+# The two default patterns also match .parquet. Mixed folders need an explicit file.
 STOP_VISITS_PATTERN: str = "*stop_visits*.csv"
 TRIPS_PERFORMED_PATTERN: str = "*trips_performed*.csv"
 
@@ -194,8 +195,8 @@ TIME_PERIODS: Mapping[str, Tuple[str, str]] = {
 
 # Optional plain-text file of time periods. When set, it replaces TIME_PERIODS.
 # One period per line as "NAME = HH:MM - HH:MM"; blank lines and anything after
-# "#" are ignored. See sample_data/time_periods_example.txt. The same checks
-# apply. --time-period flags on the command line replace both.
+# "#" are ignored. See planning_settings_example/time_periods.txt. The same
+# checks apply. --time-period flags on the command line replace both.
 TIME_PERIODS_FILE: Optional[str] = None  # e.g. r"C:\Data\time_periods.txt"
 
 # DAY TYPES -------------------------------------------------------------------
@@ -244,7 +245,8 @@ MAX_TRIP_UNRECORDED_SHARE: float = 0.50
 EXCLUDE_FLAGGED_DATES: bool = False
 
 # FILTERS ---------------------------------------------------------------------
-# Optional route filters, matched against route_id as text. Empty = keep all.
+# Optional route filters, matched against route_id as text. Empty = keep all. They
+# apply before the date checks, so service on other routes cannot flag or drop a date.
 ROUTES_TO_INCLUDE: Sequence[str] = ()
 ROUTES_TO_EXCLUDE: Sequence[str] = ()
 
@@ -1573,11 +1575,62 @@ def parse_optional_date(value: Optional[str], setting: str) -> Optional[dt.date]
 # =============================================================================
 
 
+def _parquet_frame(
+    path: Path, keep_text: bool = False, columns: list[str] | None = None
+) -> pd.DataFrame:
+    """Read one flat TIDES file directly, preserving the CSV loader's null rules."""
+    try:
+        from importlib import import_module
+
+        import numpy as np
+
+        pa = import_module("pyarrow")
+        pq = import_module("pyarrow.parquet")
+    except (ImportError, OSError) as exc:
+        raise ValueError(
+            f"Reading {path.name} requires PyArrow in this Python environment."
+        ) from exc
+    try:
+        with path.open("rb") as source:
+            reader = pq.ParquetFile(source)
+            names = reader.schema_arrow.names
+            if not all(names) or len(names) != len(set(names)):
+                raise ValueError("Blank or duplicate column names")
+            if columns == []:
+                return pd.DataFrame(columns=names)
+            selected = None if columns is None else [c for c in columns if c in names]
+            table = reader.read(columns=selected)
+            # Convert typed native exports before pandas can round nullable integer IDs.
+            if any(field.type != pa.string() for field in table.schema):
+                table = table.cast(pa.schema([(c, pa.string()) for c in table.column_names]))
+            frame = table.to_pandas(ignore_metadata=True, strings_to_categorical=True)
+        # Match the installed CSV parser, including differences across pandas releases.
+        from pandas._libs.parsers import STR_NA_VALUES  # ty: ignore[import-not-found]
+
+        missing = {""} if keep_text else STR_NA_VALUES
+        # Normalize distinct labels once. A code of -1 selects the final null entry.
+        result = {}
+        for name in frame.columns:
+            column = frame[name]
+            if not isinstance(column.dtype, pd.CategoricalDtype):
+                result[name] = column.mask(column.isin(missing) | column.isna(), np.nan)
+                continue
+            labels = column.cat.categories
+            lookup = np.empty(len(labels) + 1, dtype=object)
+            lookup[:-1] = labels.to_numpy()
+            lookup[:-1][labels.isin(missing)] = np.nan
+            lookup[-1] = np.nan
+            result[name] = lookup[column.cat.codes.to_numpy()]
+        return pd.DataFrame(result, copy=False)
+    except Exception as exc:
+        raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
+
+
 def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFrame:
-    """Read a TIDES CSV with every column as text.
+    """Read TIDES CSV or Parquet with every column as text.
 
     Args:
-        path: The CSV file.
+        path: The CSV or Parquet file.
         table: The table's name, for error messages.
         keep_text: Treat only empty fields as blank, keeping placeholder text
             such as ``n/a`` or ``NULL`` (which pandas would otherwise blank), so
@@ -1587,8 +1640,13 @@ def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFr
         The table, all columns as strings.
 
     Raises:
-        InputDataError: If the file is empty or cannot be parsed as CSV.
+        InputDataError: If the file is empty or cannot be read.
     """
+    if path.suffix.casefold() == ".parquet":
+        try:
+            return _parquet_frame(path, keep_text)
+        except ValueError as exc:
+            raise InputDataError(f"Could not read {table}: {exc}") from exc
     try:
         if keep_text:
             return pd.read_csv(
@@ -1600,10 +1658,10 @@ def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFr
 
 
 def tides_input_files(path: Path, pattern: str, table: str) -> List[Path]:
-    """Return the CSVs to read for one table: *path* itself, or its folder's matches.
+    """Return the files to read for one table: *path* itself, or its folder's matches.
 
     Args:
-        path: A CSV file, or a folder of them.
+        path: A CSV or Parquet file, or a folder of them.
         pattern: ``fnmatch`` filename pattern for a folder, compared without regard
             to case; subfolders are not searched.
         table: The table's name, for messages.
@@ -1617,11 +1675,24 @@ def tides_input_files(path: Path, pattern: str, table: str) -> List[Path]:
     if not path.is_dir():
         return [path]
     wanted = pattern.casefold()
+    patterns = {wanted}
+    if wanted in {"*stop_visits*.csv", "*trips_performed*.csv"}:
+        patterns.add(wanted[:-4] + ".parquet")
     files = sorted(
-        (p for p in path.iterdir() if p.is_file() and fnmatch.fnmatch(p.name.casefold(), wanted)),
+        (
+            p
+            for p in path.iterdir()
+            if p.is_file() and any(fnmatch.fnmatch(p.name.casefold(), item) for item in patterns)
+        ),
         # By stem first, so "x.csv" comes before a re-download "x (1).csv".
         key=lambda p: (p.stem.casefold(), p.name.casefold()),
     )
+    formats = {p.suffix.casefold() for p in files}
+    if {".csv", ".parquet"} <= formats:
+        raise InputDataError(
+            f"Both CSV and Parquet match {table} in {path}. Select a single file, "
+            "a separate folder or an explicit format-specific pattern."
+        )
     if not files:
         raise InputDataError(f"No {table} file in '{path}' matches '{pattern}'.")
     return files
@@ -1637,7 +1708,7 @@ def _file_digest(path: Path) -> str:
 
 
 def load_tides_table(path: Path, table: str, pattern: str) -> Tuple[pd.DataFrame, List[Path]]:
-    """Read one TIDES table from a CSV, or combine a folder's matching CSVs.
+    """Read one TIDES table from CSV or Parquet, optionally combining matching files.
 
     Files are read in name order. A file with the same bytes as an earlier one is
     skipped. Files whose columns differ from the first file's, or that share service
@@ -1645,7 +1716,7 @@ def load_tides_table(path: Path, table: str, pattern: str) -> Tuple[pd.DataFrame
     (:func:`dedupe_stop_visits`, :func:`join_trips`), which keep the first copy.
 
     Args:
-        path: A CSV file, or a folder of them.
+        path: A CSV or Parquet file, or a folder of them.
         table: The table's name, for messages.
         pattern: Filename pattern for a folder (see :func:`tides_input_files`).
 
@@ -1653,7 +1724,7 @@ def load_tides_table(path: Path, table: str, pattern: str) -> Tuple[pd.DataFrame
         The combined table, all columns as text, and the files read.
 
     Raises:
-        InputDataError: If no file matches or a file cannot be parsed as CSV.
+        InputDataError: If no file matches or a file cannot be read.
     """
     files = tides_input_files(path, pattern, table)
     if len(files) == 1:
@@ -4408,6 +4479,56 @@ def filter_routes(
     return out
 
 
+def scope_routes(
+    stop_visits: pd.DataFrame,
+    trips_performed: pd.DataFrame,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Keep the trips on the routes analyzed and drop the stop visits of the other trips.
+
+    Runs before any date statistic, so cancellations, duplicates or missing records on a
+    route outside the filters cannot flag or exclude a service date. A visit whose trip is
+    absent from ``trips_performed`` has no known route; it is kept, so :func:`join_trips`
+    still reports it.
+
+    Args:
+        stop_visits: The TIDES ``stop_visits`` table as read.
+        trips_performed: The TIDES ``trips_performed`` table as read.
+        include: Route IDs to keep; empty keeps all.
+        exclude: Route IDs to drop.
+
+    Returns:
+        ``(stop_visits, trips_performed)`` limited to the routes analyzed.
+
+    Raises:
+        InputDataError: If no trip is left on the routes analyzed.
+    """
+    if not include and not exclude:
+        return stop_visits, trips_performed
+    route = trips_performed["route_id"].fillna("").astype(str).str.strip()
+    keep = ~route.isin({str(r).strip() for r in exclude})
+    if include:
+        keep &= route.isin({str(r).strip() for r in include})
+    if not keep.any():
+        raise InputDataError(
+            "No trips_performed rows are left after the route filters; check "
+            "ROUTES_TO_INCLUDE / ROUTES_TO_EXCLUDE."
+        )
+    keys = ["service_date", "trip_id_performed"]
+    if not keep.all() and all(c in stop_visits.columns for c in keys):
+        trip_keys = trips_performed[keys].assign(
+            service_date=_parse_dates(trips_performed["service_date"])
+        )
+        visit_keys = pd.MultiIndex.from_frame(
+            stop_visits[keys].assign(service_date=_parse_dates(stop_visits["service_date"]))
+        )
+        other = visit_keys.isin(pd.MultiIndex.from_frame(trip_keys.loc[~keep]))
+        other &= ~visit_keys.isin(pd.MultiIndex.from_frame(trip_keys.loc[keep]))
+        stop_visits = stop_visits.loc[~other]
+    return stop_visits, trips_performed.loc[keep]
+
+
 def label_blank_groups(
     df: pd.DataFrame, group_cols: Sequence[str], warn: bool = True
 ) -> pd.DataFrame:
@@ -5176,6 +5297,10 @@ def run(settings: RunSettings) -> RunResult:
     )
     if settings.routes_to_include or settings.routes_to_exclude:
         _require_columns(trips, ["route_id"], "trips_performed", "the route filters need")
+    # Limit both tables before any date statistic, so other routes cannot flag a date.
+    stop_visits, trips = scope_routes(
+        stop_visits, trips, settings.routes_to_include, settings.routes_to_exclude
+    )
 
     stop_visits, duplicate_stats = dedupe_stop_visits(stop_visits)
     # Neither step may stop the run yet: the date audit below is written first.
@@ -5627,12 +5752,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--stop-visits",
         default=STOP_VISITS_PATH,
-        help="TIDES stop_visits CSV, or a folder whose matching CSVs are combined.",
+        help="TIDES stop_visits CSV or Parquet, or a folder whose matching files are combined.",
     )
     p.add_argument(
         "--trips-performed",
         default=TRIPS_PERFORMED_PATH,
-        help="TIDES trips_performed CSV, or a folder whose matching CSVs are combined.",
+        help="TIDES trips_performed CSV or Parquet, or a folder whose matching files are combined.",
     )
     p.add_argument(
         "--stop-visits-pattern",

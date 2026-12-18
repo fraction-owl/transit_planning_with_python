@@ -52,12 +52,31 @@ Participation is welcome from anyone, whether you’re new to Python, an experie
   - This keeps each script self-contained and easier for beginners to understand, run, and modify.
 - The `utils/` directory holds the **canonical version** of shared functions. Any differences between a script’s local copy and the canonical version will be flagged in CI.
 
+## 🗂️ Data Standards
+
+For scheduled service and observed operations/ridership, analysis scripts should use standard data models wherever available. Vendor-specific AVL and APC handling belongs in converters.
+
+| Data category | Preferred standard |
+|---|---|
+| Scheduled service | GTFS |
+| Observed operations and ridership | TIDES |
+| Scheduled operational movements | TODS |
+| Operational data storage | Parquet or CSV |
+| AVL/APC vendor exports | Conversion tools only |
+
+- **AVL and APC exports go through a converter.** A script that reads an AVL or APC export (CLEVER, for example) is a converter: it goes in `scripts/conversion_tools/` and writes TIDES (see File Organization). Analysis scripts read the TIDES tables, not the export.
+- **The runner converts, checks, then analyzes.** When the selected jobs need raw exports converted, `run_planning_tools.py` runs the converter first, then TIDES QA/QC (`tides_qaqc`), then the analysis. It does this for CLEVER today.
+- **One OTP calculation.** `otp_runtime_from_tides.py` is the reference for on-time performance. Other scripts that score OTP should give the same result for the same TIDES input.
+- **Keep the vendor input until the TIDES path matches it.** When an analysis script moves from a vendor export to TIDES, keep the vendor input working until a test shows that the TIDES path produces the same outputs, for example by converting a sample export and comparing the two runs. Then retire the vendor input and remove vendor terms such as `_from_avl` from the script's name.
+- Some scripts still read AVL exports directly: `runtime_workflow.py` (prepared CLEVER trip and timepoint exports, with no TIDES input yet), `trip_runtime_diagnostics_from_avl.py` (vendor trip CSVs as well as TIDES `trips_performed`) and `otp_by_timepoint_from_avl.py` (the vendor OTP-by-timepoint CSV as well as a joined TIDES table).
+
 ## ⚙️ Runtime Behavior
 
+- **Never modify input data, in any way.** Don't edit, overwrite, delete, move or rename a file the script reads, or change its attributes (such as a read-only flag). Don't add fields, rows or a spatial index to an input shapefile or feature class: do that work on a copy (`in_memory`, a scratch GDB, a DataFrame). Logs are exempt: a script may write or overwrite a log, including a `_runlog.txt` passed back in as settings. When an input needs fixing, the script may tell the user what to fix: log the problem and exit, or, when `stdin_is_interactive()` (copied from `utils/cli_helpers.py`) is true, prompt for a correction and apply it to the copy only. See `PROMPT_FOR_FIXES` in `scripts/ridership_tools/ntd_monthly_trends_export.py`.
 - Prefer the `logging` module over `print()` for all success messages, diagnostics, or warnings.
 - Implement **graceful, actionable error handling** — no cryptic tracebacks.
 - Use placeholder filenames that are clean, minimal, and safe to run (e.g., r"Path\\To\\Output_Folder", "input_data.csv").
-- **Read or write a preferred format.** The preferred data formats are GTFS, GBFS, TIDES, TODS, CSV, and shapefiles, and each script should read or write at least one of them. Other formats — vendor exports, GeoJSON, GeoPackage, Excel, and so on — can be used alongside them, e.g. to read an agency's ridecheck export or to write a GeoJSON copy next to a shapefile.
+- **Read or write a preferred format.** The preferred data formats are GTFS, GBFS, TIDES, TODS, CSV, and shapefiles, and each script should read or write at least one of them. Other formats — vendor exports, GeoJSON, GeoPackage, Excel, and so on — can be used alongside them, e.g. to read an agency's ridecheck export or to write a GeoJSON copy next to a shapefile. AVL and APC exports are the exception: only converters read them (see Data Standards).
 - **Accept inputs zipped or unzipped.** Scripts that read a GTFS feed should accept either the unzipped feed folder or the `.zip` as published, including a zip whose files sit inside one wrapper folder; copy `load_gtfs_data` from `utils/gtfs_helpers.py` to get this, or `open_gtfs_file` when a script reads a file with its own options (`usecols`, `keep_default_na=False`, the `csv` module). This includes `_arcpy` scripts: both helpers open the zip with Python's own `zipfile` module, which ArcGIS Pro's Python includes, so no ArcPy tool ever sees the zip. GeoPandas scripts that read a shapefile should accept either the `.shp` or a `.zip` containing it; copy `load_shapefile` from `utils/shapefile_helpers.py` rather than passing the path straight to `gpd.read_file`, which opens a simple zipped shapefile on its own but fails when the shapefile sits in a subfolder of the zip and loads only the first one when the zip holds several. The shapefile rule does not cover `_arcpy` scripts: they pass ArcPy tools a path to a `.shp` on disk and do not read zipped shapefiles, so unzip the shapefile and point the script at the `.shp`. Some existing scripts still accept only a folder or a `.shp`.
 - **Output paths are a directory constant plus separate filename constant(s).** Define `OUTPUT_DIR` (a folder) in the CONFIGURATION block, then join it with a separate `*_FILENAME`/`*_NAME` constant (e.g., `OUTPUT_DIR / OUTPUT_FILENAME`) to build each output path. This confines the only hand-edited, backslash-prone value to the directory, and lets users redirect every output by changing one line. If a script writes a dynamically-named or per-loop set of outputs (one file per route, service_id, etc.), define `OUTPUT_DIR` only for those files — see `gtfs_schedule_exporter.py`, which also names its fixed outputs with `*_FILENAME` constants. For a fixed set of named outputs, see `route_transfer_calculator.py` (`OUTPUT_DIR` + `SUMMARY_FILENAME`/`DETAIL_FILENAME`).
 - **Path settings say what they point to.** In the CONFIGURATION block, name folder settings `*_DIR` or `*_FOLDER`, and single-file settings `*_PATH`, `*_FILE`, or a format ending such as `*_CSV` or `*_SHP`. A setting that deliberately accepts more than one kind (a GTFS feed as a folder or `.zip`; a shapefile as `.shp` or `.zip`; a folder or a single file) uses `*_PATH`, and its comment names the kinds accepted. Output paths follow the directory-plus-filename rule above. Some existing settings don't follow this yet; see issue #230.
@@ -89,6 +108,7 @@ New or modified scripts under `scripts/` **must be manually tested** before open
 - [ ] Script runs end-to-end with appropriate logging output.
 - [ ] Configuration section at the top is clear and minimal; defaults produce a safe no-op or sample run.
 - [ ] Input/output paths are valid; exported files are created with expected names and sizes.
+- [ ] Input files are unchanged after the run (same size and modified time; no new fields on input shapefiles or feature classes).
 - [ ] A `_runlog.txt` sidecar is created alongside the output file and contains the correct configuration block, timestamp, and source path.
 - [ ] Error messages are actionable (no cryptic tracebacks for expected user mistakes).
 - [ ] Runtime is reasonable on a small sample dataset; no hidden network or large temporary files.
@@ -194,7 +214,7 @@ Guidelines:
   ```python
   See Also:
       - ``otp_runtime_from_tides.py``
-      - ``prep_features_private.py``
+      - ``otp_by_route.py``
   ```
 
   `dev_tools/check_style.py` (`docstring_script_refs` check) flags any `.py` filename in a module
