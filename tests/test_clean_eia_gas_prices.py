@@ -14,7 +14,7 @@ import pytest
 
 from scripts.national_data_tools import clean_eia_gas_prices as mod
 
-FIXTURE_CSV = Path("tests/fixtures/PET_PRI_GND_DCUS_NUS_W_Data_1__sample.csv")
+FIXTURE_CSV = Path("tests/fixtures/other_federal/PET_PRI_GND_DCUS_NUS_W_Data_1__sample.csv")
 
 
 # ---------------------------------------------------------------------------

@@ -1,16 +1,18 @@
-"""Generate a mock AVL/APC trip-statistics export for Mock DC Transit.
+"""Generate mock AVL/APC exports for Mock DC Transit.
 
-Writes one workbook in the layout of a vendor APC "statistics by route and trip"
-export (``STATISTICS_BY_ROUTE_AND_TRIP.XLSX``, the file ``load_factor_monitor.py``
-reads): one row per surveyed scheduled trip, each value an average over the dates
-the trip was observed, in the vendor's 42 columns and order.
+Writes two workbooks in the layouts of vendor APC exports. The values are rolled up
+from the mock TIDES tables (``tests/fixtures/tides/``, written by
+``generate_mock_tides.py``), and the schedule side comes from the mock GTFS feed
+those tables were drawn from, so each export agrees with both. Like a vendor export,
+each covers one day type: the runs of SERVICE_ID's GTFS trips that are ``In service``
+in ``trips_performed.csv`` and not Canceled (the observed runs).
 
-The values are rolled up from the mock TIDES tables (``tests/fixtures/tides/``,
-written by ``generate_mock_tides.py``), and the schedule side comes from the mock
-GTFS feed those tables were drawn from, so the export agrees with both:
+The trip-statistics export (``STATISTICS_BY_ROUTE_AND_TRIP.XLSX``, the file
+``load_factor_monitor.py`` reads) has one row per surveyed scheduled trip, each value
+an average over the dates the trip was observed, in the vendor's 42 columns and order:
 
-- Rows: each GTFS trip of SERVICE_ID with at least one ``In service`` run in
-  ``trips_performed.csv`` that is not Canceled. ``TRIPS_COUNT`` is the number of runs.
+- Rows: each GTFS trip of SERVICE_ID with at least one observed run. ``TRIPS_COUNT``
+  is the number of runs.
 - Trip: ``ROUTE_NAME`` is the GTFS ``route_short_name`` (the key the stops ridership
   joiners match on) and ``ROUTE_NUMBER`` its leading digits. ``DIRECTION_NAME`` is
   the trip headsign in capitals. ``TRIP_NUMBER`` is the number ending the
@@ -41,6 +43,32 @@ GTFS feed those tables were drawn from, so the export agrees with both:
   vendor export's trip rows. ``LOAD_DURATION``, ``LOAD_DURATION_ALT`` and
   ``TRAFFIC_PRIORITY`` are 0.
 
+The ridership export (``RIDERSHIP_BY_ROUTE_AND_STOP_(ALL_TIME_PERIODS).XLSX``, the
+file ``data_request_by_stop_processor.py`` reads) has one row per route, direction,
+stop and time period, in the vendor's 23 columns and order. Its rows are the Weekday
+rows of ``ridership_from_tides.py``'s ``route_direction_stop`` level crossed with its
+``time_period`` cut, run with TIME_PERIODS and the mock GTFS feed:
+
+- Visits: the observed runs' stop visits, Skipped ones left out. Each falls in a time
+  period by its clock time, the first of TIME_COLUMNS that is filled.
+- Averages: ``BOARD_ALL``, ``ALIGHT_ALL`` and ``LOAD_ALL`` (``departure_load``) are sums
+  over the row's visits divided by the service dates with any visit, rounded to 2
+  places, as ``ridership_from_tides.py`` computes ``avg_daily_boardings``.
+  ``WHEELCHAIR_ALL``, ``KNEEL_ALL`` and ``BICYCLE_ALL`` count the visits with a ramp or
+  lift, kneel or bike rack deployed, the same way. ``MAX_LOAD_ALL`` is the largest
+  part of ``LOAD_ALL`` from one scheduled trip. ``AVG_SERVICED`` is the share of the
+  visits with a boarding or alighting.
+- Trips: ``TRIPS_ALL`` counts the scheduled trips behind the row (its rows in the
+  ``trip_stop`` level), ``TRIPS_GROSS`` the runs (``trips_observed``), and
+  ``VEHICLE_SEATS_ALL`` is ``TRIPS_ALL`` times BUS_CAPACITY.
+- Route and stop: ``ROUTE_NUMBER``, ``DIRECTION_NAME`` and ``DIRECTION_NAME_ALT`` as
+  above; ``ROUTE_NAME`` is the ``route_short_name`` as text, as in the vendor export.
+  ``STOP_ID``, ``STOP_DISPLAY`` and ``STOP_KEY`` are the GTFS ``stop_id`` (text, where
+  the vendor's are numbers) and ``STOP`` its ``stop_name``. ``SORT_ORDER`` is ten times
+  the stop's place on the route-direction's longest trip, and ``TRAVEL_DIRECTION`` the
+  compass point (N, E, S or W) nearest the heading from the stop to the next one.
+- ``TIME_PERIOD`` names the vendor's periods; ``TIME_PERIOD_SORT`` numbers them.
+
 Workbook bytes are reproducible: document properties and ZIP timestamps are fixed.
 
 Inputs:
@@ -48,7 +76,8 @@ Inputs:
     - TIDES_DIR: a folder holding the mock trips_performed.csv and stop_visits.csv.
 
 Outputs:
-    <OUTPUT_DIR>/mock_statistics_by_route_and_trip_dc.xlsx. Copy it to
+    <OUTPUT_DIR>/mock_statistics_by_route_and_trip_dc.xlsx and
+    <OUTPUT_DIR>/mock_ridership_by_route_and_stop_dc.xlsx. Copy them to
     tests/fixtures/avl_apc_exports/.
 """
 
@@ -57,10 +86,12 @@ from __future__ import annotations
 import datetime as dt
 import io
 import logging
+import math
 import re
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import pandas as pd
 from openpyxl import Workbook
@@ -76,15 +107,40 @@ TIDES_DIR: Final[Path] = REPO_ROOT / "tests" / "fixtures" / "tides"
 
 OUTPUT_DIR: Final[Path] = Path("./fixtures_generated")
 OUTPUT_NAME: Final[str] = "mock_statistics_by_route_and_trip_dc.xlsx"
-# The sheet name of the vendor export this layout follows.
+RIDERSHIP_OUTPUT_NAME: Final[str] = "mock_ridership_by_route_and_stop_dc.xlsx"
+# The sheet names of the vendor exports these layouts follow.
 SHEET_NAME: Final[str] = "Temporary_Query"
+RIDERSHIP_SHEET_NAME: Final[str] = "Temporary_Query_Detail"
 
 # GTFS service_id to report. A vendor export covers one day type, so the
 # Saturday, Sunday and holiday runs in the TIDES tables are left out.
 SERVICE_ID: Final[str] = "weekday"
 
-# Seated capacity behind MAX_LOAD_P: load_factor_monitor.py's BUS_CAPACITY default.
+# Seated capacity behind MAX_LOAD_P and VEHICLE_SEATS_ALL: load_factor_monitor.py's
+# BUS_CAPACITY default.
 BUS_CAPACITY: Final[int] = 39
+
+# Time periods of the ridership export, in ridership_from_tides.py's TIME_PERIODS form:
+# {name: ("HH:MM", "HH:MM")}, start inclusive, end exclusive, an end earlier than the
+# start wrapping past midnight. The names are the vendor's; the windows are those of
+# planning_settings_example/time_periods.txt. Together they cover the day once.
+TIME_PERIODS: Final[dict[str, tuple[str, str]]] = {
+    "AM Early": ("04:00", "06:00"),
+    "AM Peak": ("06:00", "09:00"),
+    "Midday": ("09:00", "15:00"),
+    "PM Peak": ("15:00", "18:00"),
+    "PM Late": ("18:00", "22:00"),
+    "PM Nite": ("22:00", "04:00"),
+}
+
+# stop_visits columns tried in order for a visit's clock time: ridership_from_tides.py's
+# TIME_COLUMNS default.
+TIME_COLUMNS: Final[tuple[str, ...]] = (
+    "actual_departure_time",
+    "actual_arrival_time",
+    "schedule_departure_time",
+    "schedule_arrival_time",
+)
 
 # On-time window in minutes, inclusive: otp_runtime_from_tides.py's defaults.
 EARLY_MIN: Final[float] = -1.0
@@ -145,8 +201,36 @@ COLUMNS: Final[list[str]] = [
     "ONTIME",
     "TRIPS_COUNT",
 ]
+RIDERSHIP_COLUMNS: Final[list[str]] = [
+    "ROUTE_NUMBER",
+    "ROUTE_NAME",
+    "DIRECTION_NAME",
+    "DIRECTION_NAME_ALT",
+    "SORT_ORDER",
+    "STOP",
+    "STOP_ID",
+    "STOP_DISPLAY",
+    "TRAVEL_DIRECTION",
+    "TIME_PERIOD",
+    "TIME_PERIOD_SORT",
+    "BICYCLE_ALL",
+    "WHEELCHAIR_ALL",
+    "KNEEL_ALL",
+    "BOARD_ALL",
+    "ALIGHT_ALL",
+    "LOAD_ALL",
+    "MAX_LOAD_ALL",
+    "VEHICLE_SEATS_ALL",
+    "TRIPS_ALL",
+    "AVG_SERVICED",
+    "STOP_KEY",
+    "TRIPS_GROSS",
+]
 SORTING_LABEL: Final[str] = "Route and Trip"
 FEET_PER_MILE: Final[float] = 5280.0
+MINUTES_PER_DAY: Final[int] = 24 * 60
+# A TIDES timestamp's clock time, read as written (ridership_from_tides.py's pattern).
+ISO_CLOCK_RE: Final[str] = r"^\d{4}-\d{2}-\d{2}[T ](\d{2}):(\d{2})"
 TRUE_VALUES: Final[frozenset[str]] = frozenset({"true", "1", "t", "yes", "y"})
 
 # =============================================================================
@@ -294,8 +378,13 @@ def _otp_class(visits: pd.DataFrame) -> pd.Series:
     return out
 
 
-def run_measures(tides_dir: Path, runs: pd.DataFrame, distances: pd.DataFrame) -> pd.DataFrame:
-    """Return per-run passenger, dwell, OTP and equipment measures from stop_visits.csv."""
+def read_visits(tides_dir: Path, runs: pd.DataFrame) -> pd.DataFrame:
+    """Return the stop visits of *runs* from stop_visits.csv, Skipped ones included.
+
+    Adds ``trip_id_scheduled``, ``on`` and ``off`` (both doors summed) and the
+    ``wheelchair`` (ramp or lift), ``kneel`` and ``bike`` deployment flags. Blank
+    numbers read as 0.
+    """
     visits = pd.read_csv(tides_dir / "stop_visits.csv", dtype=str, keep_default_na=False)
     visits = visits.loc[visits["trip_id_performed"].isin(set(runs["trip_id_performed"]))].copy()
     visits = visits.merge(runs[["trip_id_performed", "trip_id_scheduled"]], on="trip_id_performed")
@@ -314,12 +403,18 @@ def run_measures(tides_dir: Path, runs: pd.DataFrame, distances: pd.DataFrame) -
         visits[col] = pd.to_numeric(visits[col].replace("", "0"))
     visits["on"] = visits["boarding_1"] + visits["boarding_2"]
     visits["off"] = visits["alighting_1"] + visits["alighting_2"]
-    visits["otp"] = _otp_class(visits)
-    not_skipped = visits["schedule_relationship"].str.lower() != "skipped"
-    visits["serviced"] = ((visits["on"] + visits["off"]) > 0).where(not_skipped)
     visits["wheelchair"] = (visits["ramp_deployed_time"] > 0) | (visits["lift_deployed_time"] > 0)
     visits["kneel"] = visits["kneel_deployed_time"] > 0
     visits["bike"] = is_true(visits["bike_rack_deployed"])
+    return visits
+
+
+def run_measures(tides_dir: Path, runs: pd.DataFrame, distances: pd.DataFrame) -> pd.DataFrame:
+    """Return per-run passenger, dwell, OTP and equipment measures from stop_visits.csv."""
+    visits = read_visits(tides_dir, runs)
+    visits["otp"] = _otp_class(visits)
+    not_skipped = visits["schedule_relationship"].str.lower() != "skipped"
+    visits["serviced"] = ((visits["on"] + visits["off"]) > 0).where(not_skipped)
 
     # Passenger miles: each scheduled visit's departing load over the distance to the
     # next scheduled visit on the same run.
@@ -438,14 +533,198 @@ def build_rows(
     return rows
 
 
-def workbook_bytes(rows: list[dict[str, object]]) -> bytes:
+def hhmm_minutes(text: str) -> int:
+    """Return minutes after midnight for an ``HH:MM`` clock time (``24:00`` is 1440)."""
+    hours, minutes = (int(part) for part in text.split(":"))
+    return hours * 60 + minutes
+
+
+def period_lookup(periods: dict[str, tuple[str, str]] = TIME_PERIODS) -> list[str]:
+    """Return the name of the period each minute of the day falls in.
+
+    Raises:
+        ValueError: If two periods overlap or the periods leave a minute uncovered.
+    """
+    lookup = [""] * MINUTES_PER_DAY
+    for name, (start_text, end_text) in periods.items():
+        start = hhmm_minutes(start_text)
+        length = (hhmm_minutes(end_text) - start) % MINUTES_PER_DAY or MINUTES_PER_DAY
+        for offset in range(length):
+            minute = (start + offset) % MINUTES_PER_DAY
+            if lookup[minute]:
+                raise ValueError(f"TIME_PERIODS {lookup[minute]!r} and {name!r} overlap.")
+            lookup[minute] = name
+    if "" in lookup:
+        raise ValueError("TIME_PERIODS leave part of the day uncovered.")
+    return lookup
+
+
+def clock_minutes(visits: pd.DataFrame) -> pd.Series:
+    """Return each visit's clock time in minutes after midnight, from TIME_COLUMNS in order.
+
+    Raises:
+        ValueError: If a visit has none of TIME_COLUMNS filled.
+    """
+    minutes = pd.Series(float("nan"), index=visits.index)
+    for col in TIME_COLUMNS:
+        parts = visits[col].str.extract(ISO_CLOCK_RE).astype(float)
+        minutes = minutes.fillna(parts[0] * 60 + parts[1])
+    if minutes.isna().any():
+        raise ValueError(
+            f"{int(minutes.isna().sum())} stop visit(s) have no time in {', '.join(TIME_COLUMNS)}."
+        )
+    return minutes.astype(int)
+
+
+def compass_point(lat1: float, lon1: float, lat2: float, lon2: float) -> str:
+    """Return N, E, S or W: the compass point nearest the heading from point 1 to point 2."""
+    east = (lon2 - lon1) * math.cos(math.radians((lat1 + lat2) / 2))
+    heading = math.degrees(math.atan2(east, lat2 - lat1)) % 360
+    return "NESW"[int((heading + 45) // 90) % 4]
+
+
+def pattern_stops(gtfs_zip: Path, schedule: pd.DataFrame) -> pd.DataFrame:
+    """Return each route-direction's stops in the order of its longest trip.
+
+    Ties for the longest trip go to the lowest trip_id. Columns: route_id,
+    direction_id, stop_id, stop_name, sort_order (ten times the stop's place) and
+    travel_direction (:func:`compass_point` toward the next stop; the last stop
+    takes the heading from the stop before it).
+
+    Raises:
+        ValueError: If that trip serves a stop twice, which would give one
+            ridership row two SORT_ORDER values.
+    """
+    stop_times = read_gtfs_table(gtfs_zip, "stop_times.txt")
+    stop_times = stop_times.loc[stop_times["trip_id"].isin(set(schedule["trip_id"]))]
+    stop_times = stop_times.assign(seq=stop_times["stop_sequence"].astype(int))
+    stop_times = stop_times.sort_values(["trip_id", "seq"])
+    trips = schedule.assign(n_stops=schedule["trip_id"].map(stop_times["trip_id"].value_counts()))
+    longest = trips.sort_values(["n_stops", "trip_id"], ascending=[False, True]).drop_duplicates(
+        ["route_id", "direction_id"]
+    )
+    stops = read_gtfs_table(gtfs_zip, "stops.txt").set_index("stop_id")
+    rows = []
+    for trip in longest.itertuples(index=False):
+        ids = stop_times.loc[stop_times["trip_id"] == trip.trip_id, "stop_id"].tolist()
+        if len(set(ids)) < len(ids):
+            raise ValueError(f"GTFS trip {trip.trip_id} serves a stop twice.")
+        lat = stops.loc[ids, "stop_lat"].astype(float).tolist()
+        lon = stops.loc[ids, "stop_lon"].astype(float).tolist()
+        for i, stop_id in enumerate(ids):
+            a, b = (i, i + 1) if i + 1 < len(ids) else (i - 1, i)
+            rows.append(
+                {
+                    "route_id": trip.route_id,
+                    "direction_id": trip.direction_id,
+                    "stop_id": stop_id,
+                    "stop_name": stops.loc[stop_id, "stop_name"],
+                    "sort_order": (i + 1) * 10,
+                    "travel_direction": compass_point(lat[a], lon[a], lat[b], lon[b]),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def build_ridership_rows(
+    gtfs_path: Path = GTFS_PATH, tides_dir: Path = TIDES_DIR, service_id: str = SERVICE_ID
+) -> list[dict[str, object]]:
+    """Return the ridership export rows, ordered by route, direction, stop and period."""
+    schedule = load_schedule(gtfs_path, service_id)
+    runs = observed_runs(tides_dir, schedule["trip_id"])
+    visits = read_visits(tides_dir, runs)
+    visits = visits.loc[visits["schedule_relationship"].str.lower() != "skipped"]
+    days = visits["service_date"].nunique()
+    visits = visits.merge(
+        schedule[["trip_id", "route_id", "direction_id"]],
+        left_on="trip_id_scheduled",
+        right_on="trip_id",
+    )
+    lookup = period_lookup()
+    visits["period"] = clock_minutes(visits).map(lambda minute: lookup[minute])
+    visits["serviced"] = (visits["on"] + visits["off"]) > 0
+
+    keys = ["route_id", "direction_id", "stop_id", "period"]
+    grouped = visits.groupby(keys)
+    rows = grouped.agg(
+        on=("on", "sum"),
+        off=("off", "sum"),
+        load=("departure_load", "sum"),
+        bicycles=("bike", "sum"),
+        wheelchairs=("wheelchair", "sum"),
+        kneels=("kneel", "sum"),
+        serviced=("serviced", "mean"),
+        trips=("trip_id_scheduled", "nunique"),
+        runs=("trip_id_performed", "nunique"),
+    )
+    trip_loads = visits.groupby([*keys, "trip_id_scheduled"])["departure_load"].sum()
+    rows["max_trip_load"] = trip_loads.groupby(level=keys).max()
+    rows = rows.reset_index()
+
+    stops = pattern_stops(gtfs_path, schedule)
+    rows = rows.merge(stops, on=["route_id", "direction_id", "stop_id"], how="left")
+    if rows["sort_order"].isna().any():
+        off_pattern = rows.loc[rows["sort_order"].isna(), "stop_id"].iloc[0]
+        raise ValueError(f"Stop {off_pattern} is not on its route-direction's longest trip.")
+    names = schedule.sort_values("trip_id").drop_duplicates(["route_id", "direction_id"])
+    rows = rows.merge(
+        names[["route_id", "direction_id", "route_short_name", "headsign"]],
+        on=["route_id", "direction_id"],
+    )
+    period_sort = {name: i for i, name in enumerate(TIME_PERIODS, start=1)}
+    rows["period_sort"] = rows["period"].map(period_sort)
+    rows["route_order"] = rows["route_short_name"].map(route_number)
+    rows = rows.sort_values(
+        ["route_order", "route_short_name", "direction_id", "sort_order", "period_sort"]
+    ).reset_index(drop=True)
+
+    def daily(column: str) -> pd.Series:
+        # Rounded as ridership_from_tides.py rounds avg_daily_boardings.
+        return (rows[column] / days).round(2)
+
+    export = pd.DataFrame(
+        {
+            "ROUTE_NUMBER": rows["route_order"],
+            "ROUTE_NAME": rows["route_short_name"],
+            "DIRECTION_NAME": rows["headsign"].str.upper(),
+            "DIRECTION_NAME_ALT": rows["headsign"].map(direction_alt),
+            "SORT_ORDER": rows["sort_order"].astype(int),
+            "STOP": rows["stop_name"],
+            "STOP_ID": rows["stop_id"],
+            "STOP_DISPLAY": rows["stop_id"],
+            "TRAVEL_DIRECTION": rows["travel_direction"],
+            "TIME_PERIOD": rows["period"],
+            "TIME_PERIOD_SORT": rows["period_sort"],
+            "BICYCLE_ALL": daily("bicycles"),
+            "WHEELCHAIR_ALL": daily("wheelchairs"),
+            "KNEEL_ALL": daily("kneels"),
+            "BOARD_ALL": daily("on"),
+            "ALIGHT_ALL": daily("off"),
+            "LOAD_ALL": daily("load"),
+            "MAX_LOAD_ALL": daily("max_trip_load"),
+            "VEHICLE_SEATS_ALL": rows["trips"] * BUS_CAPACITY,
+            "TRIPS_ALL": rows["trips"],
+            "AVG_SERVICED": rows["serviced"].round(3),
+            "STOP_KEY": rows["stop_id"],
+            "TRIPS_GROSS": rows["runs"],
+        }
+    )
+    # The column labels are the RIDERSHIP_COLUMNS strings.
+    return cast("list[dict[str, object]]", export[RIDERSHIP_COLUMNS].to_dict("records"))
+
+
+def workbook_bytes(
+    rows: list[dict[str, object]],
+    columns: Sequence[str] = COLUMNS,
+    sheet_name: str = SHEET_NAME,
+) -> bytes:
     """Write *rows* to a one-sheet .xlsx with fixed metadata and return its bytes."""
     book = Workbook()
     sheet = book.worksheets[0]
-    sheet.title = SHEET_NAME
-    sheet.append(COLUMNS)
+    sheet.title = sheet_name
+    sheet.append(list(columns))
     for row in rows:
-        sheet.append([row[column] for column in COLUMNS])
+        sheet.append([row[column] for column in columns])
     book.properties.creator = "generate_mock_avl_apc_exports.py"
     raw = io.BytesIO()
     book.save(raw)
@@ -472,17 +751,23 @@ def workbook_bytes(rows: list[dict[str, object]]) -> bytes:
 
 
 def main() -> int:
-    """Build the export and write it to ``OUTPUT_DIR``."""
+    """Build the exports and write them to ``OUTPUT_DIR``."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    trips_path = OUTPUT_DIR / OUTPUT_NAME
+    ridership_path = OUTPUT_DIR / RIDERSHIP_OUTPUT_NAME
     try:
         rows = build_rows()
-        out_path = OUTPUT_DIR / OUTPUT_NAME
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(workbook_bytes(rows))
+        ridership_rows = build_ridership_rows()
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        trips_path.write_bytes(workbook_bytes(rows))
+        ridership_path.write_bytes(
+            workbook_bytes(ridership_rows, RIDERSHIP_COLUMNS, RIDERSHIP_SHEET_NAME)
+        )
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         logging.error("%s", exc)
         return 1
-    logging.info("Wrote %d trips -> %s", len(rows), out_path)
+    logging.info("Wrote %d trips -> %s", len(rows), trips_path)
+    logging.info("Wrote %d route-stop-period rows -> %s", len(ridership_rows), ridership_path)
     return 0
 
 

@@ -532,14 +532,14 @@ def test_count_features_skips_png_by_default(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Integration tests against the committed POI fixtures
 #
-# tests/fixtures/points_of_interest/*.zip are produced by
+# tests/fixtures/local_gis/points_of_interest/*.zip are produced by
 # dev_tools/generate_mock_points_of_interest.py and mirror LAYER_SPECS exactly
 # (one zipped point shapefile per layer). These tests exercise the real loader
 # (including zip discovery), LAYER_SPECS, and the coverage pipeline end to end,
 # locking in the generator-output <-> consumer contract.
 # ---------------------------------------------------------------------------
 
-POI_FIXTURE_DIR = Path("tests/fixtures/points_of_interest")
+POI_FIXTURE_DIR = Path("tests/fixtures/local_gis/points_of_interest")
 
 # Shared DC bounding box used by the mock generators (WGS84).
 _DC_BBOX = (-77.120, 38.790, -76.910, 39.000)

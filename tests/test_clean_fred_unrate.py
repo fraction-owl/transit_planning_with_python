@@ -13,7 +13,7 @@ import pytest
 
 from scripts.national_data_tools import clean_fred_unrate as mod
 
-FIXTURE_CSV = Path("tests/fixtures/UNRATE_sample.csv")
+FIXTURE_CSV = Path("tests/fixtures/other_federal/UNRATE_sample.csv")
 
 
 # ---------------------------------------------------------------------------

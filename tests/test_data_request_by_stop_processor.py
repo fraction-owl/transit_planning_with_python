@@ -15,6 +15,10 @@ import data_request_by_stop_processor as target  # noqa: E402
 
 # Fixture path
 FIXTURE_PATH = Path("tests/fixtures/avl_apc_exports/ridership_by_route_and_stop.csv")
+# The full vendor layout, written by dev_tools/generate_mock_avl_apc_exports.py from the
+# TIDES fixtures: ridership_from_tides.py's weekday route_direction_stop x time_period rows.
+MOCK_EXPORT_PATH = Path("tests/fixtures/avl_apc_exports/mock_ridership_by_route_and_stop_dc.xlsx")
+MOCK_GTFS_PATH = Path("tests/fixtures/gtfs/mock_gtfs_dc.zip")
 
 
 def test_extract_config_block(tmp_path: Path) -> None:
@@ -1055,3 +1059,60 @@ def test_output_on_input_file_is_refused(tmp_path: Path) -> None:
         assert target.main() == 1
     assert hashlib.sha256(input_file.read_bytes()).hexdigest() == before
     assert sorted(p.name for p in tmp_path.iterdir()) == ["in.xlsx"]
+
+
+def test_main_runs_on_the_mock_ridership_export(tmp_path: Path) -> None:
+    """The mock vendor export runs end to end, and its stop IDs all match the mock GTFS."""
+    out_dir = tmp_path / "out"
+    with patch.multiple(
+        "data_request_by_stop_processor",
+        INPUT_FILE_PATH=MOCK_EXPORT_PATH,
+        OUTPUT_DIR=out_dir,
+        ROUTES=[],
+        ROUTES_EXCLUDE=[],
+        STOP_IDS=[],
+        STOP_IDS_FILE=None,
+        TIME_PERIODS=["AM PEAK", "PM PEAK"],
+        AGGREGATE_ROUTES_TOGETHER=True,
+        APPLY_ROUNDING=True,
+        AGGREGATE_BIN_RANGES=False,
+        EXPORT_ROUTE_LEVEL_ANALYSIS=True,
+        GTFS_PATH=MOCK_GTFS_PATH,
+        GTFS_JOIN_KEY="stop_id",
+        REQUIRE_RUN_LOG=True,
+    ):
+        assert target.main() == 0
+
+    stem = "mock_ridership_by_route_and_stop_dc_processed"
+    assert (out_dir / f"{stem}_runlog.txt").exists()
+    text_ids = {"STOP_ID": str, "Ridership Stop ID": str, "ROUTES": str, "ROUTE_NAME": str}
+    sheets = pd.read_excel(out_dir / f"{stem}.xlsx", sheet_name=None, dtype=text_ids)
+    assert list(sheets) == [
+        "Summary",
+        "Stops Clean",
+        "Route Analysis",
+        "Original",
+        "All Time Periods",
+        "AM PEAK",
+        "PM PEAK",
+    ]
+
+    source = pd.read_excel(MOCK_EXPORT_PATH, dtype={"ROUTE_NAME": str})
+    per_stop = source.groupby("STOP_ID")[["BOARD_ALL", "ALIGHT_ALL"]].sum()
+    all_time = sheets["All Time Periods"].set_index("STOP_ID").loc[per_stop.index]
+    assert len(sheets["All Time Periods"]) == len(per_stop)
+    assert all_time["BOARD_ALL_TOTAL"].to_numpy() == pytest.approx(per_stop["BOARD_ALL"], abs=0.051)
+    assert all_time["ALIGHT_ALL_TOTAL"].to_numpy() == pytest.approx(
+        per_stop["ALIGHT_ALL"], abs=0.051
+    )
+    assert set(all_time["ROUTES"]) == {"10", "20", "30"}
+    assert all_time["LATITUDE"].notna().all()
+    assert sheets["Stops Clean"]["Latitude"].notna().all()
+
+    for sheet, period in (("AM PEAK", "AM Peak"), ("PM PEAK", "PM Peak")):
+        expected = set(source.loc[source["TIME_PERIOD"] == period, "STOP_ID"])
+        assert expected
+        assert set(sheets[sheet]["STOP_ID"]) == expected
+
+    route_shares = sheets["Route Analysis"].groupby("ROUTE_NAME")["% of Route Total"].sum()
+    assert route_shares.to_numpy() == pytest.approx(100, abs=0.5)

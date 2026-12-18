@@ -16,7 +16,7 @@ requested school type the builder:
 
 Selection is sorted-deterministic (no RNG): re-running with the same inputs
 reproduces equivalent fixtures. This builder pre-filters geocodes to the target
-states; the committed ``tests/fixtures`` samples follow the same format and ID
+states; the committed ``tests/fixtures/other_federal`` samples follow the same format and ID
 alignment but deliberately retain one out-of-region row so the state filter has
 something to drop.
 """
@@ -149,7 +149,7 @@ def _find_ipeds_file(input_dir: Path) -> Path | None:
 INPUT_DIR: Final[Path] = Path(r"PATH\TO\SCHOOLS\FIXTURE\INPUTS")  # <<< EDIT ME
 
 #: Where to write the trimmed fixtures (the repo's test fixtures directory).
-OUTPUT_DIR: Final[Path] = Path("tests/fixtures")  # <<< EDIT ME if needed
+OUTPUT_DIR: Final[Path] = Path("tests/fixtures/other_federal")  # <<< EDIT ME if needed
 
 SCHOOL_TYPES_TO_BUILD: Final[tuple[str, ...]] = ("public", "private", "postsec")
 STATES: Final[set[str]] = {"VA", "MD", "DC"}

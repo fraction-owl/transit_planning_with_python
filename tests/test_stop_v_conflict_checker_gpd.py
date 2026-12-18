@@ -44,7 +44,7 @@ def _dc_stops_txt(tmp_path: Path) -> Path:
 def _dc_road_shp(tmp_path: Path, stem: str = "dc_road_asphalt") -> Path:
     road_dir = tmp_path / "roads"
     road_dir.mkdir(exist_ok=True)
-    with zipfile.ZipFile(FIXTURES / "output_road_shps_dc.zip") as zf:
+    with zipfile.ZipFile(FIXTURES / "local_gis" / "output_road_shps_dc.zip") as zf:
         zf.extractall(road_dir)
     return road_dir / f"{stem}.shp"
 
