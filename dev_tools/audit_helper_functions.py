@@ -6,6 +6,8 @@ The script compares top‑level functions in a canonical source file/folder
 against occurrences elsewhere in the repository.  If `AUTO_FIX` is enabled,
 mismatching definitions are automatically overwritten with the canonical
 implementation (a `.bak` backup is made the first time each file is edited).
+If two canonical files define the same helper name, the audit stops before
+checking or replacing any copies.
 
 Exit status:
     0 – all copies match the canonical code
@@ -50,6 +52,7 @@ AUTO_FIX: bool = False
 class CanonicalFunc(NamedTuple):
     """Container holding canonical function data."""
 
+    path: Path
     norm_ast: ast.AST  # normalised AST (line/col metadata stripped)
     source: str  # exact source text of the definition
 
@@ -98,6 +101,7 @@ def _extract_functions(path: Path) -> Dict[str, CanonicalFunc]:
             if IGNORE_PRIVATE and node.name.startswith("_"):
                 continue
             funcs[node.name] = CanonicalFunc(
+                path=path,
                 norm_ast=_normalise(copy.deepcopy(node)),
                 source=ast.get_source_segment(src, node) or "",
             )
@@ -118,22 +122,21 @@ def _collect_canonical_funcs(
     else:
         raise RuntimeError(f"{source} is neither a file nor a directory.")
 
-    for path in paths:
+    for path in sorted(paths):
         canonical_files.add(path.resolve())
         try:
-            for name, cn in _extract_functions(path).items():
-                if name in funcs:
-                    logging.warning(
-                        "Duplicate canonical definition of %s: keeping first (%s), ignoring %s",
-                        name,
-                        funcs[name].norm_ast.__dict__.get("__file__", "<unknown>"),  # type: ignore[attr-defined]
-                        path,
-                    )
-                    continue
-                cn.norm_ast.__dict__["__file__"] = str(path)  # type: ignore[attr-defined]
-                funcs[name] = cn
+            definitions = _extract_functions(path)
         except RuntimeError as err:
             logging.warning("%s", err)
+            continue
+
+        for name, definition in definitions.items():
+            if name in funcs:
+                raise RuntimeError(
+                    f"Duplicate canonical definition of {name} in {funcs[name].path} and {path}. "
+                    "Keep only one canonical definition."
+                )
+            funcs[name] = definition
 
     return funcs, canonical_files
 
