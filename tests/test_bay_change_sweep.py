@@ -182,7 +182,7 @@ def _export(
         "IN_BAY_LAYOVER_MAX_MINUTES": 10,
         "LAYOVER_THRESHOLD": 20,
         "INTERPOLATE_UNTIMED_STOPS": False,
-        "TRIP_ONLY_WITHOUT_BLOCK_ID": False,
+        "TRIP_MODE": "blocks",
         **step1_settings,
     }
     for name, value in settings.items():
@@ -804,7 +804,7 @@ def test_discover_and_sweep_refuse_trip_only_runs(
 ) -> None:
     blockless = [(tid, route, "", visits) for tid, route, _, visits in _GTFS_TRIPS]
     run = _export(
-        tmp_path / "gtfs", tmp_path / "run", monkeypatch, blockless, TRIP_ONLY_WITHOUT_BLOCK_ID=True
+        tmp_path / "gtfs", tmp_path / "run", monkeypatch, blockless, TRIP_MODE="missing_blocks"
     )
     monkeypatch.setattr(target, "TIMELINES", {"Direct": str(run)})
     monkeypatch.setattr(target, "OUTPUT_FOLDER", str(tmp_path / "out"))
@@ -812,6 +812,18 @@ def test_discover_and_sweep_refuse_trip_only_runs(
         target.run_discover()
     with pytest.raises(ValueError, match="trip-only mode"):
         target.run_sweep()
+
+
+def test_discover_refuses_scheduled_only_runs_even_with_block_ids(
+    tmp_path: Path, cluster: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _export(
+        tmp_path / "gtfs", tmp_path / "run", monkeypatch, _GTFS_TRIPS, TRIP_MODE="scheduled_only"
+    )
+    monkeypatch.setattr(target, "TIMELINES", {"Direct": str(run)})
+    monkeypatch.setattr(target, "OUTPUT_FOLDER", str(tmp_path / "out"))
+    with pytest.raises(ValueError, match='TRIP_MODE = "scheduled_only", which ignores block_id'):
+        target.run_discover()
 
 
 def test_run_discover_reports_the_real_error_and_writes_no_workbook(

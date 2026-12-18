@@ -208,7 +208,7 @@ def test_occupancy_matches_step1_export(
         "WRITE_PER_BLOCK_FILES": False,
         "BUS_STOP_CLUSTERS_STEP1": [{"name": "TC", "stops": list(CLUSTER)}],
         "INTERPOLATE_UNTIMED_STOPS": False,
-        "TRIP_ONLY_WITHOUT_BLOCK_ID": False,
+        "TRIP_MODE": "blocks",
         **cfg["OCCUPANCY_STANDARDS"][standard],
     }
     for name, value in settings.items():
