@@ -213,18 +213,37 @@ def test_convert_to_tides_core_fields() -> None:
 
 
 def test_convert_to_tides_missing_required_column_raises() -> None:
-    df = _input_df().drop(columns=["Vehicle"])
-    with pytest.raises(ValueError, match="Vehicle"):
+    df = _input_df().drop(columns=["TripID"])
+    with pytest.raises(ValueError, match="TripID"):
         target.convert_to_tides(df)
 
 
-def test_convert_to_tides_drops_rows_without_vehicle(caplog) -> None:
+def test_convert_to_tides_absent_vehicle_column_leaves_vehicle_id_blank(caplog) -> None:
+    df = _input_df().drop(columns=["Vehicle"])
+    with caplog.at_level("WARNING"):
+        out = target.convert_to_tides(df)
+    assert len(out) == 2
+    assert out["vehicle_id"].isna().all()
+    assert "Vehicle input column is absent" in caplog.text
+
+
+def test_convert_to_tides_keeps_rows_without_vehicle(caplog) -> None:
     df = _input_df()
     df.loc[0, "Vehicle"] = ""
     with caplog.at_level("WARNING"):
         out = target.convert_to_tides(df)
-    assert len(out) == 1
-    assert "missing Vehicle" in caplog.text
+    assert len(out) == 2
+    assert pd.isna(out.iloc[0]["vehicle_id"])
+    assert out.iloc[0]["actual_trip_start"] == "2025-01-15T04:03:10"
+    assert "Retained 1 rows with missing vehicle_id" in caplog.text
+
+
+def test_convert_to_tides_require_vehicle_id_raises(monkeypatch) -> None:
+    df = _input_df()
+    df.loc[0, "Vehicle"] = ""
+    monkeypatch.setattr(target, "REQUIRE_VEHICLE_ID", True)
+    with pytest.raises(ValueError, match="REQUIRE_VEHICLE_ID"):
+        target.convert_to_tides(df)
 
 
 def test_convert_to_tides_drops_undatable_rows(caplog) -> None:
@@ -279,7 +298,7 @@ def test_convert_to_tides_warns_on_repeated_trip_and_vehicle(caplog) -> None:
     with caplog.at_level("WARNING"):
         out = target.convert_to_tides(df)
     assert list(out["trip_id_performed"]) == ["1550064", "1550064"]
-    assert "likely duplicate export rows" in caplog.text
+    assert "share (service_date, trip_id_performed)" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -302,3 +321,47 @@ def test_main_reads_identifiers_as_text(tmp_path, monkeypatch) -> None:
     out = pd.read_csv(tmp_path / "trips_performed.csv", dtype=str)
     assert list(out["trip_id_performed"]) == ["00123", "0456"]
     assert list(out["block_id"]) == ["007", "008"]
+
+
+# ---------------------------------------------------------------------------
+# Folder input (read_input_folder / main)
+# ---------------------------------------------------------------------------
+
+
+def test_folder_input_matches_converting_the_concatenation(tmp_path, monkeypatch) -> None:
+    """Splitting the export across files changes nothing in the output."""
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    df = _input_df()
+    df.iloc[[0]].to_csv(in_dir / "a.csv", index=False)
+    df.iloc[[1, 2]].to_csv(in_dir / "b.csv", index=False)
+    monkeypatch.setattr(target, "INPUT_CSV", in_dir)
+    monkeypatch.setattr(target, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(target, "OUTPUT_CSV", tmp_path / "trips_performed.csv")
+
+    assert target.main() == 0
+    out = pd.read_csv(tmp_path / "trips_performed.csv", dtype=str)
+    expected = target.convert_to_tides(df).astype("string")
+    assert list(out["trip_id_performed"]) == list(expected["trip_id_performed"])
+    assert list(out["vehicle_id"]) == list(expected["vehicle_id"])
+
+
+def test_read_input_folder_drops_rows_repeated_across_files(tmp_path, caplog) -> None:
+    df = _input_df()
+    df.to_csv(tmp_path / "a.csv", index=False)
+    df.iloc[[0]].to_csv(tmp_path / "b.csv", index=False)
+    with caplog.at_level("WARNING"):
+        combined = target.read_input_folder(tmp_path)
+    assert len(combined) == 3
+    assert set(combined[target.SOURCE_FILE_COL]) == {"a.csv"}
+    assert "Dropped 1 rows" in caplog.text
+
+
+def test_read_input_folder_skips_file_missing_required_columns(tmp_path, caplog) -> None:
+    df = _input_df()
+    df.to_csv(tmp_path / "a.csv", index=False)
+    df.drop(columns=["TripID"]).to_csv(tmp_path / "b.csv", index=False)
+    with caplog.at_level("WARNING"):
+        combined = target.read_input_folder(tmp_path)
+    assert len(combined) == 3
+    assert "Skipped b.csv" in caplog.text
