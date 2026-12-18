@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import shutil
 import zipfile
@@ -11,6 +12,7 @@ import pandas as pd
 import pytest
 
 from utils.stop_amenities_helpers import (
+    RECOGNIZED_AMENITY_TYPES,
     load_stop_standards,
     locate_stop_amenities,
     read_stop_amenities,
@@ -207,13 +209,128 @@ def test_station_records_apply_to_child_stops(tmp_path: Path) -> None:
     by_stop = resolved.set_index(["stop_id", "amenity_type"])
     assert by_stop.loc[("P1", "shelter"), "status"] == "present"
     assert by_stop.loc[("P1", "shelter"), "source"] == "station ST"
-    assert by_stop.loc[("P2", "shelter"), "status"] == "absent"
-    assert by_stop.loc[("P2", "shelter"), "source"] == "stop"
+    # The station and the child disagree: neither record is chosen.
+    assert by_stop.loc[("P2", "shelter"), "status"] == "conflicting"
+    assert by_stop.loc[("P2", "shelter"), "source"] == "stop + station ST"
+    assert by_stop.loc[("P2", "shelter"), "raw_status"] == "2 (station ST: 1)"
+    assert by_stop.loc[("P2", "shelter"), "lines"] == "4;2"
     assert by_stop.loc[("P2", "lighting"), "status"] == "present"
     assert ("E1", "shelter") not in by_stop.index
     assert ("X", "shelter") not in by_stop.index
-    assert issues["issue"].tolist() == ["station_child_difference"]
+    assert issues["issue"].tolist() == ["station_child_conflict"]
     assert issues["stop_id"].tolist() == ["P2"]
+    assert "Station ST says present (line 2)" in issues["detail"].iloc[0]
+
+
+@pytest.mark.parametrize(
+    ("station", "child", "status", "source", "issue"),
+    [
+        ("1", None, "present", "station ST", None),  # no child record: inherit
+        ("1", "0", "present", "station ST", "child_unknown_station_used"),
+        ("2", "", "absent", "station ST", "child_unknown_station_used"),
+        ("1", "7", "present", "station ST", "child_unknown_station_used"),  # invalid -> unknown
+        ("0", "3", "nearby", "stop", None),  # station unknown: use the child
+        ("", "2", "absent", "stop", None),
+        ("1", "1", "present", "stop + station ST", None),  # agree
+        ("1", "2", "conflicting", "stop + station ST", "station_child_conflict"),
+        ("3", "2", "conflicting", "stop + station ST", "station_child_conflict"),
+        ("2", "3", "conflicting", "stop + station ST", "station_child_conflict"),
+        ("0", "0", "unknown", "stop", None),
+        ("0", None, "unknown", "station ST", None),
+    ],
+)
+def test_station_and_child_records_combine_conservatively(
+    tmp_path: Path, station: str, child: str | None, status: str, source: str, issue: str | None
+) -> None:
+    stops = _stops([("ST", "", "1", ""), ("P1", "11", "0", "ST")])
+    body = f"ST,shelter,{station}\n" + ("" if child is None else f"P1,shelter,{child}\n")
+    resolved, issues = resolve_stop_amenities(_records(tmp_path / "a.txt", body), stops)
+    row = resolved.set_index(["stop_id", "amenity_type"]).loc[("P1", "shelter")]
+    assert (row["status"], row["source"]) == (status, source)
+    if child is not None:
+        assert row["raw_status"] == f"{child} (station ST: {station})".strip()
+        assert row["lines"] == "3;2"
+    found = issues[~issues["issue"].eq("invalid_status")]
+    assert found["issue"].tolist() == ([] if issue is None else [issue])
+    if issue is not None:
+        assert found[["stop_id", "line", "amenity_status"]].iloc[0].tolist() == ["P1", "3", child]
+
+
+def test_station_child_conflict_is_reviewed_not_flagged_by_key(tmp_path: Path) -> None:
+    stops = _stops([("ST", "", "1", ""), ("P1", "11", "0", "ST"), ("P2", "12", "0", "ST")])
+    records = _records(tmp_path / "a.txt", "ST,shelter,1\nP1,shelter,2\nP2,shelter,0\n")
+    resolved = resolve_stop_amenities(records, stops)[0]
+    by_key, issues = stop_amenities_by_key(resolved, stops, "stop_code")
+    assert issues.empty
+    wide = widen_stop_amenities(by_key, "stop_code", FIELDS).set_index("stop_code")
+    assert wide.loc["11", "SHELTER_STATUS"] == "conflicting"
+    assert pd.isna(wide.loc["11", "SHELTER"])  # neither Y nor N
+    assert wide.loc["12", "SHELTER_STATUS"] == "present"
+    assert wide.loc["12", "SHELTER"] == "Y"
+
+
+# ---------------------------------------------------------------------------
+# amenity_type against the proposal's list
+# ---------------------------------------------------------------------------
+
+
+def test_recognized_amenity_types_follow_the_proposal() -> None:
+    assert len(RECOGNIZED_AMENITY_TYPES) == len(set(RECOGNIZED_AMENITY_TYPES)) == 46
+    assert {"shelter", "seating", "waste-containers", "lighting"} <= set(RECOGNIZED_AMENITY_TYPES)
+    assert all(t == t.strip().lower() and "_" not in t for t in RECOGNIZED_AMENITY_TYPES)
+    for module in ("stop_upgrades_survey", "stop_upgrades_flagger"):
+        script = importlib.import_module(f"scripts.facilities_tools.{module}")
+        assert script.RECOGNIZED_AMENITY_TYPES == RECOGNIZED_AMENITY_TYPES
+
+
+def test_recognized_amenity_type_raises_no_issue(tmp_path: Path) -> None:
+    stops = _stops([("A", "1", "", "")])
+    records = _records(tmp_path / "a.txt", "A,Shelter,1\nA,bike-parking-racks,2\n")
+    resolved, issues = resolve_stop_amenities(records, stops)
+    assert issues.empty
+    assert resolved["amenity_type"].tolist() == ["shelter", "bike-parking-racks"]
+
+
+def test_unknown_amenity_type_is_kept_and_reported(tmp_path: Path) -> None:
+    stops = _stops([("A", "1", "", ""), ("B", "2", "", "")])
+    records = _records(
+        tmp_path / "a.txt", "A,sheltrs,2\nA,shelter,1\nB,bus-wifi,1\nB,waste_containers,0\n"
+    )
+    resolved, issues = resolve_stop_amenities(records, stops)
+    assert resolved.set_index("amenity_type")["status"].to_dict() == {
+        "sheltrs": "absent",
+        "shelter": "present",
+        "bus-wifi": "present",
+        "waste_containers": "unknown",
+    }
+    assert issues[["line", "amenity_type", "issue"]].to_numpy().tolist() == [
+        [2, "sheltrs", "unknown_amenity_type"],
+        [4, "bus-wifi", "unknown_amenity_type"],
+        [5, "waste_containers", "unknown_amenity_type"],
+    ]
+    detail = issues.set_index("amenity_type")["detail"]
+    assert "extension, a future value or a typo" in detail["sheltrs"]
+    assert "closest listed type is 'shelter'" in detail["sheltrs"]
+    assert "closest listed type is 'waste-containers'" in detail["waste_containers"]
+    assert "closest" not in detail["bus-wifi"]
+    by_key, _ = stop_amenities_by_key(resolved, stops, "stop_id")
+    wide = widen_stop_amenities(by_key, "stop_id", FIELDS).set_index("stop_id")
+    assert wide.loc["A", "SHELTER"] == "Y"  # the typo does not touch the mapped type
+    assert wide.loc["A", "SHELTRS_STATUS"] == "absent"
+    assert wide.loc["A", "SHELTRS_RAW"] == "2"
+    assert wide.loc["B", "BUS_WIFI_STATUS"] == "present"
+    assert wide.loc["B", "WASTE_CONTAINERS_RAW"] == "0"
+    assert wide.loc["B", "TRASHCAN_STATUS"] == "unknown"
+
+
+def test_blank_amenity_type_and_status_keep_their_existing_handling(tmp_path: Path) -> None:
+    stops = _stops([("A", "1", "", "")])
+    records = _records(tmp_path / "a.txt", "A,,1\nA,shelter,\n")
+    resolved, issues = resolve_stop_amenities(records, stops)
+    assert issues[["line", "issue"]].to_numpy().tolist() == [[2, "blank_amenity_type"]]
+    assert resolved[["amenity_type", "status", "raw_status"]].to_numpy().tolist() == [
+        ["shelter", "unknown", ""]
+    ]
 
 
 # ---------------------------------------------------------------------------

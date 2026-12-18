@@ -902,3 +902,56 @@ def test_main_legacy_inputs_get_only_the_standards_sheet(tmp_path: Path) -> None
     assert not [c for c in flags.columns if c.endswith(("_DECISION", "_STATUS"))]
     assert "_missing_ridership" not in flags.columns
     assert flags.columns.tolist()[:2] == ["STOP_ID", "XBOARDINGS"]
+
+
+def test_main_station_child_conflict_goes_to_review_not_flag(tmp_path: Path) -> None:
+    feed = tmp_path / "feed"
+    shutil.copytree(BASIC_FEED, feed)
+    stops = pd.read_csv(feed / "stops.txt", dtype=str)
+    stops["location_type"] = "0"
+    stops["parent_station"] = ""
+    stops.loc[stops["stop_id"].isin(["S1", "S2"]), "parent_station"] = "ST"
+    station = {"stop_id": "ST", "stop_name": "Main St Station", "location_type": "1"}
+    pd.concat([stops, pd.DataFrame([station])], ignore_index=True).to_csv(
+        feed / "stops.txt", index=False
+    )
+    amenities = tmp_path / "stop_amenities.txt"
+    amenities.write_text(
+        "stop_id,amenity_type,amenity_status\nST,shelter,1\nS1,shelter,0\nS2,shelter,2\n",
+        encoding="utf-8",
+    )
+    code, sheets, log = _run_flagger(tmp_path, AMENITIES_PATH=amenities, GTFS_PATH=feed)
+    assert code == 0
+    flags = sheets["All Flags"].set_index("STOP_ID")
+    # 1002 (S2) has 25 boardings and its own record says absent, but its station says
+    # present: it is reviewed, never flagged.
+    assert flags.loc["1002", "SHELTER_STATUS"] == "conflicting"
+    assert flags.loc["1002", "SHELTER"] == "UNKNOWN"
+    assert flags.loc["1002", "SHELTER_DECISION"] == "review"
+    assert flags.loc["1002", "FLAG_SHELTER"] == "False"
+    assert "1002" in set(sheets["Needs Review"]["STOP_ID"])
+    assert "1002" not in set(sheets["Shelter"]["STOP_ID"])
+    # 1001 (S1) supplied unknown, so the station's present is used.
+    assert flags.loc["1001", "SHELTER_STATUS"] == "present"
+    assert flags.loc["1001", "SHELTER_DECISION"] == "no_action"
+    issues = sheets["Inventory Issues"]
+    assert set(zip(issues["stop_id"], issues["issue"])) == {
+        ("S2", "station_child_conflict"),
+        ("S1", "child_unknown_station_used"),
+    }
+    assert "1 conflicting of 10" in log
+
+
+def test_main_unknown_amenity_type_is_listed_and_kept(tmp_path: Path) -> None:
+    amenities = tmp_path / "stop_amenities.txt"
+    amenities.write_text(
+        "stop_id,amenity_type,amenity_status\nS2,sheltrs,2\nS2,shelter,1\n", encoding="utf-8"
+    )
+    code, sheets, _ = _run_flagger(tmp_path, AMENITIES_PATH=amenities)
+    assert code == 0
+    issues = sheets["Inventory Issues"]
+    assert issues[["line", "issue"]].to_numpy().tolist() == [["2", "unknown_amenity_type"]]
+    assert "closest listed type is 'shelter'" in issues["detail"].iloc[0]
+    flags = sheets["All Flags"].set_index("STOP_ID")
+    assert flags.loc["1002", "SHELTRS_STATUS"] == "absent"
+    assert flags.loc["1002", "SHELTER_DECISION"] == "no_action"

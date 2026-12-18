@@ -611,14 +611,20 @@ def test_main_applies_station_records_to_child_stops(
     )
     out = tmp_path / "out"
     detail = _run_survey(monkeypatch, out, feed, None, use_stop_code=False)
-    status = detail.set_index("stop_id")["SHELTER_STATUS"]
-    assert (status["S1"], status["S2"], status["S3"]) == ("present", "absent", "unknown")
+    by_stop = detail.set_index("stop_id")
+    status = by_stop["SHELTER_STATUS"]
+    # S2's own record contradicts its station's, so neither is used.
+    assert (status["S1"], status["S2"], status["S3"]) == ("present", "conflicting", "unknown")
+    assert (by_stop.loc["S1", "SHELTER"], by_stop.loc["S2", "SHELTER"]) == ("Y", "UNKNOWN")
+    assert by_stop.loc["S2", "SHELTER_RAW"] == "2 (station ST: 1)"
     assert "ST" not in status.index
     issues = pd.read_csv(out / target.ISSUES_CSV_NAME, dtype=str)
-    assert issues[["stop_id", "issue"]].to_numpy().tolist() == [["S2", "station_child_difference"]]
+    assert issues[["stop_id", "issue"]].to_numpy().tolist() == [["S2", "station_child_conflict"]]
     inventory = pd.read_csv(out / target.INVENTORY_CSV_NAME, dtype=str)
     s1 = inventory[inventory["stop_id"].eq("S1")].iloc[0]
     assert s1["source"] == "station ST"
+    summary = (out / target.SUMMARY_TXT_NAME).read_text(encoding="utf-8")
+    assert "station and its stop" in summary
 
 
 def test_main_lists_malformed_rows_and_keeps_running(

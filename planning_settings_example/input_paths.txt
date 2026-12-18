@@ -7,8 +7,9 @@
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
 # stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
-# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
-# in stop_improvement_standards.txt, such as average_weekday_boardings.
+# stop_ridership is a CSV with one row per stop: a stop_key column and a column named for
+# ridership_metric in stop_improvement_standards.txt, such as average_weekday_boardings.
+# APC is not required: a signup or ridecheck summary or another stop-level average works.
 gtfs = 
 gtfs_current = 
 gtfs_historical = 

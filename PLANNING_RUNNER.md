@@ -116,14 +116,20 @@ Review the following files in the run's `clever` directory before interpreting O
 
 The facilities profile runs two existing scripts. `stop_survey` (`stop_upgrades_survey.py`) counts amenity status for every served stop. `stop_flags` (`stop_upgrades_flagger.py`) lists stops whose ridership meets a standard but lack the amenity. Either reads the proposed GTFS `stop_amenities.txt` or a one-row-per-stop CSV or Excel inventory. The proposal is experimental and may change. See [google/transit#608](https://github.com/google/transit/issues/608).
 
-Set these in `input_paths.txt`. Leave `stop_amenities` blank to read `stop_amenities.txt` from the GTFS feed folder or ZIP. A file named here takes precedence, and the run log names the file used.
+Set these in `input_paths.txt`. Leave `stop_amenities` blank to read `stop_amenities.txt` from the GTFS feed folder or ZIP, at the root or in one wrapper folder. With `profiles = auto`, a feed that contains one adds the facilities profile on its own. A file named here takes precedence, and the run log names the file used.
 
 ```text
 stop_amenities = C:\Data\stop_amenities.txt
 stop_ridership = C:\Data\stop_ridership.csv
 ```
 
-`stop_ridership` is a CSV with a `stop_key` column, `stop_code` by default, and one row per stop. Name its boardings column for the units of the thresholds, for example:
+`stop_ridership` is a CSV with a `stop_key` column, `stop_code` by default, and one row per stop. It needs a stop-level daily average, not APC observations. Any of these sources works:
+
+- an average derived from APC;
+- a signup or ridecheck ridership summary;
+- another stop-level average the agency maintains.
+
+For Fairfax, the near-term source is the signup average ridership, because CLEVER-derived TIDES does not yet carry passenger counts at stop events. If the source has more than one row per stop, for example by trip, day or route, aggregate it to the stop-level average before the run. Monthly totals, including NTD figures, are never compared with the daily thresholds. Name the boardings column for the units of the thresholds, for example:
 
 ```csv
 stop_code,average_weekday_boardings
@@ -143,13 +149,14 @@ Thresholds stay outside the GTFS feed. A repeated or unknown key, a monthly or o
 How the draft is read:
 
 - Status 1 is present and 2 is absent. Status 0, a blank and a stop with no record are unknown, and 3 (nearby, not part of the stop) needs review. The original code stays in `*_RAW` columns, and every served stop stays in the denominator.
-- Shelter maps to SHELTER and waste containers to TRASHCAN. Seating stands in for BENCH: any seating counts. Other types, such as lighting, keep their own status columns. The pad is evaluated only from local data, never inferred from the feed.
-- IDs are checked against `stops.txt` before the reporting key is applied. A record on a station (`location_type = 1`) applies to its child stops. A child's own record takes precedence, and a difference is listed for review. Repeated records that agree count once. Platforms that share a stop code keep one status when their records agree and become `conflicting` otherwise.
-- Orphan IDs, invalid statuses, duplicates and shared codes are listed with their line numbers in `stop_amenity_issues.csv` and the Inventory Issues sheet.
+- Shelter maps to SHELTER and waste containers to TRASHCAN. GTFS seating fills the legacy BENCH field as a compatibility proxy: the proposal lists seating, not benches, so any seating counts. Other types, such as lighting, keep their own status columns. The pad is evaluated only from local data, never inferred from the feed.
+- An `amenity_type` outside the proposal's current list is kept, gets its own status columns and is listed as `unknown_amenity_type`. It may be an extension, a future value or a typo such as `sheltrs`.
+- IDs are checked against `stops.txt` before the reporting key is applied. A record on a station (`location_type = 1`) applies to its child stops. The draft does not say which record wins when a child has its own, so neither is preferred. A child's unknown takes the station's status, and the issues list notes it. A station's unknown takes the child's status. Matching statuses keep it. Different statuses become `conflicting`, which is reviewed and never counted as present or absent. Repeated records that agree count once. Platforms that share a stop code keep one status when their records agree and become `conflicting` otherwise.
+- Orphan IDs, invalid statuses, unlisted amenity types, duplicates, station and child differences and shared codes are listed with their line numbers in `stop_amenity_issues.csv` and the Inventory Issues sheet.
 
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer adds coverage. A stop amenity inventory or stop ridership adds facilities. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer adds coverage. A stop amenity inventory, a feed with `stop_amenities.txt` or stop ridership adds facilities. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
 
 | Profile | Jobs | Main output or assumption |
 | --- | --- | --- |

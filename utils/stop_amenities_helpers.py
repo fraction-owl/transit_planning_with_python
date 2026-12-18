@@ -3,12 +3,14 @@
 The file follows the station and stop amenities proposal (google/transit issue
 #608, as reviewed on December 17, 2026). It is experimental and not part of the
 official GTFS Schedule reference, so field names and values may still change.
-Scripts copy these functions verbatim instead of importing them.
+Scripts copy these functions, and RECOGNIZED_AMENITY_TYPES, verbatim instead
+of importing them.
 """
 
 from __future__ import annotations
 
 import csv
+import difflib
 import io
 import logging
 import math
@@ -17,6 +19,59 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import pandas as pd
+
+# amenity_type values the proposal currently lists, in its order (MobilityData/gtfs
+# issue #608, issue body read December 18, 2026). The proposal calls the list a
+# sample that is still under discussion. Any other value is kept and reported as
+# unknown_amenity_type. Update this list as the proposal changes.
+RECOGNIZED_AMENITY_TYPES: Tuple[str, ...] = (
+    "elevators",
+    "escalators",
+    "elevated-subplatform",
+    "fully-elevated-platform",
+    "lighting",
+    "portable-boarding-bridges",
+    "portable-boarding-lifts",
+    "portable-boarding-ramps",
+    "ramps",
+    "platform-barrier",
+    "platform-barrier-doors",
+    "platform-barrier-gates",
+    "platform-barrier-fences",
+    "platform-barrier-screens",
+    "restrooms",
+    "seating",
+    "shelter",
+    "car-parking-areas",
+    "car-parking-areas-lot",
+    "car-parking-areas-garage",
+    "car-pickup-dropoff",
+    "taxi-stands",
+    "bike-parking",
+    "bike-parking-racks",
+    "bike-parking-cages",
+    "bike-parking-lockers",
+    "luggage-storage-services",
+    "luggage-storage-lockers",
+    "fare-collection-validators",
+    "fare-vending-machines",
+    "ticket-windows",
+    "customer-assistance-staff",
+    "customer-assistance-phones",
+    "paper-schedule-distribution",
+    "static-information-displays",
+    "digital-information-displays",
+    "braille-information-signage",
+    "button-actuated-audio-information",
+    "mobile-camera-actuated-information",
+    "climate-control-cooling",
+    "climate-control-heating",
+    "payphones",
+    "water-fountains",
+    "waste-containers",
+    "first-aid-stations",
+    "automated-external-defibrillators",
+)
 
 # -----------------------------------------------------------------------------
 # REUSABLE FUNCTIONS
@@ -177,12 +232,19 @@ def resolve_stop_amenities(
     ``nearby`` (3) or ``unknown`` (0 or blank). Any other code is reported
     and read as ``unknown``. A ``stop_id`` missing from stops.txt is reported
     and dropped; the detail names any stop whose ``stop_code`` has that text.
-    Repeated ``(stop_id, amenity_type)`` records are reported and combined:
-    one status when they agree, ``conflicting`` when they do not. A record on
-    a station (``location_type`` 1) applies to each child stop
-    (``location_type`` blank or 0) that has no record of its own for that
-    type. A child's own record wins, and a difference from the station is
-    reported for review.
+    An ``amenity_type`` outside :data:`RECOGNIZED_AMENITY_TYPES` is reported
+    as ``unknown_amenity_type`` but kept as its own type, since the list may
+    grow. Repeated ``(stop_id, amenity_type)`` records are reported and
+    combined: one status when they agree, ``conflicting`` when they do not.
+
+    A record on a station (``location_type`` 1) applies to each child stop
+    (``location_type`` blank or 0). The draft does not say which record wins
+    when the child has its own, so neither is preferred: an unknown on one
+    side takes the other side's status, matching statuses keep it, and
+    different statuses become ``conflicting``. A child's explicit unknown
+    replaced by the station's status is reported as
+    ``child_unknown_station_used``, and a disagreement as
+    ``station_child_conflict``.
 
     Args:
         records: Output of :func:`read_stop_amenities`.
@@ -192,8 +254,9 @@ def resolve_stop_amenities(
     Returns:
         ``(resolved, issues)``. *resolved* has one row per
         ``(stop_id, amenity_type)`` with ``status``, ``raw_status`` (original
-        codes, ``|`` between repeats), ``source`` (``stop`` or
-        ``station <id>``) and ``lines``. *issues* uses the columns of
+        codes, ``|`` between repeats, then ``(station <id>: <codes>)`` when
+        both records exist), ``source`` (``stop``, ``station <id>`` or
+        ``stop + station <id>``) and ``lines``. *issues* uses the columns of
         :func:`read_stop_amenities`.
     """
     issue_columns = ["line", "stop_id", "amenity_type", "amenity_status", "issue", "detail"]
@@ -236,6 +299,19 @@ def resolve_stop_amenities(
             "Read as unknown for review.",
         )
     df["status"] = df["status"].fillna("unknown")
+    unlisted = df["amenity_type"].ne("") & ~df["amenity_type"].isin(RECOGNIZED_AMENITY_TYPES)
+    for row in df[unlisted].to_dict("records"):
+        close = difflib.get_close_matches(
+            row["amenity_type"], RECOGNIZED_AMENITY_TYPES, n=1, cutoff=0.75
+        )
+        note(
+            row,
+            "unknown_amenity_type",
+            f"amenity_type {row['amenity_type']!r} is not in the proposal's currently "
+            "recognized list. It may be an extension, a future value or a typo"
+            + (f"; the closest listed type is {close[0]!r}" if close else "")
+            + ". Kept as its own amenity.",
+        )
 
     keep = []
     for row in df.to_dict("records"):
@@ -282,24 +358,58 @@ def resolve_stop_amenities(
         children[["child", "parent"]], left_on="stop_id", right_on="parent"
     )
     own = explicit.rename(
-        columns={"stop_id": "child", "status": "own_status", "lines": "own_lines"}
-    )[["child", "amenity_type", "own_status", "own_lines"]]
+        columns={
+            "stop_id": "child",
+            "status": "own_status",
+            "raw_status": "own_raw",
+            "lines": "own_lines",
+        }
+    )[["child", "amenity_type", "own_status", "own_raw", "own_lines"]]
     inherited = inherited.merge(own, on=["child", "amenity_type"], how="left")
     has_own = inherited["own_status"].notna()
-    for row in inherited[has_own & inherited["own_status"].ne(inherited["status"])].to_dict(
-        "records"
-    ):
+    position = {key: n for n, key in enumerate(zip(explicit["stop_id"], explicit["amenity_type"]))}
+    for row in inherited[has_own].to_dict("records"):
+        station, child, parent = row["status"], row["own_status"], row["parent"]
+        known = {s for s in (station, child) if s != "unknown"}
+        conflict = len(known) > 1
+        status = "conflicting" if conflict else next(iter(known), "unknown")
+        if child == "unknown" and station != "unknown":
+            source = f"station {parent}"
+        elif station == "unknown":
+            source = "stop"
+        else:
+            source = f"stop + station {parent}"
+        values = {
+            "status": status,
+            "raw_status": f"{row['own_raw']} (station {parent}: {row['raw_status']})".strip(),
+            "source": source,
+            "lines": f"{row['own_lines']};{row['lines']}",
+        }
+        for column, value in values.items():
+            explicit.loc[position[(row["child"], row["amenity_type"])], column] = value
+        said = f"Station {parent} says {station} (line {row['lines']})"
+        if child == "unknown" and station != "unknown":
+            issue = "child_unknown_station_used"
+            detail = (
+                f"{said}; the stop's own record says unknown. The station's status is used. "
+                "Confirm the stop's status."
+            )
+        elif conflict:
+            issue = "station_child_conflict"
+            detail = (
+                f"{said}; the stop's own record says {child}. Kept as conflicting for review; "
+                "neither record is read as present or absent."
+            )
+        else:
+            continue
         issues.append(
             {
                 "line": row["own_lines"],
                 "stop_id": row["child"],
                 "amenity_type": row["amenity_type"],
-                "amenity_status": row["own_status"],
-                "issue": "station_child_difference",
-                "detail": (
-                    f"Station {row['parent']} says {row['status']} (line {row['lines']}). "
-                    f"The stop's own record ({row['own_status']}) is used. Review both."
-                ),
+                "amenity_status": row["own_raw"],
+                "issue": issue,
+                "detail": detail,
             }
         )
     added = inherited[~has_own].assign(

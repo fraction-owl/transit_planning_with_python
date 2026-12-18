@@ -8,6 +8,7 @@ import importlib.util
 import inspect
 import json
 import re
+import shutil
 import sys
 import zipfile
 from pathlib import Path
@@ -986,3 +987,142 @@ def test_stop_survey_runs_on_a_gtfs_only_project(tmp_path: Path) -> None:
     rows = summary_rows(tmp_path)
     assert rows["stop_survey"]["status"] == "SUCCESS"
     assert "Route coverage only" in rows["stop_survey"]["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Automatic profile with stop_amenities.txt inside the GTFS feed
+# ---------------------------------------------------------------------------
+
+
+def amenity_feed(folder: Path, layout: str, amenities: Path | None = None) -> Path:
+    """Write gtfs_basic as a folder or ZIP, with *amenities* as stop_amenities.txt if given."""
+    files = {p.name: p for p in (FIXTURES / "gtfs_basic").iterdir()}
+    if amenities is not None:
+        files["stop_amenities.txt"] = amenities
+    if layout == "folder":
+        feed = folder / "feed"
+        feed.mkdir(parents=True)
+        for name, path in files.items():
+            (feed / name).write_bytes(path.read_bytes())
+        return feed
+    folder.mkdir(parents=True, exist_ok=True)
+    feed = folder / "feed.zip"
+    prefix = "feed/" if layout == "wrapped_zip" else ""
+    with zipfile.ZipFile(feed, "w") as archive:
+        for name, path in files.items():
+            archive.write(path, prefix + name)
+    return feed
+
+
+def auto_stop_project(folder: Path, feed: Path, stop_amenities: str = "") -> dict[str, str]:
+    """Settings with profiles = auto, no stop_ridership, and only the facilities jobs run."""
+    runner.templates(folder)
+    edit(folder, "input_paths", "gtfs", str(feed))
+    edit(folder, "input_paths", "python_exe", sys.executable)
+    edit(folder, "input_paths", "stop_amenities", stop_amenities)
+    cfg = runner.settings_from(folder)
+    assert cfg["profiles"] == "auto" and not cfg["stop_ridership"]
+    others = [job for job in runner.selection(cfg) if runner.JOBS[job].profile != "facilities"]
+    edit(folder, "run_settings", "exclude", ",".join(others))
+    return runner.settings_from(folder)
+
+
+@pytest.mark.parametrize("layout", ["folder", "zip", "wrapped_zip"])
+def test_auto_profile_runs_stop_survey_from_in_feed_amenities(tmp_path: Path, layout: str) -> None:
+    feed = amenity_feed(tmp_path, layout, AMENITY_FIXTURE / "stop_amenities.txt")
+    cfg = auto_stop_project(tmp_path, feed)
+    assert {"stop_survey", "stop_flags"} <= set(runner.selection(cfg))
+    assert runner.main(run_args(tmp_path)) == 0
+    rows = summary_rows(tmp_path)
+    assert set(rows) == {"stop_survey", "stop_flags"}
+    assert rows["stop_survey"]["status"] == "SUCCESS"
+    assert "stop_amenities.txt in the GTFS feed" in rows["stop_survey"]["detail"]
+    assert rows["stop_flags"]["status"] == "SKIPPED"
+    inventory = next((tmp_path / "runs").rglob("stop_amenity_inventory.csv"))
+    with inventory.open(encoding="utf-8") as handle:
+        assert len(list(csv.DictReader(handle))) == 28
+
+
+@pytest.mark.parametrize("layout", ["folder", "wrapped_zip"])
+def test_auto_profile_without_amenities_or_ridership_adds_no_facilities(
+    tmp_path: Path, layout: str
+) -> None:
+    runner.templates(tmp_path)
+    edit(tmp_path, "input_paths", "gtfs", str(amenity_feed(tmp_path, layout)))
+    cfg = runner.settings_from(tmp_path)
+    assert cfg["profiles"] == "auto"
+    assert not cfg["stop_amenities"] and not cfg["stop_ridership"]
+    assert runner.selection(cfg) == ["calendar", "headways", "route_stops", "interlining", "hours"]
+    inv = runner.inventory(cfg, tmp_path, runner.selection(cfg))
+    assert not {"stop_amenities", "stop_inventory", "stop_ridership"} & set(inv.blocked)
+
+
+def test_in_feed_amenities_without_ridership_skip_only_auto_stop_flags(tmp_path: Path) -> None:
+    feed = amenity_feed(tmp_path, "folder", AMENITY_FIXTURE / "stop_amenities.txt")
+    auto_stop_project(tmp_path, feed)
+    runner.main(run_args(tmp_path, "--validate-only"))
+    rows = summary_rows(tmp_path)
+    assert rows["stop_survey"]["status"] == "READY"
+    assert rows["stop_flags"]["status"] == "SKIPPED"
+    assert "The stop survey still runs" in rows["stop_flags"]["detail"]
+    # Asking for stop_flags by name keeps the ridership check.
+    shutil.rmtree(tmp_path / "runs")
+    assert runner.main(run_args(tmp_path, "--validate-only", "--only", "stop_flags")) == 2
+    rows = summary_rows(tmp_path)
+    assert rows["stop_flags"]["status"] == "BLOCKED"
+    assert "Set stop_ridership" in rows["stop_flags"]["detail"]
+    shutil.rmtree(tmp_path / "runs")
+    edit(tmp_path, "run_settings", "profiles", "facilities")
+    assert runner.main(run_args(tmp_path, "--validate-only")) == 2
+    assert summary_rows(tmp_path)["stop_flags"]["status"] == "BLOCKED"
+
+
+def test_explicit_stop_amenities_take_precedence_over_the_feed(tmp_path: Path) -> None:
+    all_present = tmp_path / "all_present.txt"
+    all_present.write_text(
+        "stop_id,amenity_type,amenity_status\n"
+        + "".join(f"S{i},shelter,1\n" for i in range(1, 11)),
+        encoding="utf-8",
+    )
+    feed = amenity_feed(tmp_path, "folder", all_present)
+    agency = tmp_path / "agency_amenities.txt"
+    agency.write_bytes((AMENITY_FIXTURE / "stop_amenities.txt").read_bytes())
+    cfg = auto_stop_project(tmp_path, feed, str(agency))
+    assert "stop_survey" in runner.selection(cfg)
+    assert runner.main(run_args(tmp_path)) == 0
+    rows = summary_rows(tmp_path)
+    assert rows["stop_survey"]["status"] == "SUCCESS"
+    assert "Amenities from agency_amenities.txt" in rows["stop_survey"]["detail"]
+    detail = next((tmp_path / "runs").rglob("stop_improvement_detail.csv"))
+    with detail.open(encoding="utf-8") as handle:
+        shelters = {r["stop_code"]: r["SHELTER_STATUS"] for r in csv.DictReader(handle)}
+    assert shelters["1002"] == "absent"  # the feed's copy says present
+    assert sum(s == "present" for s in shelters.values()) == 3
+
+
+def test_feed_amenity_check_matches_the_stop_scripts(tmp_path: Path) -> None:
+    helpers = importlib.import_module("utils.stop_amenities_helpers")
+    amenities = AMENITY_FIXTURE / "stop_amenities.txt"
+    nested = tmp_path / "nested"
+    (nested / "extra").mkdir(parents=True)
+    (nested / "extra" / "stop_amenities.txt").write_bytes(amenities.read_bytes())
+    mac = tmp_path / "mac.zip"
+    with zipfile.ZipFile(mac, "w") as archive:
+        archive.write(amenities, "__MACOSX/feed/stop_amenities.txt")
+    feeds = {
+        "folder": amenity_feed(tmp_path / "a", "folder", amenities),
+        "zip": amenity_feed(tmp_path / "b", "zip", amenities),
+        "wrapped_zip": amenity_feed(tmp_path / "c", "wrapped_zip", amenities),
+        "plain_folder": amenity_feed(tmp_path / "d", "folder"),
+        "plain_zip": amenity_feed(tmp_path / "e", "wrapped_zip"),
+        "subfolder_only": nested,
+        "macosx_only": mac,
+    }
+    for name, feed in feeds.items():
+        found = helpers.locate_stop_amenities(None, feed)[0] == "long"
+        assert runner.feed_has_stop_amenities(feed) == found, name
+        assert found == (name in {"folder", "zip", "wrapped_zip"}), name
+    assert not runner.feed_has_stop_amenities(tmp_path / "missing.zip")
+    broken = tmp_path / "broken.zip"
+    broken.write_text("not a zip", encoding="utf-8")
+    assert not runner.feed_has_stop_amenities(broken)

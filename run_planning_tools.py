@@ -186,8 +186,9 @@ GUIDE = {
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
 # stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
-# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
-# in stop_improvement_standards.txt, such as average_weekday_boardings.
+# stop_ridership is a CSV with one row per stop: a stop_key column and a column named for
+# ridership_metric in stop_improvement_standards.txt, such as average_weekday_boardings.
+# APC is not required: a signup or ridecheck summary or another stop-level average works.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
 # qa, scheduled, operations, ridership, spatial, coverage, changes, history
@@ -587,7 +588,11 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("coverage")
         if cfg["proposed_gtfs"]:
             profiles.add("changes")
-        if cfg.get("stop_amenities") or cfg.get("stop_ridership"):
+        if (
+            cfg.get("stop_amenities")
+            or cfg.get("stop_ridership")
+            or feed_has_stop_amenities(Path(cfg["gtfs"]))
+        ):
             profiles.add("facilities")
     if "all" in profiles:
         profiles.update(PROFILES)
@@ -635,6 +640,19 @@ def names(path: Path) -> set[str]:
         return {p.name for p in path.iterdir() if p.is_file()}
     with zipfile.ZipFile(path) as archive:
         return {m.split("/")[-1] for m in archive.namelist() if "__MACOSX/" not in m}
+
+
+def feed_has_stop_amenities(path: Path) -> bool:
+    """Tell whether a GTFS folder or ZIP holds stop_amenities.txt where the stop scripts look.
+
+    Like locate_stop_amenities, it checks the top of a folder and every ZIP member by file name,
+    so a ZIP with a wrapper folder counts. An unreadable feed counts as none: the feed checks
+    report it.
+    """
+    try:
+        return "stop_amenities.txt" in names(path)
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def rows(path: Path, name: str, required: str) -> Iterator[dict[str, str]]:
@@ -1210,7 +1228,7 @@ def inspect_stop_inputs(
     if not needed & {"stop_amenities", "stop_inventory", "stop_ridership"}:
         return
     explicit = cfg.get("stop_amenities", "")
-    in_feed = "stop_amenities.txt" in names(Path(cfg["gtfs"]))
+    in_feed = feed_has_stop_amenities(Path(cfg["gtfs"]))
     if explicit and not Path(explicit).is_file():
         inv.block("stop_amenities", f"stop_amenities file not found: {explicit}")
     elif explicit:
