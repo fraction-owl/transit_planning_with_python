@@ -315,8 +315,8 @@ def stop_visit_events(
         end = scheduled_second(departure) if departure else None
         if start is not None and end is not None and end < start:
             raise ValueError(f"Trip {trip_id} stop_sequence {sequence} departs before it arrives.")
-        first_minute = (start if start is not None else end) // 60
-        last_minute = (end if end is not None else start) // 60
+        first_minute = scheduled_minute(arrival or departure)
+        last_minute = scheduled_minute(departure or arrival)
         for minute in range(first_minute, last_minute + 1):
             if start is None:
                 event = "DEPARTURE"
@@ -374,11 +374,12 @@ def detect_conflicts(events: pd.DataFrame, selection: str) -> pd.DataFrame:
         if len(visits) < 2:
             continue
         stop = group.iloc[0]
+        minute_number = int(minute)
         for left, right in itertools.combinations(visits, 2):
             rows.append(
                 {
                     "Service Selection": selection,
-                    "Time": f"{minute // 60:02d}:{minute % 60:02d}",
+                    "Time": f"{minute_number // 60:02d}:{minute_number % 60:02d}",
                     "Stop ID": str(stop_id),
                     "Stop Code": str(stop["stop_code"]),
                     "Stop Name": str(stop["stop_name"]),
