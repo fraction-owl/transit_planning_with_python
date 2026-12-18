@@ -456,8 +456,10 @@ def check_imperial_units(src: str) -> list[Violation]:
     )
     has_imperial = bool(
         re.search(
-            r"\b(?:feet|foot|FEET|FOOT|_FT\b|MILES?|_MI\b)",
+            # Underscores are word characters, so \b alone misses unit suffixes.
+            r"(?:\b|_)(?:feet|foot|miles?|ft|mi|mph)(?=\b|_)",
             src,
+            flags=re.IGNORECASE,
         )
     )
 
