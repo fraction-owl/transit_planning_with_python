@@ -10,7 +10,7 @@ import pytest
 from scripts.field_tools import gtfs_service_change_dates as change_dates_mod
 from scripts.ridership_tools import ntd_monthly_trends_export as mod
 
-FIXTURE_CSV = Path("tests/fixtures/ntd_monthly_multi_month.csv")
+FIXTURE_CSV = Path("tests/fixtures/ntd/ntd_monthly_multi_month.csv")
 
 
 # ---------------------------------------------------------------------------

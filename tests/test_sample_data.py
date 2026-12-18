@@ -24,18 +24,18 @@ HISTORICAL_DIR = SAMPLE_DATA / "gtfs" / "historical"
 
 # sample_data/ copy -> tests/fixtures/ original
 COPIES = {
-    "gtfs/current/dc_2026.zip": "mock_gtfs_dc.zip",
-    "tods/tods_current.zip": "mock_tods_dc.zip",
-    "tides/stop_visits.csv": "stop_visits.csv",
-    "tides/trips_performed.csv": "trips_performed.csv",
+    "gtfs/current/dc_2026.zip": "gtfs/mock_gtfs_dc.zip",
+    "tods/tods_current.zip": "tods/mock_tods_dc.zip",
+    "tides/stop_visits.csv": "tides/stop_visits.csv",
+    "tides/trips_performed.csv": "tides/trips_performed.csv",
 }
 # Each sample_data/gtfs/historical/<edition>.zip holds the <edition>/ folder of this
 # archive. Its last edition, dc_2026, is the current feed and is not repeated there.
-ARCHIVE = "mock_gtfs_dc_archive.zip"
+ARCHIVE = "gtfs/mock_gtfs_dc_archive.zip"
 HISTORICAL = ("dc_2024", "dc_2025")
 # sample_data/ntd/ holds the workbooks of this fixture, plus a settings file.
 NTD_DIR = SAMPLE_DATA / "ntd"
-NTD_ZIP = "mock_ntd_dc.zip"
+NTD_ZIP = "ntd/mock_ntd_dc.zip"
 NTD_CONFIG = NTD_DIR / "ntd_monthly_config_example.txt"
 
 

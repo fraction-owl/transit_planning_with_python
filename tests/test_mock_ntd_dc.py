@@ -1,7 +1,7 @@
 """Tests that the mock NTD workbooks mesh with the mock GTFS editions.
 
-tests/fixtures/mock_ntd_dc.zip is written by dev_tools/generate_mock_ntd.py from
-tests/fixtures/mock_gtfs_dc_archive.zip: one workbook per month from January 2024 to
+tests/fixtures/ntd/mock_ntd_dc.zip is written by dev_tools/generate_mock_ntd.py from
+tests/fixtures/gtfs/mock_gtfs_dc_archive.zip: one workbook per month from January 2024 to
 December 2026, keyed by GTFS route_id, each month's service from its own year's feed.
 It seeds a rise (route 40), a drop (route 10) and an outage (route 20) for the NTD
 scripts' checks to find.
@@ -26,8 +26,8 @@ import scripts.ridership_tools.ntd_monthly_trends_export as trends
 from dev_tools import generate_mock_ntd as gen
 
 FIXTURES = Path(__file__).parent / "fixtures"
-NTD_ZIP = FIXTURES / "mock_ntd_dc.zip"
-GTFS_ARCHIVE = FIXTURES / "mock_gtfs_dc_archive.zip"
+NTD_ZIP = FIXTURES / "ntd" / "mock_ntd_dc.zip"
+GTFS_ARCHIVE = FIXTURES / "gtfs" / "mock_gtfs_dc_archive.zip"
 MONTHS = gen.iter_months((2024, 1), (2026, 12))
 # Routes that run every weekday, by year: dc_2025 discontinues route 15 and starts route 40.
 REGULAR_ROUTES = {

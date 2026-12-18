@@ -21,7 +21,7 @@ def _day_type_row(df: pd.DataFrame, day_type: str) -> pd.Series:
 
 def test_run_holiday_negation_sees_through_negated_pattern(tmp_path: Path) -> None:
     service, day_types = target.run(
-        gtfs_path=FIXTURES / "gtfs_holiday_negation", output_dir=tmp_path
+        gtfs_path=FIXTURES / "gtfs" / "gtfs_holiday_negation", output_dir=tmp_path
     )
 
     hol = _summary_row(service, "HOL")
@@ -50,7 +50,9 @@ def test_run_holiday_negation_sees_through_negated_pattern(tmp_path: Path) -> No
 
 
 def test_run_split_weekday_day_type_summary(tmp_path: Path) -> None:
-    service, day_types = target.run(gtfs_path=FIXTURES / "gtfs_split_weekday", output_dir=tmp_path)
+    service, day_types = target.run(
+        gtfs_path=FIXTURES / "gtfs" / "gtfs_split_weekday", output_dir=tmp_path
+    )
     assert _summary_row(service, "MON")["labels"] == "Weekday"
     assert _summary_row(service, "TWR")["labels"] == "Weekday"
     assert _summary_row(service, "FRI")["labels"] == "Weekday"
@@ -97,7 +99,7 @@ def test_run_rejects_feed_without_any_calendar(tmp_path: Path) -> None:
 def test_run_works_without_trips(tmp_path: Path) -> None:
     feed = tmp_path / "feed"
     feed.mkdir()
-    src = FIXTURES / "gtfs_split_weekday"
+    src = FIXTURES / "gtfs" / "gtfs_split_weekday"
     for name in ("calendar.txt", "calendar_dates.txt"):
         (feed / name).write_text((src / name).read_text(encoding="utf-8"), encoding="utf-8")
     service, day_types = target.run(gtfs_path=feed, output_dir=tmp_path / "out")
@@ -169,7 +171,7 @@ def test_main_placeholder_paths_return_2() -> None:
 
 def test_main_runs_end_to_end(tmp_path: Path) -> None:
     rc = target.main(
-        ["--gtfs", str(FIXTURES / "gtfs_holiday_negation"), "--output-dir", str(tmp_path)]
+        ["--gtfs", str(FIXTURES / "gtfs" / "gtfs_holiday_negation"), "--output-dir", str(tmp_path)]
     )
     assert rc == 0
     assert (tmp_path / "calendar_service_summary.csv").exists()

@@ -1,7 +1,7 @@
 """Tests that the TIDES fixtures mesh with the mock GTFS feed and its TODS supplements.
 
-tests/fixtures/stop_visits.csv and trips_performed.csv are written by
-dev_tools/generate_mock_tides.py from tests/fixtures/mock_gtfs_dc.zip and
+tests/fixtures/tides/stop_visits.csv and trips_performed.csv are written by
+dev_tools/generate_mock_tides.py from tests/fixtures/gtfs/mock_gtfs_dc.zip and
 mock_tods_dc.zip, so every TIDES identifier must resolve against them.
 """
 
@@ -20,8 +20,8 @@ import pytest
 from dev_tools import generate_mock_tides as gen
 
 FIXTURES = Path(__file__).parent / "fixtures"
-TRIPS_PERFORMED = FIXTURES / "trips_performed.csv"
-STOP_VISITS = FIXTURES / "stop_visits.csv"
+TRIPS_PERFORMED = FIXTURES / "tides" / "trips_performed.csv"
+STOP_VISITS = FIXTURES / "tides" / "stop_visits.csv"
 
 
 def read_zip(path: Path, folder: str) -> dict[str, list[dict[str, str]]]:
@@ -37,12 +37,12 @@ def read_zip(path: Path, folder: str) -> dict[str, list[dict[str, str]]]:
 
 @pytest.fixture(scope="module")
 def gtfs() -> dict[str, list[dict[str, str]]]:
-    return read_zip(FIXTURES / "mock_gtfs_dc.zip", "dc")
+    return read_zip(FIXTURES / "gtfs" / "mock_gtfs_dc.zip", "dc")
 
 
 @pytest.fixture(scope="module")
 def tods() -> dict[str, list[dict[str, str]]]:
-    return read_zip(FIXTURES / "mock_tods_dc.zip", "dc_tods")
+    return read_zip(FIXTURES / "tods" / "mock_tods_dc.zip", "dc_tods")
 
 
 @pytest.fixture(scope="module")
@@ -77,7 +77,7 @@ def test_service_dates_are_days_the_gtfs_service_runs(gtfs: dict, trips: list) -
 
 
 def read_tods_trips() -> list[dict[str, str]]:
-    return read_zip(FIXTURES / "mock_tods_dc.zip", "dc_tods")["trips_supplement.txt"]
+    return read_zip(FIXTURES / "tods" / "mock_tods_dc.zip", "dc_tods")["trips_supplement.txt"]
 
 
 def test_nonrevenue_trips_resolve_against_tods(tods: dict, trips: list) -> None:

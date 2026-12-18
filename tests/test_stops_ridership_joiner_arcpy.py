@@ -33,7 +33,7 @@ def test_resolve_gtfs_dir_returns_zip_as_is(target: ModuleType) -> None:
 def test_resolve_stops_table_copies_stops_out_of_zip(
     target: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    zipped = FIXTURES / "mock_gtfs_dc.zip"
+    zipped = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
     monkeypatch.setattr(target, "OUTPUT_FOLDER", str(tmp_path / "out"))
 
     table = Path(target.resolve_stops_table(str(zipped)))
@@ -44,7 +44,7 @@ def test_resolve_stops_table_copies_stops_out_of_zip(
 
 
 def test_read_gtfs_table_reads_zipped_feed(target: ModuleType) -> None:
-    zipped = str(FIXTURES / "mock_gtfs_dc.zip")
+    zipped = str(FIXTURES / "gtfs" / "mock_gtfs_dc.zip")
     routes = target._read_gtfs_table(zipped, "routes.txt", ["route_id", "route_short_name"])
     assert isinstance(routes, pd.DataFrame) and not routes.empty
 

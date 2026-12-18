@@ -90,7 +90,7 @@ def _extract_zip(zip_path: Path, dest: Path) -> Path:
 def dc_gtfs_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Path to the extracted mock DC GTFS feed (shared across the module)."""
     dest = tmp_path_factory.mktemp("mock_gtfs_dc")
-    return _extract_zip(FIXTURES / "mock_gtfs_dc.zip", dest)
+    return _extract_zip(FIXTURES / "gtfs" / "mock_gtfs_dc.zip", dest)
 
 
 @pytest.fixture(scope="module")
@@ -888,7 +888,7 @@ def test_run_route_buffer_reads_shapes_from_zip(
         run(
             analysis_mode="network",
             service_area_method="route_buffer",
-            gtfs_data_path=str(FIXTURES / "mock_gtfs_dc.zip"),
+            gtfs_data_path=str(FIXTURES / "gtfs" / "mock_gtfs_dc.zip"),
             service_ids_to_include=_FIXTURE_SERVICE_IDS,
             demographics_shp_path=str(tmp_path / "does_not_exist.shp"),
             output_directory=str(tmp_path / "out"),
@@ -902,7 +902,7 @@ def test_run_route_buffer_warns_when_zip_has_no_shapes(
 ) -> None:
     no_shapes_zip = tmp_path / "no_shapes.zip"
     with (
-        zipfile.ZipFile(FIXTURES / "mock_gtfs_dc.zip") as src,
+        zipfile.ZipFile(FIXTURES / "gtfs" / "mock_gtfs_dc.zip") as src,
         zipfile.ZipFile(no_shapes_zip, "w") as dst,
     ):
         for name in src.namelist():
@@ -1143,7 +1143,9 @@ def test_load_express_route_ids_missing_file_warns_and_keeps_inline(
 
 def test_load_express_route_ids_reads_repo_fixture() -> None:
     # The shipped example fixture demonstrates the on-disk format.
-    result = load_express_route_ids(None, str(FIXTURES / "express_routes.txt"))
+    result = load_express_route_ids(
+        None, str(FIXTURES / "planning_settings" / "express_routes.txt")
+    )
     assert result == {"101", "303"}
 
 

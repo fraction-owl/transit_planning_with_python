@@ -1,6 +1,6 @@
 """Regression tests on a one-block TODS bus example, across the hours report and field workbook.
 
-The fixture (``tests/fixtures/tods_bus_example``, see its README) holds one block
+The fixture (``tests/fixtures/tods/tods_bus_example``, see its README) holds one block
 whose minutes can be checked by hand: 200 revenue-trip minutes, 95 stationary
 minutes and 20 pull-out/pull-in minutes, 315 vehicle minutes from 09:45 to 15:00.
 Each test applies one TODS change and checks that ``scheduled_service_hours.py``
@@ -22,7 +22,7 @@ import scripts.field_tools.printable_block_schedules as pbs
 import scripts.gtfs_exports.scheduled_service_hours as ssh
 import scripts.ridership_tools.trip_cut_savings as tcs
 
-FIXTURE = Path(__file__).parent / "fixtures" / "tods_bus_example"
+FIXTURE = Path(__file__).parent / "fixtures" / "tods" / "tods_bus_example"
 
 
 @pytest.fixture

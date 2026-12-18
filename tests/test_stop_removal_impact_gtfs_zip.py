@@ -11,7 +11,7 @@ from unittest import mock
 import pandas as pd
 import pytest
 
-FIXTURE_ZIP = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+FIXTURE_ZIP = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
 
 
 def test_gpd_load_gtfs_stops_zip_matches_folder(tmp_path: Path) -> None:

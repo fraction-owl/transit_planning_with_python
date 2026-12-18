@@ -17,8 +17,8 @@ import pytest
 
 import scripts.ridership_tools.ntd_monthly_summary as mod
 
-FIXTURE_CSV = Path("tests/fixtures/ridership_by_route_and_stop.csv")
-EXAMPLE_CONFIG = Path("tests/fixtures/ntd_monthly_config_example.txt")
+FIXTURE_CSV = Path("tests/fixtures/avl_apc_exports/ridership_by_route_and_stop.csv")
+EXAMPLE_CONFIG = Path("tests/fixtures/ntd/ntd_monthly_config_example.txt")
 
 
 # ---------------------------------------------------------------------------

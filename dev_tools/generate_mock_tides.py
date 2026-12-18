@@ -7,7 +7,7 @@ direction. The two files share keys (``service_date``, ``trip_id_performed``,
 allow -- generating them separately risks orphan stop visits.
 
 The actuals are drawn from the mock GTFS feed and its TODS supplements
-(``tests/fixtures/mock_gtfs_dc.zip`` and ``mock_tods_dc.zip``, both written by
+(``tests/fixtures/gtfs/mock_gtfs_dc.zip`` and ``mock_tods_dc.zip``, both written by
 ``generate_mock_gtfs.py``), so every TIDES identifier resolves against them:
 ``trip_id_scheduled``, ``route_id``, ``shape_id``, ``block_id`` and ``stop_id``
 come from GTFS, service dates are days the GTFS calendar runs, and each
@@ -58,8 +58,8 @@ REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 
 # Mock GTFS feed and TODS supplements to draw from (folder or .zip). Set
 # TODS_PATH to None to emit revenue trips only.
-GTFS_PATH: Final[Path] = REPO_ROOT / "tests" / "fixtures" / "mock_gtfs_dc.zip"
-TODS_PATH: Final[Optional[Path]] = REPO_ROOT / "tests" / "fixtures" / "mock_tods_dc.zip"
+GTFS_PATH: Final[Path] = REPO_ROOT / "tests" / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
+TODS_PATH: Final[Optional[Path]] = REPO_ROOT / "tests" / "fixtures" / "tods" / "mock_tods_dc.zip"
 
 OUTPUT_DIR: Final[Path] = Path("./fixtures_generated")
 

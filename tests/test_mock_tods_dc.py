@@ -1,7 +1,7 @@
-"""Tests for tests/fixtures/mock_tods_dc.zip and the generator logic behind it.
+"""Tests for tests/fixtures/tods/mock_tods_dc.zip and the generator logic behind it.
 
 dev_tools/generate_mock_gtfs.py writes the mock TODS supplements (WRITE_TODS)
-from the same blocks as tests/fixtures/mock_gtfs_dc.zip, so the two fixtures
+from the same blocks as tests/fixtures/gtfs/mock_gtfs_dc.zip, so the two fixtures
 must mesh: every TODS row is new, refers to GTFS services and blocks, and fills
 each block's timeline from garage to garage without gaps, overlaps or jumps.
 """
@@ -27,8 +27,8 @@ from dev_tools.generate_mock_gtfs import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
-GTFS_ZIP = FIXTURES / "mock_gtfs_dc.zip"
-TODS_ZIP = FIXTURES / "mock_tods_dc.zip"
+GTFS_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
+TODS_ZIP = FIXTURES / "tods" / "mock_tods_dc.zip"
 
 
 def read_tables(path: Path, folder: str) -> dict[str, list[dict[str, str]]]:

@@ -66,7 +66,7 @@ def tiger_dir(tmp_path: Path) -> Path:
     staged = tmp_path / "tiger"
     staged.mkdir()
     for name in FIXTURE_ZIPS:
-        shutil.copy(FIXTURE_DIR / name, staged / name)
+        shutil.copy(FIXTURE_DIR / "census" / name, staged / name)
     return staged
 
 
@@ -581,7 +581,7 @@ _C16001_LEP_CODES = [f"C16001_{n:03d}E" for n in (5, 8, 11, 14, 17, 20, 23, 26, 
 
 
 def _c16001_fixture() -> Path:
-    return next(FIXTURE_DIR.glob("ACSDT5Y2024.C16001_*.zip"))
+    return next((FIXTURE_DIR / "census").glob("ACSDT5Y2024.C16001_*.zip"))
 
 
 def test_c16001_lep_codes_match_fixture_metadata() -> None:
@@ -1145,7 +1145,7 @@ def test_run_warns_when_block_group_download_misses_part_of_a_tract(
     csv_dir.mkdir()
     shp_dir = tmp_path / "tiger"
     shp_dir.mkdir()
-    shutil.copy(FIXTURE_DIR / FIXTURE_ZIPS[0], shp_dir / FIXTURE_ZIPS[0])
+    shutil.copy(FIXTURE_DIR / "census" / FIXTURE_ZIPS[0], shp_dir / FIXTURE_ZIPS[0])
     # Tract 11001000201's residents live in block group 2; the download has only group 1.
     _write_b19001(csv_dir / "ACSDT5Y2024.B19001-Data.csv", ("1500000US110010002011", 60, 50))
     with caplog.at_level(logging.WARNING):
@@ -1399,7 +1399,7 @@ def test_run_takes_households_from_block_h9(tmp_path: Path) -> None:
     csv_dir.mkdir()
     shp_dir = tmp_path / "tiger"
     shp_dir.mkdir()
-    shutil.copy(FIXTURE_DIR / FIXTURE_ZIPS[0], shp_dir / FIXTURE_ZIPS[0])
+    shutil.copy(FIXTURE_DIR / "census" / FIXTURE_ZIPS[0], shp_dir / FIXTURE_ZIPS[0])
     # Two of the DC fixture blocks, with fewer households than housing units.
     _write_plain_csv(
         csv_dir / "DECENNIALDHC2020.H9-Data.csv",
@@ -1466,7 +1466,7 @@ def _square_blocks() -> gpd.GeoDataFrame:
 
 
 def test_load_supplemental_jobs_reads_repo_fixture() -> None:
-    sites = mod.load_supplemental_jobs(FIXTURE_DIR / "supplemental_jobs.csv")
+    sites = mod.load_supplemental_jobs(FIXTURE_DIR / "census" / "supplemental_jobs.csv")
     assert len(sites) == 2
     assert sites["wage_class"].tolist() == ["unknown", "unknown"]
     assert sites["jobs"].tolist() == [26000, 15000]
@@ -2059,7 +2059,7 @@ def _run_on_tiger_fixtures(tmp_path: Path, **kwargs: Any) -> tuple[int, Path]:
     shp_dir = tmp_path / "tiger"
     shp_dir.mkdir()
     for name in FIXTURE_ZIPS:
-        shutil.copy(FIXTURE_DIR / name, shp_dir / name)
+        shutil.copy(FIXTURE_DIR / "census" / name, shp_dir / name)
     _write_plain_csv(
         csv_dir / "DECENNIALDHC2020.H9-Data.csv",
         _census_csv(
@@ -2082,9 +2082,12 @@ def _run_on_tiger_fixtures(tmp_path: Path, **kwargs: Any) -> tuple[int, Path]:
 
 
 def test_run_filters_on_fips_file_instead_of_inline_list(tmp_path: Path) -> None:
-    # tests/fixtures/county_fips.txt lists 11001, 24031 and 51059; 51013 is ignored.
+    # tests/fixtures/planning_settings/county_fips.txt lists 11001, 24031 and 51059;
+    # 51013 is ignored.
     code, out = _run_on_tiger_fixtures(
-        tmp_path, fips_to_filter=["51013"], fips_file=str(FIXTURE_DIR / "county_fips.txt")
+        tmp_path,
+        fips_to_filter=["51013"],
+        fips_file=str(FIXTURE_DIR / "planning_settings" / "county_fips.txt"),
     )
     assert code == 0
     result = gpd.read_file(out)
@@ -2097,7 +2100,7 @@ def test_run_returns_2_when_fips_file_is_unusable(
 ) -> None:
     with caplog.at_level(logging.ERROR):
         code, out = _run_on_tiger_fixtures(
-            tmp_path, fips_file=str(FIXTURE_DIR / "county_fips_no_codes.txt")
+            tmp_path, fips_file=str(FIXTURE_DIR / "planning_settings" / "county_fips_no_codes.txt")
         )
     assert code == 2
     assert "lists no codes" in caplog.text

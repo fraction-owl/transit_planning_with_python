@@ -11,10 +11,10 @@ import pytest
 
 import scripts.operations_tools.otp_runtime_from_tides as target
 
-STOP_VISITS = Path("tests/fixtures/stop_visits.csv")
-TRIPS_PERFORMED = Path("tests/fixtures/trips_performed.csv")
-PERIODS_FIXTURE = Path("tests/fixtures/time_periods.txt")
-MOCK_GTFS = Path("tests/fixtures/mock_gtfs_dc.zip")
+STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
+TRIPS_PERFORMED = Path("tests/fixtures/tides/trips_performed.csv")
+PERIODS_FIXTURE = Path("tests/fixtures/planning_settings/time_periods.txt")
+MOCK_GTFS = Path("tests/fixtures/gtfs/mock_gtfs_dc.zip")
 HOLIDAY = dt.date(2026, 1, 1)  # the fixtures' holiday-service date, a Thursday
 
 DEFAULT_PERIODS = target.build_time_periods(

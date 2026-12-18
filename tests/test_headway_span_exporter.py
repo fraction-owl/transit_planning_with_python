@@ -11,7 +11,7 @@ import pytest
 
 import scripts.gtfs_exports.headway_span_exporter as target
 
-GTFS_BASIC = Path(__file__).parent / "fixtures" / "gtfs_basic"
+GTFS_BASIC = Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic"
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -393,7 +393,7 @@ def test_run_split_weekday_uses_modal_pattern_and_warns(
 ) -> None:
     with caplog.at_level(logging.WARNING):
         result = target.run(
-            gtfs_folder=FIXTURES / "gtfs_split_weekday",
+            gtfs_folder=FIXTURES / "gtfs" / "gtfs_split_weekday",
             output_path=tmp_path / "out.csv",
             service_day="weekday",
         )
@@ -406,7 +406,7 @@ def test_run_split_weekday_uses_modal_pattern_and_warns(
 
 def test_run_split_weekday_single_day_selection(tmp_path: Path) -> None:
     result = target.run(
-        gtfs_folder=FIXTURES / "gtfs_split_weekday",
+        gtfs_folder=FIXTURES / "gtfs" / "gtfs_split_weekday",
         output_path=tmp_path / "out.csv",
         service_day="friday",
     )
@@ -415,7 +415,7 @@ def test_run_split_weekday_single_day_selection(tmp_path: Path) -> None:
 
 def test_run_holiday_negation_keeps_holiday_service_out_of_weekday(tmp_path: Path) -> None:
     result = target.run(
-        gtfs_folder=FIXTURES / "gtfs_holiday_negation",
+        gtfs_folder=FIXTURES / "gtfs" / "gtfs_holiday_negation",
         output_path=tmp_path / "out.csv",
         service_day="weekday",
     )
@@ -426,7 +426,7 @@ def test_run_holiday_negation_keeps_holiday_service_out_of_weekday(tmp_path: Pat
 
 def test_run_zipped_feed_matches_folder(tmp_path: Path) -> None:
     """A .zip (files in a wrapper folder) gives the same result, calendar_dates included."""
-    folder = FIXTURES / "gtfs_holiday_negation"
+    folder = FIXTURES / "gtfs" / "gtfs_holiday_negation"
     zipped = tmp_path / "feed.zip"
     with zipfile.ZipFile(zipped, "w") as zf:
         for path in folder.iterdir():
@@ -442,7 +442,7 @@ def test_run_zipped_feed_matches_folder(tmp_path: Path) -> None:
 
 def test_run_service_date_override_selects_holiday_schedule(tmp_path: Path) -> None:
     result = target.run(
-        gtfs_folder=FIXTURES / "gtfs_split_weekday",
+        gtfs_folder=FIXTURES / "gtfs" / "gtfs_split_weekday",
         output_path=tmp_path / "out.csv",
         service_day="weekday",
         service_date="20260907",  # Labor Day: Sunday schedule replaces MON

@@ -25,7 +25,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _load_fixture(name: str) -> tuple[pd.DataFrame, pd.DataFrame]:
-    folder = FIXTURES / name
+    folder = FIXTURES / "gtfs" / name
     calendar = pd.read_csv(folder / "calendar.txt", dtype=str)
     calendar_dates = pd.read_csv(folder / "calendar_dates.txt", dtype=str)
     return calendar, calendar_dates

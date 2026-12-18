@@ -10,7 +10,7 @@ import pytest
 
 from utils import census_helpers as ch
 
-FIPS_FIXTURE = Path("tests/fixtures/county_fips.txt")
+FIPS_FIXTURE = Path("tests/fixtures/planning_settings/county_fips.txt")
 FIPS_EXAMPLE = Path("planning_settings_example/county_fips.txt")
 
 # The Washington, DC area counties in the uscensus_* scripts' inline FIPS lists.

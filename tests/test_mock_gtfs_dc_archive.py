@@ -1,4 +1,4 @@
-"""Tests for tests/fixtures/mock_gtfs_dc_archive.zip, three dated copies of the mock DC feed.
+"""Tests for tests/fixtures/gtfs/mock_gtfs_dc_archive.zip, three dated copies of the mock DC feed.
 
 The archive is written by dev_tools/generate_mock_gtfs.py (ARCHIVE_EDITIONS):
 
@@ -10,7 +10,7 @@ The archive is written by dev_tools/generate_mock_gtfs.py (ARCHIVE_EDITIONS):
 - dc_2025 -> dc_2026: fare change only. The LOCAL fare goes from $1.75 to
   $2.00, a FREE fare is added and route 50H moves to it; EXPRESS is unchanged.
   Service is unchanged.
-- dc_2026 is the same feed as tests/fixtures/mock_gtfs_dc.zip.
+- dc_2026 is the same feed as tests/fixtures/gtfs/mock_gtfs_dc.zip.
 
 These tests pin that contract and run the multi-feed scripts over it.
 """
@@ -32,8 +32,8 @@ from scripts.stop_analysis.gtfs_route_diff import compare_routes, load_feed
 from utils.gtfs_helpers import load_gtfs_data
 
 FIXTURES = Path(__file__).parent / "fixtures"
-ARCHIVE_ZIP = FIXTURES / "mock_gtfs_dc_archive.zip"
-MOCK_ZIP = FIXTURES / "mock_gtfs_dc.zip"
+ARCHIVE_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc_archive.zip"
+MOCK_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
 FEEDS = ("dc_2024", "dc_2025", "dc_2026")
 
 # Threshold knobs matching gtfs_route_diff.py's CONFIG defaults.

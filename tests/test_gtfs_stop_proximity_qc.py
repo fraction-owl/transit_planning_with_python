@@ -665,7 +665,7 @@ def test_summarize_by_stop_counts_correctly() -> None:
 def _extract_gtfs_dc(tmp_path: Path) -> Path:
     import zipfile
 
-    with zipfile.ZipFile(FIXTURES / "mock_gtfs_dc.zip") as zf:
+    with zipfile.ZipFile(FIXTURES / "gtfs" / "mock_gtfs_dc.zip") as zf:
         zf.extractall(tmp_path)
     dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
     assert len(dirs) == 1

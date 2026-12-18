@@ -426,7 +426,7 @@ def test_process_block_row_count_matches_timeline() -> None:
 # run_step1_gtfs_to_blocks — full pipeline against gtfs_basic, real xlsx output
 # ---------------------------------------------------------------------------
 
-_GTFS_BASIC = Path(__file__).parent / "fixtures" / "gtfs_basic"
+_GTFS_BASIC = Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic"
 
 
 def _gtfs_basic_without_frequencies(tmp_path: Path) -> Path:
@@ -675,7 +675,7 @@ def test_run_step1_service_date_and_scenario_subfolder(
 def test_run_step1_service_date_with_no_service_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fixture = Path(__file__).parent / "fixtures" / "gtfs_basic"
+    fixture = Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic"
     monkeypatch.setattr(mod, "GTFS_PATH", str(fixture))
     monkeypatch.setattr(mod, "BLOCK_OUTPUT_FOLDER", str(tmp_path))
     monkeypatch.setattr(mod, "CALENDAR_SERVICE_IDS", [])

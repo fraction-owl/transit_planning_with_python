@@ -8,7 +8,7 @@ import pytest
 
 from scripts.operations_tools import runtime_workflow
 
-GTFS_FIXTURE = Path("tests/fixtures/gtfs_basic")
+GTFS_FIXTURE = Path("tests/fixtures/gtfs/gtfs_basic")
 
 
 @pytest.mark.parametrize("short_names", ["absent", "blank"])

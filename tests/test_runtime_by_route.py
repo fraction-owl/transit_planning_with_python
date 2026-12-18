@@ -11,8 +11,8 @@ sys.path.append(str(script_dir))
 
 import runtime_by_route as target  # noqa: E402
 
-STOP_VISITS = Path("tests/fixtures/stop_visits.csv")
-TRIPS_PERFORMED = Path("tests/fixtures/trips_performed.csv")
+STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
+TRIPS_PERFORMED = Path("tests/fixtures/tides/trips_performed.csv")
 
 
 @pytest.fixture()

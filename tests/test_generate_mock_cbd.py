@@ -1,7 +1,7 @@
 """Checks for the mock CBD fixture written by dev_tools/generate_mock_cbd.py.
 
 The fixture exists so a "serves the CBD" route flag gets both answers on the
-mock DC feed (tests/fixtures/mock_gtfs_dc.zip). These tests pin which mock
+mock DC feed (tests/fixtures/gtfs/mock_gtfs_dc.zip). These tests pin which mock
 routes stop in each of its two polygons, and that route 40 crosses the annex
 without stopping in it.
 """
@@ -21,7 +21,7 @@ from utils.shapefile_helpers import load_shapefile
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CBD_ZIP = FIXTURES / "mock_cbd_dc.zip"
-GTFS_ZIP = FIXTURES / "mock_gtfs_dc.zip"
+GTFS_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
 
 DC_CRS_FT = "EPSG:2248"
 QUARTER_MILE_FT = 1320.0

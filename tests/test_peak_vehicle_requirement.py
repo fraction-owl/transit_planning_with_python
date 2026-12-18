@@ -11,9 +11,9 @@ import pytest
 import scripts.gtfs_exports.peak_vehicle_requirement as target
 
 FIXTURES = Path(__file__).parent / "fixtures"
-GTFS_ZIP = FIXTURES / "mock_gtfs_dc.zip"
-TODS_ZIP = FIXTURES / "mock_tods_dc.zip"
-BUS_EXAMPLE = FIXTURES / "tods_bus_example"
+GTFS_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
+TODS_ZIP = FIXTURES / "tods" / "mock_tods_dc.zip"
+BUS_EXAMPLE = FIXTURES / "tods" / "tods_bus_example"
 
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday")
 ALL_DAYS = (*WEEKDAYS, "saturday", "sunday")

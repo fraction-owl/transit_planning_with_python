@@ -179,7 +179,7 @@ def test_discover_census_files_keeps_distinct_csv_with_same_basename(tmp_path: P
 
 def test_discover_census_files_dedupes_real_s0801_fixture(tmp_path: Path) -> None:
     """The shipped S0801 fixture plus its in-place unzip resolve to one source."""
-    src = FIXTURE_DIR / "ACSST5Y2024.S0801_20260613T122436.zip"
+    src = FIXTURE_DIR / "census" / "ACSST5Y2024.S0801_20260613T122436.zip"
     census = tmp_path / "census"
     census.mkdir()
     zip_copy = census / src.name
@@ -487,7 +487,7 @@ def test_build_tract_df_lep_counts_every_less_than_very_well_row(tmp_path: Path)
 
 
 def test_build_tract_df_lep_matches_real_fixture() -> None:
-    zip_path = next(FIXTURE_DIR.glob("ACSDT5Y2024.C16001_*.zip"))
+    zip_path = next((FIXTURE_DIR / "census").glob("ACSDT5Y2024.C16001_*.zip"))
     raw = _read_csv_any(zip_path, skiprows=[1])
     expected = raw[_C16001_LEP_CODES].apply(pd.to_numeric, errors="coerce").fillna(0).sum().sum()
     inputs = _TractInputs(
@@ -1090,7 +1090,7 @@ def test_build_joined_table_mean_travel_time_nan_without_timed_commuters(
 
 def test_discover_census_files_with_real_fixtures() -> None:
     """The real fixture directory contains files for all expected topics."""
-    result = discover_census_files(FIXTURE_DIR)
+    result = discover_census_files(FIXTURE_DIR / "census")
     # At minimum the P1 (population), B19001 (income), and S0801 (commute) fixtures
     # must be found.
     assert len(result["POP_FILES"]) >= 1
@@ -1130,9 +1130,11 @@ def _configure_main(
 def test_main_filters_on_county_fips_file_instead_of_inline_list(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # tests/fixtures/county_fips.txt lists 11001, 24031 and 51059; the inline list
+    # tests/fixtures/planning_settings/county_fips.txt lists 11001, 24031 and 51059; the inline list
     # has only 11001, so the 24031 block shows the file was used.
-    mod, out_csv = _configure_main(monkeypatch, tmp_path, Path("tests/fixtures/county_fips.txt"))
+    mod, out_csv = _configure_main(
+        monkeypatch, tmp_path, Path("tests/fixtures/planning_settings/county_fips.txt")
+    )
     with caplog.at_level(logging.WARNING):
         assert mod.main() == 0
     out = pd.read_csv(out_csv, dtype={"FIPS": str})
@@ -1144,7 +1146,7 @@ def test_main_returns_2_when_county_fips_file_lists_no_codes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     mod, out_csv = _configure_main(
-        monkeypatch, tmp_path, Path("tests/fixtures/county_fips_no_codes.txt")
+        monkeypatch, tmp_path, Path("tests/fixtures/planning_settings/county_fips_no_codes.txt")
     )
     with caplog.at_level(logging.ERROR):
         assert mod.main() == 2

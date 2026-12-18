@@ -27,7 +27,7 @@ def target(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
 def test_resolve_stops_path_copies_stops_out_of_zipped_feed(
     target: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    zipped = FIXTURES / "mock_gtfs_dc.zip"
+    zipped = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
     monkeypatch.setattr(target, "STOPS_TXT_PATH", "")
     monkeypatch.setattr(target, "GTFS_PATH", str(zipped))
     out_dir = tmp_path / "out"

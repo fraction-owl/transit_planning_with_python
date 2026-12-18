@@ -98,7 +98,7 @@ DEADHEAD_DETOUR_FACTOR = 1.3
 
 # Also write TODS supplement files (garages, pull-outs, pull-backs, interlining
 # deadheads) for the base feed to OUTPUT_DIR/<region>_tods/
-# (tests/fixtures/mock_tods_dc.zip). The archive editions get no TODS copy.
+# (tests/fixtures/tods/mock_tods_dc.zip). The archive editions get no TODS copy.
 WRITE_TODS = True
 
 # Feed-wide service window (calendar.txt start/end dates) and feed publisher info.
@@ -409,7 +409,7 @@ class FeedEdition:
     window_overrides: Dict[Tuple[str, str], Tuple[ServiceWindow, ...]] = field(default_factory=dict)
 
 
-# The single feed written to OUTPUT_DIR/<region>/ (tests/fixtures/mock_gtfs_dc.zip).
+# The single feed written to OUTPUT_DIR/<region>/ (tests/fixtures/gtfs/mock_gtfs_dc.zip).
 BASE_EDITION = FeedEdition(year=int(FEED_START_DATE[:4]))
 
 # Route 15 runs only in the 2024 copy: the 2025 service change discontinues it
@@ -428,7 +428,7 @@ ROUTE_15 = RouteSpec(
 )
 
 # Dated copies written to OUTPUT_DIR/<region>_archive/<region>_<year>/, oldest
-# first (tests/fixtures/mock_gtfs_dc_archive.zip). Consecutive copies differ in
+# first (tests/fixtures/gtfs/mock_gtfs_dc_archive.zip). Consecutive copies differ in
 # either service or fares, never both, so each change can be traced to one
 # transition. Set to () to skip the archive.
 ARCHIVE_EDITIONS: Tuple[FeedEdition, ...] = (

@@ -7,7 +7,7 @@ Saturday, Sunday), with monthly totals and per-service-day averages.
 ``ROUTE_NAME`` holds the GTFS ``route_id``.
 
 Service supplied comes from the mock GTFS editions in
-``tests/fixtures/mock_gtfs_dc_archive.zip`` (written by ``generate_mock_gtfs.py``),
+``tests/fixtures/gtfs/mock_gtfs_dc_archive.zip`` (written by ``generate_mock_gtfs.py``),
 each month from the edition for its own year:
 
 - ``DAYS``: dates in the month, falling on that service period's days of the
@@ -43,7 +43,7 @@ Inputs:
 Outputs:
     <OUTPUT_DIR>/mock_ntd_dc.zip, holding dc_ntd/ntd_ridership_by_route_YYYY_MM_mon.xlsx
     for every month from START_MONTH to END_MONTH. Copy it to
-    tests/fixtures/mock_ntd_dc.zip and extract its workbooks into sample_data/ntd/.
+    tests/fixtures/ntd/mock_ntd_dc.zip and extract its workbooks into sample_data/ntd/.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 
 # Mock GTFS editions to draw service from, and the folder in GTFS_ARCHIVE that
 # holds each year's feed. Every month in the range needs its year listed here.
-GTFS_ARCHIVE: Final[Path] = REPO_ROOT / "tests" / "fixtures" / "mock_gtfs_dc_archive.zip"
+GTFS_ARCHIVE: Final[Path] = REPO_ROOT / "tests" / "fixtures" / "gtfs" / "mock_gtfs_dc_archive.zip"
 EDITIONS: Final[dict[int, str]] = {2024: "dc_2024", 2025: "dc_2025", 2026: "dc_2026"}
 
 OUTPUT_DIR: Final[Path] = Path("./fixtures_generated")

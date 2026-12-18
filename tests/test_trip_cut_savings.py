@@ -27,8 +27,8 @@ from scripts.ridership_tools.trip_cut_savings import (
     service_effects,
 )
 
-MOCK_FEED = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
-MOCK_TODS = Path(__file__).parent / "fixtures" / "mock_tods_dc.zip"
+MOCK_FEED = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
+MOCK_TODS = Path(__file__).parent / "fixtures" / "tods" / "mock_tods_dc.zip"
 RULES = BlockRules(min_release_gap_min=90, pull_deadhead_min=30)
 
 # Four 60-minute trips with 10-minute layovers: 0-60, 70-130, 140-200, 210-270.

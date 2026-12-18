@@ -19,7 +19,7 @@ from unittest import mock
 import pandas as pd
 import pytest
 
-FIXTURE_ZIP = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+FIXTURE_ZIP = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
 
 MODULES = [
     "scripts.service_coverage.cabi_coverage_by_route_gpd",

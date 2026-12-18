@@ -22,7 +22,7 @@ MODULE = "scripts.national_data_tools.uscensus_tiger_join_arcpy"
 
 _BLOCKS = ("1000000US110010001001001", "1000000US110010001001002", "1000000US240310001001001")
 _TRACTS = ("1400000US11001000100", "1400000US24031000100")
-FIPS_FIXTURE = Path("tests/fixtures/county_fips.txt")
+FIPS_FIXTURE = Path("tests/fixtures/planning_settings/county_fips.txt")
 
 
 @pytest.fixture()
@@ -74,8 +74,8 @@ def test_county_filter_without_tract_tables(mod: types.ModuleType, tmp_path: Pat
 def test_county_filter_from_fips_file_replaces_inline_list(
     mod: types.ModuleType, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # tests/fixtures/county_fips.txt lists 11001, 24031 and 51059. The file replaces
-    # the inline list (51013 here), so the 24033 block is dropped and the rest kept.
+    # tests/fixtures/planning_settings/county_fips.txt lists 11001, 24031 and 51059. The file
+    # replaces the inline list (51013 here), so the 24033 block is dropped and the rest kept.
     _write_csv(
         tmp_path / "DECENNIALPL2020.P1-Data.csv",
         "GEO_ID,NAME,P1_001N",
@@ -120,7 +120,10 @@ def test_main_returns_2_when_fips_file_is_unusable(
 ) -> None:
     # The fixture lists no codes, so the run stops before the CSV stage.
     gp_errors = _configure_main(
-        mod, monkeypatch, tmp_path, FIPS_FILE="tests/fixtures/county_fips_no_codes.txt"
+        mod,
+        monkeypatch,
+        tmp_path,
+        FIPS_FILE="tests/fixtures/planning_settings/county_fips_no_codes.txt",
     )
     with caplog.at_level(logging.ERROR):
         assert mod.main() == 2
@@ -341,7 +344,7 @@ def test_native_tiger_county_selection(tmp_path: Path) -> None:
     paths = []
     for state in ("11", "24"):
         stem = f"tl_2025_{state}_tabblock20_sample"
-        with zipfile.ZipFile(Path("tests/fixtures") / f"{stem}.zip") as archive:
+        with zipfile.ZipFile(Path("tests/fixtures/census") / f"{stem}.zip") as archive:
             archive.extractall(tmp_path)
         paths.append(str(tmp_path / f"{stem}.shp"))
     with arcpy.EnvManager(overwriteOutput=True, extent=None):

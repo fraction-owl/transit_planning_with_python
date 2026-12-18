@@ -359,7 +359,7 @@ def test_mock_dc_cbd_fixture_matches_its_documented_layout(tmp_path: Path) -> No
     cuts across the annex's southeast corner.
     """
     routes = target.run(
-        gtfs_path=FIXTURES / "mock_gtfs_dc.zip",
+        gtfs_path=FIXTURES / "gtfs" / "mock_gtfs_dc.zip",
         cordons_path=FIXTURES / "mock_cbd_dc.zip",
         output_dir=tmp_path / "out",
         near_miss_ft=500,  # the CBD polygons are miles across, not roadway-sized
@@ -372,7 +372,7 @@ def test_mock_dc_cbd_fixture_matches_its_documented_layout(tmp_path: Path) -> No
     assert annex.loc["40", "status"] == target.STATUS_MARGINAL
 
     wider = target.run(
-        gtfs_path=FIXTURES / "mock_gtfs_dc.zip",
+        gtfs_path=FIXTURES / "gtfs" / "mock_gtfs_dc.zip",
         cordons_path=FIXTURES / "mock_cbd_dc.zip",
         output_dir=tmp_path / "out_wide",
         near_miss_ft=2000,

@@ -32,7 +32,7 @@ from scripts.field_tools.printable_block_schedules import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
-GTFS_BASIC = FIXTURES / "gtfs_basic"
+GTFS_BASIC = FIXTURES / "gtfs" / "gtfs_basic"
 
 _MODULE = "scripts.field_tools.printable_block_schedules"
 
@@ -1206,8 +1206,8 @@ def test_export_to_excel_formats_gap_rows(tmp_path: Path) -> None:
 # TODS NONREVENUE MOVEMENTS
 # =============================================================================
 
-MOCK_GTFS = FIXTURES / "mock_gtfs_dc.zip"
-MOCK_TODS = FIXTURES / "mock_tods_dc.zip"
+MOCK_GTFS = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
+MOCK_TODS = FIXTURES / "tods" / "mock_tods_dc.zip"
 
 
 def _move(trip_id: str, label: str, start: str, end: str, origin: str, dest: str) -> dict:
