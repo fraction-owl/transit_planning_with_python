@@ -13,6 +13,7 @@ from shapely.geometry import Point, box
 
 from scripts.gtfs_exports.gtfs_route_features_gpd import (
     _service_day_coverage,
+    choose_analysis_date_and_services,
     collapse_to_route_number,
     compute_route_supply_metrics,
     compute_serves_cbd,
@@ -372,6 +373,36 @@ def test_run_keeps_daily_service_on_the_analysis_weekday(tmp_path: Path) -> None
     assert features["n_competitor_routes"].tolist() == [1, 1]
     runlog = (tmp_path / "out" / "gtfs_route_features_runlog.txt").read_text(encoding="utf-8")
     assert "2026-11-17" in runlog
+
+
+@pytest.mark.parametrize("sunday", [0, 1], ids=["mon-sat", "daily"])
+def test_main_without_weekday_only_service(tmp_path: Path, sunday: int) -> None:
+    feed = _write_two_route_feed(
+        tmp_path / "feed",
+        "101,ALL,T101,0,SH\n",
+        "T101,08:00:00,08:00:00,A,1\nT101,08:20:00,08:20:00,B,2\n",
+    )
+    (feed / "calendar.txt").write_text(
+        "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+        f"ALL,1,1,1,1,1,1,{sunday},20261116,20261122\n"
+    )
+    assert main(["--gtfs-path", str(feed), "--output-dir", str(tmp_path)]) == 0
+    features = pd.read_csv(tmp_path / "gtfs_route_features.csv")
+    assert features["trips_per_day"].tolist() == [1]
+    assert (tmp_path / "gtfs_route_features_runlog.txt").exists()
+
+
+def test_daily_calendar_scores_all_active_services_including_exceptions() -> None:
+    # The nearer Tuesday has regular service. The earlier one has an extra service.
+    calendar = pd.DataFrame(
+        [["ALL", 1, 1, 1, 1, 1, 1, 1, "20200107", "20200114"]],
+        columns="service_id monday tuesday wednesday thursday friday saturday sunday "
+        "start_date end_date".split(),
+    )
+    exceptions = pd.DataFrame([{"service_id": "EXTRA", "date": "20200107", "exception_type": 1}])
+    date, active = choose_analysis_date_and_services(calendar, exceptions, "tuesday")
+    assert date.isoformat() == "2020-01-07"
+    assert active == {"ALL", "EXTRA"}
 
 
 def test_run_stops_on_selected_frequency_based_trip(tmp_path: Path) -> None:

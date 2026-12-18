@@ -306,7 +306,8 @@ def choose_analysis_date_and_services(
     set, or the date with the most of them otherwise. Weekday-only service just
     scores the dates (a holiday drops it); the returned set holds every
     service_id active on the chosen date, including service that also runs on
-    weekends.
+    weekends. If the calendar has no weekday-only services, rank dates by
+    all active services, including additions from calendar_dates.txt.
     """
     pref_int = _weekday_name_to_int(preferred_weekday)
 
@@ -318,8 +319,6 @@ def choose_analysis_date_and_services(
 
     anchor = max(min_start, min(dt.date.today(), max_end))
     weekday_sids = _weekday_only_service_ids(cal)
-    if not weekday_sids:
-        raise ValueError("No weekday-only service_ids found in calendar.txt.")
 
     best_date: Optional[dt.date] = None
     best_active: set[str] = set()
@@ -332,10 +331,10 @@ def choose_analysis_date_and_services(
             if cand < min_start or cand > max_end or cand.weekday() != pref_int:
                 continue
             active = _active_service_ids_for_date(cal, calendar_dates, cand)
-            score = len(active & weekday_sids)
+            score = len(active & weekday_sids) if weekday_sids else len(active)
             if score > best_score:
                 best_date, best_active, best_score = cand, active, score
-            if score == len(weekday_sids):
+            if weekday_sids and score == len(weekday_sids):
                 return cand, active
 
     if best_date is None or not best_active:
