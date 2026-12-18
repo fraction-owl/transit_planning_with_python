@@ -7,7 +7,6 @@ Standalone fixture validation remains runnable before it is copied there.
 from __future__ import annotations
 
 import csv
-import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -20,12 +19,9 @@ FIXTURES = ROOT / "tests/fixtures/stop_upgrades_join_modes"
 SOURCE = ROOT / "tests/fixtures/avl_apc_exports/stop_usage_by_stop_id_sample.csv"
 MODES = ("stop_code", "stop_id")
 
-sys.path.insert(0, str(ROOT / "scripts/facilities_tools"))
-try:
-    import stop_upgrades_flagger as target  # noqa: E402
-except ModuleNotFoundError as exc:
-    if exc.name != "stop_upgrades_flagger":
-        raise
+if (ROOT / "scripts/facilities_tools/stop_upgrades_flagger.py").is_file():
+    from scripts.facilities_tools import stop_upgrades_flagger as target
+else:
     target = None
 
 
@@ -96,8 +92,7 @@ def test_wrong_field_produces_plausible_but_incorrect_matches() -> None:
 
 
 def test_zip_files_are_deterministically_generated(tmp_path: Path) -> None:
-    sys.path.insert(0, str(ROOT / "dev_tools"))
-    from generate_stop_upgrade_join_fixtures import generate_feeds
+    from dev_tools.generate_stop_upgrade_join_fixtures import generate_feeds
 
     generate_feeds(tmp_path)
     for mode in MODES:

@@ -11,7 +11,6 @@ schedule coverage checks off; small synthetic feeds test those checks.
 
 import datetime as dt
 import logging
-import sys
 import zipfile
 from pathlib import Path
 from typing import Optional
@@ -19,10 +18,7 @@ from typing import Optional
 import pandas as pd
 import pytest
 
-script_dir = Path("scripts/ridership_tools").resolve()
-sys.path.append(str(script_dir))
-
-import ridership_from_tides as target  # noqa: E402
+from scripts.ridership_tools import ridership_from_tides as target
 
 STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
 TRIPS_PERFORMED = Path("tests/fixtures/tides/trips_performed.csv")

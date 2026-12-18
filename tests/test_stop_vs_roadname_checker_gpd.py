@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -13,11 +12,7 @@ import pandas as pd
 import pytest
 from shapely.geometry import LineString, Point
 
-script_dir = Path("scripts/gtfs_data_quality").resolve()
-if str(script_dir) not in sys.path:
-    sys.path.append(str(script_dir))
-
-import stop_vs_roadname_checker_gpd as target  # noqa: E402
+from scripts.gtfs_data_quality import stop_vs_roadname_checker_gpd as target
 
 FIXTURES = Path(__file__).parent / "fixtures"
 TARGET_CRS = "EPSG:32618"

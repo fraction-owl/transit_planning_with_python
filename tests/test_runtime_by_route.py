@@ -1,15 +1,11 @@
 """Tests for runtime_by_route using the repo TIDES fixtures."""
 
-import sys
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-script_dir = Path("scripts/operations_tools").resolve()
-sys.path.append(str(script_dir))
-
-import runtime_by_route as target  # noqa: E402
+from scripts.operations_tools import runtime_by_route as target
 
 STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
 TRIPS_PERFORMED = Path("tests/fixtures/tides/trips_performed.csv")
