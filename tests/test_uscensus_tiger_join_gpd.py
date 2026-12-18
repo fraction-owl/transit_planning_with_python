@@ -1344,6 +1344,52 @@ def test_attach_demographics_full_tract_recovers_acs_total() -> None:
     assert result["low_income"].sum() == pytest.approx(400.0)
 
 
+def test_zero_weight_warning_counts_each_tract_once_per_field(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The first tract has two sampled blocks but only one copy of its counts
+    # should contribute to the reported loss. The last tract has no counts.
+    rows = pd.DataFrame(
+        {
+            "tract_fips": [
+                "11001000100",
+                "11001000100",
+                "11001000200",
+                "11001000300",
+                "11001000400",
+            ],
+            "total_pop": [10, 0, 0, 20, 0],
+            "total_hh": [0, 0, 5, 0, 0],
+            "minority": [8, 8, 17, 6, 0],
+            "low_income": [4, 4, 3, 5, 0],
+            "all_hhs": [10, 10, 11, 7, 0],
+        }
+    )
+    with caplog.at_level(logging.WARNING):
+        result = mod.disaggregate_tract_counts_to_blocks(
+            rows, tract_key="tract_fips", other_counts=["all_hhs"]
+        )
+    assert result["minority"].tolist() == [8, 0, 0, 6, 0]
+    assert result["low_income"].tolist() == [0, 0, 3, 0, 0]
+    assert len(caplog.messages) == 2
+    pop = next(msg for msg in caplog.messages if "total_pop" in msg)
+    hh = next(msg for msg in caplog.messages if "total_hh" in msg)
+    assert "11001000200" in pop and "minority=17" in pop
+    assert "11001000100" in hh and "11001000300" in hh
+    assert "low_income=9" in hh and "all_hhs=17" in hh
+    assert "11001000400" not in caplog.text
+
+
+def test_no_warning_for_zero_weights_without_lost_counts(caplog: pytest.LogCaptureFixture) -> None:
+    rows = pd.DataFrame(
+        {"tract_id_synth": ["A", "A", "B"], "total_pop": [0, 10, 0], "minority": [5, 5, 0]}
+    )
+    with caplog.at_level(logging.WARNING):
+        result = mod.disaggregate_tract_counts_to_blocks(rows)
+    assert result["minority"].tolist() == [0, 5, 0]
+    assert not caplog.messages
+
+
 def test_attach_demographics_splits_every_tract_count() -> None:
     # Component counts (race groups, income bands) are split too, by the universe of
     # their table: people by population, households by households.
