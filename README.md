@@ -1,6 +1,6 @@
 # Transit Planning with Python
 
-Transit Planning with Python is an **open-source transit planning and performance analysis suite** designed for planners and analysts at small and medium-sized transit agencies. Built around open data standards, including GTFS for scheduled service, TODS for scheduled operations, and TIDES for observed operations and ridership; the project aims to make transit analysis portable between agencies rather than dependent on proprietary vendor systems. It combines standalone Python tools with automated workflows for monitoring system performance, evaluating proposed service changes, and assessing their results. The emphasis is on practical, reproducible analysis using the data agencies already have, including imperfect or incomplete datasets.
+Transit Planning with Python is an **open-source transit planning and performance analysis suite** for planners and analysts at small and medium-sized transit agencies. A planning team can use shared settings to run a network-wide review, then open individual reports to investigate a route, trip, or stop. The tools use open standards such as GTFS, TODS, and TIDES so agencies can repeat the same analyses across different vendor systems.
 
 ## Three core planning workflows
 
@@ -12,9 +12,27 @@ The project is being organized around three recurring responsibilities of a tran
 | **Service Change Pre-Check**    | Compare existing and proposed service, evaluate demographic and geographic impacts, assess operational feasibility, and review proposed stop and facility improvements. |
 | **Service Change Post-Check**   | Determine whether changes were implemented as planned, assess operational performance, and evaluate their effects on ridership, reliability, and other outcomes.        |
 
-The existing planning batch runner already brings together scheduled service, operations, ridership, data quality, facilities, and geographic analyses. The three-workflow architecture is under development, with additional integration and testing planned. All three workflows are intended to share agency settings, data definitions, and business rules, such as on-time performance thresholds, stop spacing standards, service coverage distances, and route classifications.
+The existing planning batch runner already brings together scheduled service, operations, ridership, data quality, facilities, and geographic analyses. Work to [integrate the three workflows](https://github.com/fraction-owl/transit_planning_with_python/issues/450) is underway. All three workflows are intended to share agency settings, data definitions, and business rules, such as on-time performance thresholds, stop spacing standards, service coverage distances, and route classifications.
 
-Individual scripts remain available for targeted analyses without running a comprehensive system assessment.
+## From reactive to proactive transit planning
+
+A rider complaint can tell you where to investigate. A monthly review can also uncover problems on routes where no one has reported a delay. For example, a route can still meet its on-time performance (OTP) target while riders experience increasingly unreliable service.
+
+| What to check | Planning question | Example |
+| --- | --- | --- |
+| Standards | Where does service fall short? | Weekday OTP is 79% against an 85% target. |
+| Trends | Where is service getting worse? | Weekday OTP falls from 94% to 86% over six months, still above the 85% target. |
+| Anomalies | What changed unexpectedly? | Median evening running time between two stops jumps 50% in one month. |
+
+### Where to start after a run
+
+Open `run_summary.csv` in the newest [planning runner](PLANNING_RUNNER.md) output folder to see which reports ran and which had warnings. If you ran the operations reports with TIDES data, you can investigate reliability in three steps.
+
+1. Check `tides_qaqc/analysis_readiness.csv` for gaps in the route's observations.
+2. Open `otp/otp_target.csv` to compare OTP with the agency target by route and day type. Check how many timepoint visits were evaluated.
+3. For a route that warrants investigation, use the trip and segment reports under `otp/` to see whether delays start at the terminal or build up between stops.
+
+The runner produces these reports today. Planned work includes [automated monthly flags for trends and unusual changes](https://github.com/fraction-owl/transit_planning_with_python/issues/259) and [a findings summary that links each flag to the supporting reports](https://github.com/fraction-owl/transit_planning_with_python/issues/436).
 
 ## Open data standards and portability
 
