@@ -1,18 +1,11 @@
-import sys
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-# Add the script directory to path to import the module
-# We need to make sure we point to the directory containing the script
-script_dir = Path("scripts/conversion_tools").resolve()
-sys.path.append(str(script_dir))
-
-import trip_runtime_diagnostics_from_avl as target  # noqa: E402
-
-import scripts.conversion_tools.convert_to_tides_stop_visits as stop_converter  # noqa: E402
-import scripts.conversion_tools.convert_to_tides_trips_performed as trip_converter  # noqa: E402
+import scripts.conversion_tools.convert_to_tides_stop_visits as stop_converter
+import scripts.conversion_tools.convert_to_tides_trips_performed as trip_converter
+from scripts.conversion_tools import trip_runtime_diagnostics_from_avl as target
 
 FIXTURE_PATH = Path("tests/fixtures/tides/trips_performed.csv")
 

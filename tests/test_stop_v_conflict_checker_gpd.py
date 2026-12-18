@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import zipfile
 from pathlib import Path
 
@@ -11,11 +10,7 @@ import pandas as pd
 import pytest
 from shapely.geometry import Point
 
-script_dir = Path("scripts/gtfs_data_quality").resolve()
-if str(script_dir) not in sys.path:
-    sys.path.append(str(script_dir))
-
-import stop_v_conflict_checker_gpd as target  # noqa: E402
+from scripts.gtfs_data_quality import stop_v_conflict_checker_gpd as target
 
 FIXTURES = Path(__file__).parent / "fixtures"
 

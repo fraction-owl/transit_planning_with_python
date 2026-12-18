@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -11,11 +10,7 @@ import pandas as pd
 import pytest
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 
-script_dir = Path("scripts/ridership_tools").resolve()
-if str(script_dir) not in sys.path:
-    sys.path.append(str(script_dir))
-
-import stops_ridership_joiner_gpd as target  # noqa: E402
+from scripts.ridership_tools import stops_ridership_joiner_gpd as target
 
 # ---------------------------------------------------------------------------
 # is_gtfs_txt
@@ -120,19 +115,19 @@ def test_to_common_crs_no_polygon_crs_raises() -> None:
 
 
 def test_output_path_gpkg_without_route(tmp_path: Path) -> None:
-    with patch("stops_ridership_joiner_gpd.OUT_FORMAT", "gpkg"):
+    with patch.object(target, "OUT_FORMAT", "gpkg"):
         result = target.output_path(tmp_path, "bus_stops")
     assert result == tmp_path / "vector" / "bus_stops.gpkg"
 
 
 def test_output_path_shp_without_route(tmp_path: Path) -> None:
-    with patch("stops_ridership_joiner_gpd.OUT_FORMAT", "shp"):
+    with patch.object(target, "OUT_FORMAT", "shp"):
         result = target.output_path(tmp_path, "bus_stops")
     assert result == tmp_path / "vector" / "bus_stops.shp"
 
 
 def test_output_path_gpkg_with_route(tmp_path: Path) -> None:
-    with patch("stops_ridership_joiner_gpd.OUT_FORMAT", "gpkg"):
+    with patch.object(target, "OUT_FORMAT", "gpkg"):
         result = target.output_path(tmp_path, "bus_stops", route="10A")
     assert result == tmp_path / "vector" / "bus_stops_10A.gpkg"
 
@@ -426,8 +421,8 @@ def test_write_run_log_live_snapshot_when_no_source(tmp_path: Path) -> None:
     # No SOURCE_FILE_OVERRIDE and no SELF_PATH → falls back to a live snapshot,
     # which must still produce a log naming a config global rather than failing.
     with (
-        patch("stops_ridership_joiner_gpd.SOURCE_FILE_OVERRIDE", ""),
-        patch("stops_ridership_joiner_gpd.SELF_PATH", None),
+        patch.object(target, "SOURCE_FILE_OVERRIDE", ""),
+        patch.object(target, "SELF_PATH", None),
     ):
         result = target.write_run_log(tmp_path)
     assert result is True
@@ -676,7 +671,7 @@ def _write_min_gtfs(gtfs_dir: Path) -> None:
 
 def test_build_route_shape_lookup_all_shapes(tmp_path: Path) -> None:
     _write_min_gtfs(tmp_path)
-    with patch("stops_ridership_joiner_gpd.PLOT_ALL_SHAPES_PER_ROUTE", True):
+    with patch.object(target, "PLOT_ALL_SHAPES_PER_ROUTE", True):
         polylines, colors = target.build_route_shape_lookup(tmp_path)
     # Route 10A has two distinct shapes (S1 deduped + S2)
     assert len(polylines["10A"]) == 2
@@ -686,7 +681,7 @@ def test_build_route_shape_lookup_all_shapes(tmp_path: Path) -> None:
 
 def test_build_route_shape_lookup_single_longest(tmp_path: Path) -> None:
     _write_min_gtfs(tmp_path)
-    with patch("stops_ridership_joiner_gpd.PLOT_ALL_SHAPES_PER_ROUTE", False):
+    with patch.object(target, "PLOT_ALL_SHAPES_PER_ROUTE", False):
         polylines, _colors = target.build_route_shape_lookup(tmp_path)
     # Only the longest shape (S1, three points) is kept for 10A
     assert len(polylines["10A"]) == 1
@@ -779,10 +774,11 @@ def test_generate_route_plots_writes_pngs(tmp_path: Path) -> None:
     )
 
     with (
-        patch("stops_ridership_joiner_gpd.BUS_STOPS_INPUT", gtfs_dir),
-        patch("stops_ridership_joiner_gpd.ROADS_SHAPEFILE", None),
-        patch(
-            "stops_ridership_joiner_gpd.read_and_filter_excel",
+        patch.object(target, "BUS_STOPS_INPUT", gtfs_dir),
+        patch.object(target, "ROADS_SHAPEFILE", None),
+        patch.object(
+            target,
+            "read_and_filter_excel",
             return_value=(ridership, pd.DataFrame()),
         ),
     ):
@@ -801,7 +797,7 @@ def test_generate_route_plots_writes_pngs(tmp_path: Path) -> None:
 def test_generate_route_plots_exits_for_non_gtfs_input(tmp_path: Path) -> None:
     shp_input = tmp_path / "stops.shp"  # not a folder or stops.txt
     with (
-        patch("stops_ridership_joiner_gpd.BUS_STOPS_INPUT", shp_input),
+        patch.object(target, "BUS_STOPS_INPUT", shp_input),
         pytest.raises(SystemExit),
     ):
         target.generate_route_plots(tmp_path)
@@ -841,8 +837,8 @@ def test_gtfs_blank_stop_code_does_not_break_matching(tmp_path: Path) -> None:
         },
     )
     with (
-        patch("stops_ridership_joiner_gpd.BUS_STOPS_INPUT", tmp_path),
-        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        patch.object(target, "BUS_STOPS_INPUT", tmp_path),
+        patch.object(target, "EXCEL_FILE", excel),
     ):
         stops, key = target.load_bus_stops()
         per_stop = target.aggregate_excel_per_stop(target.read_and_filter_excel()[0])
@@ -863,9 +859,9 @@ def test_numeric_route_names_filter_and_sort(tmp_path: Path) -> None:
             "XALIGHTINGS": [0.0, 0.0, 0.0],
         },
     )
-    with patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel):
+    with patch.object(target, "EXCEL_FILE", excel):
         all_rows, _ = target.read_and_filter_excel()
-        with patch("stops_ridership_joiner_gpd.ROUTE_FILTER_LIST", ["798"]):
+        with patch.object(target, "ROUTE_FILTER_LIST", ["798"]):
             filtered, _ = target.read_and_filter_excel()
     assert sorted(pd.unique(all_rows["ROUTE_NAME"].dropna())) == ["10", "798", "RIBS4"]
     assert filtered["STOP_ID"].tolist() == ["1"]
@@ -881,7 +877,7 @@ def test_missing_alightings_count_as_zero_in_total(tmp_path: Path) -> None:
             "XALIGHTINGS": [5.0, None],
         },
     )
-    with patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel):
+    with patch.object(target, "EXCEL_FILE", excel):
         row = target.aggregate_excel_per_stop(target.read_and_filter_excel()[0]).iloc[0]
     assert row["XBOARDINGS"] == pytest.approx(30.0)
     assert row["XALIGHTINGS"] == pytest.approx(5.0)
@@ -912,7 +908,7 @@ def test_merge_duplicate_key_with_ridership_errors_by_default() -> None:
 
 
 def test_merge_split_policy_preserves_totals() -> None:
-    with patch("stops_ridership_joiner_gpd.DUPLICATE_STOP_POLICY", "split"):
+    with patch.object(target, "DUPLICATE_STOP_POLICY", "split"):
         result = target.merge_ridership(_dup_stops_gdf(), _agg_excel_df(), "stop_code")
     rows_2002 = result[result["stop_code"] == "2002"]
     assert rows_2002["XBOARDINGS"].tolist() == pytest.approx([2.5, 2.5])
@@ -966,7 +962,7 @@ def test_build_reconciliation_reports_boundary_stop_separately() -> None:
         {"GEOID": ["P1"]}, geometry=[Polygon([(0, 0), (2, 0), (2, 1), (0, 1)])], crs="EPSG:4326"
     )
     df_excel = _agg_excel_df().assign(ROUTE_NAME="1")
-    with patch("stops_ridership_joiner_gpd.POLYGON_LAYER", Path("polys.shp")):
+    with patch.object(target, "POLYGON_LAYER", Path("polys.shp")):
         with patch("geopandas.read_file", return_value=polygons):
             joined, polys = target.spatial_join_to_polygons(stops)
     matched = target.merge_ridership(joined, df_excel, "stop_code")
@@ -993,7 +989,7 @@ def test_color_for_value_missing_and_negative_get_separate_colors() -> None:
 
 def test_color_for_value_below_lowest_bin_takes_lowest_bin() -> None:
     bins = [(1.0, 5.0, "green", "1-4.9"), (5.0, math.inf, "red", "5+")]
-    with patch("stops_ridership_joiner_gpd.RIDERSHIP_BINS", bins):
+    with patch.object(target, "RIDERSHIP_BINS", bins):
         assert target.color_for_value(0.5) == "green"
 
 
@@ -1019,12 +1015,12 @@ def _main_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 def _patch_main(gtfs_dir: Path, excel: Path, out: Path, split: bool) -> list:
     return [
-        patch("stops_ridership_joiner_gpd.BUS_STOPS_INPUT", gtfs_dir),
-        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
-        patch("stops_ridership_joiner_gpd.POLYGON_LAYER", None),
-        patch("stops_ridership_joiner_gpd.OUTPUT_FOLDER", out),
-        patch("stops_ridership_joiner_gpd.SPLIT_BY_ROUTE", split),
-        patch("stops_ridership_joiner_gpd.DRAW_PLOTS", False),
+        patch.object(target, "BUS_STOPS_INPUT", gtfs_dir),
+        patch.object(target, "EXCEL_FILE", excel),
+        patch.object(target, "POLYGON_LAYER", None),
+        patch.object(target, "OUTPUT_FOLDER", out),
+        patch.object(target, "SPLIT_BY_ROUTE", split),
+        patch.object(target, "DRAW_PLOTS", False),
     ]
 
 
@@ -1073,8 +1069,8 @@ def test_main_exports_nothing_when_run_log_fails(tmp_path: Path) -> None:
     earlier.write_text("earlier run\n", encoding="utf-8")
     patches = [
         *_patch_main(gtfs_dir, excel, out, False),
-        patch("stops_ridership_joiner_gpd.write_run_log", return_value=False),
-        patch("stops_ridership_joiner_gpd.run_single", side_effect=AssertionError("ran")),
+        patch.object(target, "write_run_log", return_value=False),
+        patch.object(target, "run_single", side_effect=AssertionError("ran")),
     ]
     for p in patches:
         p.start()
@@ -1126,7 +1122,7 @@ def _values_excel(tmp_path: Path, boardings: list, alightings: list) -> Path:
 def test_malformed_value_errors_by_default(tmp_path: Path) -> None:
     excel = _values_excel(tmp_path, [10.0, "12 boards"], [1.0, 2.0])
     with (
-        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        patch.object(target, "EXCEL_FILE", excel),
         pytest.raises(ValueError, match="12 boards"),
     ):
         target.read_and_filter_excel()
@@ -1135,8 +1131,8 @@ def test_malformed_value_errors_by_default(tmp_path: Path) -> None:
 def test_malformed_value_zero_policy_reports_original(tmp_path: Path) -> None:
     excel = _values_excel(tmp_path, [10.0, "12 boards"], [1.0, 2.0])
     with (
-        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
-        patch("stops_ridership_joiner_gpd.MALFORMED_VALUE_POLICY", "zero"),
+        patch.object(target, "EXCEL_FILE", excel),
+        patch.object(target, "MALFORMED_VALUE_POLICY", "zero"),
     ):
         rows, issues = target.read_and_filter_excel()
     assert rows["XBOARDINGS"].tolist() == [10.0, 0.0]
@@ -1148,10 +1144,10 @@ def test_malformed_value_zero_policy_reports_original(tmp_path: Path) -> None:
 
 def test_blank_value_policy_is_separate(tmp_path: Path) -> None:
     excel = _values_excel(tmp_path, [10.0, None], [1.0, 2.0])
-    with patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel):
+    with patch.object(target, "EXCEL_FILE", excel):
         rows, issues = target.read_and_filter_excel()  # default: blank counts as 0
         with (
-            patch("stops_ridership_joiner_gpd.BLANK_VALUE_POLICY", "error"),
+            patch.object(target, "BLANK_VALUE_POLICY", "error"),
             pytest.raises(ValueError, match="blank"),
         ):
             target.read_and_filter_excel()
@@ -1161,7 +1157,7 @@ def test_blank_value_policy_is_separate(tmp_path: Path) -> None:
 
 def test_negative_values_are_kept_and_reported(tmp_path: Path) -> None:
     excel = _values_excel(tmp_path, [10.0, -4.0], [1.0, -1.0])
-    with patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel):
+    with patch.object(target, "EXCEL_FILE", excel):
         rows, issues = target.read_and_filter_excel()
     assert rows["TOTAL"].tolist() == [11.0, -5.0]
     assert issues["issue"].tolist() == ["negative", "negative"]
@@ -1205,7 +1201,7 @@ def test_comparison_table_percent_change() -> None:
         _period_counts({"1": (15.0, 10.0), "2": (8.0, 2.0), "4": (3.0, 1.0)}),
     ]
     inventories = [_period_inventory(["1", "2", "3", "4"]), _period_inventory(["1", "2", "4"])]
-    with patch("stops_ridership_joiner_gpd.PERIOD_INPUTS", _TWO_PERIODS):
+    with patch.object(target, "PERIOD_INPUTS", _TWO_PERIODS):
         table = target.comparison_table(counts, inventories, by_route=False).set_index("stop_key")
     assert table.loc["1", "boardings_pct_change"] == pytest.approx(-25.0)
     assert table.loc["1", "total_pct_change"] == pytest.approx(25.0)
@@ -1224,7 +1220,7 @@ def test_comparison_table_percent_change() -> None:
 def test_validate_periods_rejects_reserved_labels(tmp_path: Path, label: str) -> None:
     periods = [(label, tmp_path, tmp_path), ("oct", tmp_path, tmp_path)]
     with (
-        patch("stops_ridership_joiner_gpd.PERIOD_INPUTS", periods),
+        patch.object(target, "PERIOD_INPUTS", periods),
         pytest.raises(ValueError, match="period label"),
     ):
         target.validate_periods()
@@ -1244,12 +1240,13 @@ def test_main_period_comparison_writes_changes(tmp_path: Path, split: bool) -> N
     )
     out = tmp_path / "out"
     with (
-        patch(
-            "stops_ridership_joiner_gpd.PERIOD_INPUTS",
+        patch.object(
+            target,
+            "PERIOD_INPUTS",
             [("sep", gtfs_dir, sep), ("oct", gtfs_dir, oct_)],
         ),
-        patch("stops_ridership_joiner_gpd.OUTPUT_FOLDER", out),
-        patch("stops_ridership_joiner_gpd.SPLIT_BY_ROUTE", split),
+        patch.object(target, "OUTPUT_FOLDER", out),
+        patch.object(target, "SPLIT_BY_ROUTE", split),
     ):
         assert target.main() == 0
     (run_dir,) = out.glob("stops_ridership_*")

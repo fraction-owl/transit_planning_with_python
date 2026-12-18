@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 import logging
-import sys
 import zipfile
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
-script_dir = Path("scripts/gtfs_data_quality").resolve()
-if str(script_dir) not in sys.path:
-    sys.path.append(str(script_dir))
-
-import gtfs_stop_proximity_qc as target  # noqa: E402
+from scripts.gtfs_data_quality import gtfs_stop_proximity_qc as target
 
 FIXTURES = Path(__file__).parent / "fixtures"
 

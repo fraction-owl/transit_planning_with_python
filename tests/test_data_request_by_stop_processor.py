@@ -1,5 +1,4 @@
 import hashlib
-import sys
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -7,11 +6,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-# Add the script directory to sys.path to allow importing the module
-script_dir = Path("scripts/ridership_tools").resolve()
-sys.path.append(str(script_dir))
-
-import data_request_by_stop_processor as target  # noqa: E402
+from scripts.ridership_tools import data_request_by_stop_processor as target
 
 # Fixture path
 FIXTURE_PATH = Path("tests/fixtures/avl_apc_exports/ridership_by_route_and_stop.csv")
@@ -56,8 +51,9 @@ def test_write_run_log_creates_file(tmp_path: Path) -> None:
     log_path = tmp_path / "output_runlog.txt"
 
     fake_block = "KEY = 1"
-    with patch(
-        "data_request_by_stop_processor._resolve_config_block",
+    with patch.object(
+        target,
+        "_resolve_config_block",
         return_value=(fake_block, "<test>"),
     ):
         result = target.write_run_log(output_file)
@@ -76,8 +72,9 @@ def test_write_run_log_returns_false_on_io_error(tmp_path: Path) -> None:
 
     fake_block = "K=1"
     with (
-        patch(
-            "data_request_by_stop_processor._resolve_config_block",
+        patch.object(
+            target,
+            "_resolve_config_block",
             return_value=(fake_block, "<test>"),
         ),
         patch("pathlib.Path.write_text", side_effect=OSError("disk full")),
@@ -91,8 +88,9 @@ def test_write_run_log_omits_snapshot_when_no_stop_ids_file(tmp_path: Path) -> N
     """No STOP_IDS_FILE SNAPSHOT section when stop_ids_file is not given."""
     output_file = tmp_path / "output.xlsx"
     fake_block = "KEY = 1"
-    with patch(
-        "data_request_by_stop_processor._resolve_config_block",
+    with patch.object(
+        target,
+        "_resolve_config_block",
         return_value=(fake_block, "<test>"),
     ):
         target.write_run_log(output_file)
@@ -109,8 +107,9 @@ def test_write_run_log_includes_stop_ids_file_snapshot(tmp_path: Path) -> None:
     expected_hash = hashlib.sha256(stop_ids_file.read_bytes()).hexdigest()
 
     fake_block = "KEY = 1"
-    with patch(
-        "data_request_by_stop_processor._resolve_config_block",
+    with patch.object(
+        target,
+        "_resolve_config_block",
         return_value=(fake_block, "<test>"),
     ):
         result = target.write_run_log(
@@ -131,8 +130,9 @@ def test_write_run_log_snapshot_handles_unreadable_file(tmp_path: Path) -> None:
     missing_file = tmp_path / "does_not_exist.txt"
 
     fake_block = "KEY = 1"
-    with patch(
-        "data_request_by_stop_processor._resolve_config_block",
+    with patch.object(
+        target,
+        "_resolve_config_block",
         return_value=(fake_block, "<test>"),
     ):
         result = target.write_run_log(
@@ -155,19 +155,19 @@ def test_full_processing_integration(tmp_path: Path) -> None:
     # 2. Patch dependencies and configuration
     # We patch the module-level variables and functions
     with (
-        patch("data_request_by_stop_processor.read_excel_file") as mock_read,
-        patch("data_request_by_stop_processor.write_to_excel") as mock_write,
-        patch("data_request_by_stop_processor.write_run_log", return_value=True),
-        patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
-        patch("data_request_by_stop_processor.publish_outputs"),
-        patch("data_request_by_stop_processor.ROUTES", []),
-        patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
-        patch("data_request_by_stop_processor.STOP_IDS", []),
-        patch("data_request_by_stop_processor.TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
-        patch("data_request_by_stop_processor.AGGREGATE_ROUTES_TOGETHER", True),
-        patch("data_request_by_stop_processor.APPLY_ROUNDING", True),
-        patch("data_request_by_stop_processor.AGGREGATE_BIN_RANGES", False),
+        patch.object(target, "read_excel_file") as mock_read,
+        patch.object(target, "write_to_excel") as mock_write,
+        patch.object(target, "write_run_log", return_value=True),
+        patch.object(target, "INPUT_FILE_PATH", Path("dummy_input.xlsx")),
+        patch.object(target, "OUTPUT_DIR", tmp_path),
+        patch.object(target, "publish_outputs"),
+        patch.object(target, "ROUTES", []),
+        patch.object(target, "ROUTES_EXCLUDE", []),
+        patch.object(target, "STOP_IDS", []),
+        patch.object(target, "TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
+        patch.object(target, "AGGREGATE_ROUTES_TOGETHER", True),
+        patch.object(target, "APPLY_ROUNDING", True),
+        patch.object(target, "AGGREGATE_BIN_RANGES", False),
     ):
         # Setup mock return value for read_excel_file
         mock_read.return_value = fixture_df.copy()
@@ -291,20 +291,20 @@ def test_main_passes_route_analysis_when_enabled(tmp_path: Path) -> None:
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
     with (
-        patch("data_request_by_stop_processor.read_excel_file") as mock_read,
-        patch("data_request_by_stop_processor.write_to_excel") as mock_write,
-        patch("data_request_by_stop_processor.write_run_log", return_value=True),
-        patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
-        patch("data_request_by_stop_processor.publish_outputs"),
-        patch("data_request_by_stop_processor.ROUTES", ["30"]),
-        patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
-        patch("data_request_by_stop_processor.STOP_IDS", [4004]),
-        patch("data_request_by_stop_processor.TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
-        patch("data_request_by_stop_processor.AGGREGATE_ROUTES_TOGETHER", True),
-        patch("data_request_by_stop_processor.APPLY_ROUNDING", True),
-        patch("data_request_by_stop_processor.AGGREGATE_BIN_RANGES", False),
-        patch("data_request_by_stop_processor.EXPORT_ROUTE_LEVEL_ANALYSIS", True),
+        patch.object(target, "read_excel_file") as mock_read,
+        patch.object(target, "write_to_excel") as mock_write,
+        patch.object(target, "write_run_log", return_value=True),
+        patch.object(target, "INPUT_FILE_PATH", Path("dummy_input.xlsx")),
+        patch.object(target, "OUTPUT_DIR", tmp_path),
+        patch.object(target, "publish_outputs"),
+        patch.object(target, "ROUTES", ["30"]),
+        patch.object(target, "ROUTES_EXCLUDE", []),
+        patch.object(target, "STOP_IDS", [4004]),
+        patch.object(target, "TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
+        patch.object(target, "AGGREGATE_ROUTES_TOGETHER", True),
+        patch.object(target, "APPLY_ROUNDING", True),
+        patch.object(target, "AGGREGATE_BIN_RANGES", False),
+        patch.object(target, "EXPORT_ROUTE_LEVEL_ANALYSIS", True),
     ):
         mock_read.return_value = fixture_df.copy()
         assert target.main() == 0
@@ -325,22 +325,22 @@ def test_main_scopes_route_analysis_to_routes_serving_filtered_stops(tmp_path: P
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
     with (
-        patch("data_request_by_stop_processor.read_excel_file") as mock_read,
-        patch("data_request_by_stop_processor.write_to_excel") as mock_write,
-        patch("data_request_by_stop_processor.write_run_log", return_value=True),
-        patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
-        patch("data_request_by_stop_processor.publish_outputs"),
-        patch("data_request_by_stop_processor.ROUTES", []),
-        patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
+        patch.object(target, "read_excel_file") as mock_read,
+        patch.object(target, "write_to_excel") as mock_write,
+        patch.object(target, "write_run_log", return_value=True),
+        patch.object(target, "INPUT_FILE_PATH", Path("dummy_input.xlsx")),
+        patch.object(target, "OUTPUT_DIR", tmp_path),
+        patch.object(target, "publish_outputs"),
+        patch.object(target, "ROUTES", []),
+        patch.object(target, "ROUTES_EXCLUDE", []),
         # Stop 4004 belongs to route 30 only. The fixture contains many other
         # routes that don't serve this stop; those must not appear in the sheet.
-        patch("data_request_by_stop_processor.STOP_IDS", [4004]),
-        patch("data_request_by_stop_processor.TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
-        patch("data_request_by_stop_processor.AGGREGATE_ROUTES_TOGETHER", True),
-        patch("data_request_by_stop_processor.APPLY_ROUNDING", True),
-        patch("data_request_by_stop_processor.AGGREGATE_BIN_RANGES", False),
-        patch("data_request_by_stop_processor.EXPORT_ROUTE_LEVEL_ANALYSIS", True),
+        patch.object(target, "STOP_IDS", [4004]),
+        patch.object(target, "TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
+        patch.object(target, "AGGREGATE_ROUTES_TOGETHER", True),
+        patch.object(target, "APPLY_ROUNDING", True),
+        patch.object(target, "AGGREGATE_BIN_RANGES", False),
+        patch.object(target, "EXPORT_ROUTE_LEVEL_ANALYSIS", True),
     ):
         mock_read.return_value = fixture_df.copy()
         assert target.main() == 0
@@ -635,21 +635,21 @@ def test_main_filters_using_stop_ids_file(tmp_path: Path) -> None:
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
     with (
-        patch("data_request_by_stop_processor.read_excel_file") as mock_read,
-        patch("data_request_by_stop_processor.write_to_excel") as mock_write,
-        patch("data_request_by_stop_processor.write_run_log", return_value=True),
-        patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
-        patch("data_request_by_stop_processor.publish_outputs"),
-        patch("data_request_by_stop_processor.ROUTES", []),
-        patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
-        patch("data_request_by_stop_processor.STOP_IDS", []),
-        patch("data_request_by_stop_processor.STOP_IDS_FILE", STOP_IDS_FIXTURE_PATH),
-        patch("data_request_by_stop_processor.TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
-        patch("data_request_by_stop_processor.AGGREGATE_ROUTES_TOGETHER", True),
-        patch("data_request_by_stop_processor.APPLY_ROUNDING", True),
-        patch("data_request_by_stop_processor.AGGREGATE_BIN_RANGES", False),
-        patch("data_request_by_stop_processor.EXPORT_ROUTE_LEVEL_ANALYSIS", False),
+        patch.object(target, "read_excel_file") as mock_read,
+        patch.object(target, "write_to_excel") as mock_write,
+        patch.object(target, "write_run_log", return_value=True),
+        patch.object(target, "INPUT_FILE_PATH", Path("dummy_input.xlsx")),
+        patch.object(target, "OUTPUT_DIR", tmp_path),
+        patch.object(target, "publish_outputs"),
+        patch.object(target, "ROUTES", []),
+        patch.object(target, "ROUTES_EXCLUDE", []),
+        patch.object(target, "STOP_IDS", []),
+        patch.object(target, "STOP_IDS_FILE", STOP_IDS_FIXTURE_PATH),
+        patch.object(target, "TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
+        patch.object(target, "AGGREGATE_ROUTES_TOGETHER", True),
+        patch.object(target, "APPLY_ROUNDING", True),
+        patch.object(target, "AGGREGATE_BIN_RANGES", False),
+        patch.object(target, "EXPORT_ROUTE_LEVEL_ANALYSIS", False),
     ):
         mock_read.return_value = fixture_df.copy()
         assert target.main() == 0
@@ -666,21 +666,21 @@ def test_main_passes_stop_ids_file_snapshot_info_to_run_log(tmp_path: Path) -> N
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
     with (
-        patch("data_request_by_stop_processor.read_excel_file") as mock_read,
-        patch("data_request_by_stop_processor.write_to_excel"),
-        patch("data_request_by_stop_processor.write_run_log", return_value=True) as mock_log,
-        patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
-        patch("data_request_by_stop_processor.publish_outputs"),
-        patch("data_request_by_stop_processor.ROUTES", []),
-        patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
-        patch("data_request_by_stop_processor.STOP_IDS", []),
-        patch("data_request_by_stop_processor.STOP_IDS_FILE", STOP_IDS_FIXTURE_PATH),
-        patch("data_request_by_stop_processor.TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
-        patch("data_request_by_stop_processor.AGGREGATE_ROUTES_TOGETHER", True),
-        patch("data_request_by_stop_processor.APPLY_ROUNDING", True),
-        patch("data_request_by_stop_processor.AGGREGATE_BIN_RANGES", False),
-        patch("data_request_by_stop_processor.EXPORT_ROUTE_LEVEL_ANALYSIS", False),
+        patch.object(target, "read_excel_file") as mock_read,
+        patch.object(target, "write_to_excel"),
+        patch.object(target, "write_run_log", return_value=True) as mock_log,
+        patch.object(target, "INPUT_FILE_PATH", Path("dummy_input.xlsx")),
+        patch.object(target, "OUTPUT_DIR", tmp_path),
+        patch.object(target, "publish_outputs"),
+        patch.object(target, "ROUTES", []),
+        patch.object(target, "ROUTES_EXCLUDE", []),
+        patch.object(target, "STOP_IDS", []),
+        patch.object(target, "STOP_IDS_FILE", STOP_IDS_FIXTURE_PATH),
+        patch.object(target, "TIME_PERIODS", ["AM PEAK", "PM PEAK"]),
+        patch.object(target, "AGGREGATE_ROUTES_TOGETHER", True),
+        patch.object(target, "APPLY_ROUNDING", True),
+        patch.object(target, "AGGREGATE_BIN_RANGES", False),
+        patch.object(target, "EXPORT_ROUTE_LEVEL_ANALYSIS", False),
     ):
         mock_read.return_value = fixture_df.copy()
         assert target.main() == 0
@@ -767,20 +767,20 @@ def test_main_omits_route_analysis_when_disabled(tmp_path: Path) -> None:
     fixture_df = pd.read_csv(FIXTURE_PATH)
 
     with (
-        patch("data_request_by_stop_processor.read_excel_file") as mock_read,
-        patch("data_request_by_stop_processor.write_to_excel") as mock_write,
-        patch("data_request_by_stop_processor.write_run_log", return_value=True),
-        patch("data_request_by_stop_processor.INPUT_FILE_PATH", Path("dummy_input.xlsx")),
-        patch("data_request_by_stop_processor.OUTPUT_DIR", tmp_path),
-        patch("data_request_by_stop_processor.publish_outputs"),
-        patch("data_request_by_stop_processor.ROUTES", []),
-        patch("data_request_by_stop_processor.ROUTES_EXCLUDE", []),
-        patch("data_request_by_stop_processor.STOP_IDS", []),
-        patch("data_request_by_stop_processor.TIME_PERIODS", ["AM PEAK"]),
-        patch("data_request_by_stop_processor.AGGREGATE_ROUTES_TOGETHER", True),
-        patch("data_request_by_stop_processor.APPLY_ROUNDING", True),
-        patch("data_request_by_stop_processor.AGGREGATE_BIN_RANGES", False),
-        patch("data_request_by_stop_processor.EXPORT_ROUTE_LEVEL_ANALYSIS", False),
+        patch.object(target, "read_excel_file") as mock_read,
+        patch.object(target, "write_to_excel") as mock_write,
+        patch.object(target, "write_run_log", return_value=True),
+        patch.object(target, "INPUT_FILE_PATH", Path("dummy_input.xlsx")),
+        patch.object(target, "OUTPUT_DIR", tmp_path),
+        patch.object(target, "publish_outputs"),
+        patch.object(target, "ROUTES", []),
+        patch.object(target, "ROUTES_EXCLUDE", []),
+        patch.object(target, "STOP_IDS", []),
+        patch.object(target, "TIME_PERIODS", ["AM PEAK"]),
+        patch.object(target, "AGGREGATE_ROUTES_TOGETHER", True),
+        patch.object(target, "APPLY_ROUNDING", True),
+        patch.object(target, "AGGREGATE_BIN_RANGES", False),
+        patch.object(target, "EXPORT_ROUTE_LEVEL_ANALYSIS", False),
     ):
         mock_read.return_value = fixture_df.copy()
         assert target.main() == 0
@@ -854,7 +854,7 @@ def _run_on_xlsx(
         "REQUIRE_RUN_LOG": True,
     }
     settings.update(config)
-    with patch.multiple("data_request_by_stop_processor", **settings):
+    with patch.multiple(target, **settings):
         code = target.main()
     workbook = out_dir / "in_processed.xlsx"
     # Read IDs back as text so the assertions see what was written.
@@ -987,7 +987,7 @@ def test_run_log_records_runtime_values(tmp_path: Path) -> None:
 
 def test_main_returns_1_for_missing_input(tmp_path: Path) -> None:
     with patch.multiple(
-        "data_request_by_stop_processor",
+        target,
         INPUT_FILE_PATH=tmp_path / "missing.xlsx",
         OUTPUT_DIR=tmp_path / "out",
         STOP_IDS_FILE=None,
@@ -1002,8 +1002,9 @@ def test_failed_required_run_log_publishes_nothing(tmp_path: Path) -> None:
     out_dir.mkdir()
     pd.DataFrame({"previous": [1]}).to_excel(out_dir / "in_processed.xlsx", index=False)
     (out_dir / "in_processed_runlog.txt").write_text("previous log", encoding="utf-8")
-    with patch(
-        "data_request_by_stop_processor._resolve_config_block",
+    with patch.object(
+        target,
+        "_resolve_config_block",
         side_effect=RuntimeError("no source"),
     ):
         code, sheets, _ = _run_on_xlsx(tmp_path, rows)
@@ -1022,8 +1023,9 @@ def test_optional_run_log_failure_removes_stale_log(tmp_path: Path) -> None:
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     (out_dir / "in_processed_runlog.txt").write_text("previous log", encoding="utf-8")
-    with patch(
-        "data_request_by_stop_processor._resolve_config_block",
+    with patch.object(
+        target,
+        "_resolve_config_block",
         side_effect=RuntimeError("no source"),
     ):
         code, sheets, _ = _run_on_xlsx(tmp_path, rows, REQUIRE_RUN_LOG=False)
@@ -1049,7 +1051,7 @@ def test_output_on_input_file_is_refused(tmp_path: Path) -> None:
     pd.DataFrame(rows).to_excel(input_file, index=False)
     before = hashlib.sha256(input_file.read_bytes()).hexdigest()
     with patch.multiple(
-        "data_request_by_stop_processor",
+        target,
         INPUT_FILE_PATH=input_file,
         OUTPUT_DIR=None,
         OUTPUT_FILE_SUFFIX="",
@@ -1065,7 +1067,7 @@ def test_main_runs_on_the_mock_ridership_export(tmp_path: Path) -> None:
     """The mock vendor export runs end to end, and its stop IDs all match the mock GTFS."""
     out_dir = tmp_path / "out"
     with patch.multiple(
-        "data_request_by_stop_processor",
+        target,
         INPUT_FILE_PATH=MOCK_EXPORT_PATH,
         OUTPUT_DIR=out_dir,
         ROUTES=[],

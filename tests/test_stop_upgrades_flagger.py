@@ -1,16 +1,12 @@
 import logging
 import shutil
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
-script_dir = Path("scripts/facilities_tools").resolve()
-sys.path.append(str(script_dir))
-
-import stop_upgrades_flagger as target  # noqa: E402
+from scripts.facilities_tools import stop_upgrades_flagger as target
 
 FIXTURE_PATH = Path("tests/fixtures/avl_apc_exports/stop_usage_by_stop_id_sample.csv")
 
