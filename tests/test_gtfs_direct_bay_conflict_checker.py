@@ -76,7 +76,8 @@ def _tables() -> dict[str, pd.DataFrame]:
 
 
 def test_direct_conflict_ignores_shared_block_and_uses_terminal_times() -> None:
-    events = checker.terminal_events(_tables(), ["WK"])
+    events, skipped = checker.stop_visit_events(_tables(), ["WK"])
+    assert skipped == 0
     out = checker.detect_conflicts(events, "20270712")
     assert len(out) == 1
     assert out.iloc[0]["Stop Code"] == "0003"
@@ -91,14 +92,73 @@ def test_no_conflict_when_different_minute_or_bay() -> None:
         (data["stop_times"]["trip_id"] == "B")
         & (data["stop_times"]["stop_sequence"] == "1"), "departure_time"
     ] = "08:31:00"
-    assert checker.detect_conflicts(checker.terminal_events(data, ["WK"]), "date").empty
+    assert checker.detect_conflicts(checker.stop_visit_events(data, ["WK"])[0], "date").empty
+
+
+
+def test_intermediate_stop_arrival_and_departure_conflict() -> None:
+    data = _tables()
+    data["stop_times"] = pd.DataFrame([
+        _stop_time("A", 1, "1", "08:00:00", "08:00:00"),
+        _stop_time("A", 2, "BAY", "08:30:00", "08:31:00"),
+        _stop_time("A", 3, "2", "09:00:00", "09:00:00"),
+        _stop_time("B", 1, "1", "08:00:00", "08:00:00"),
+        _stop_time("B", 2, "BAY", "08:31:00", "08:31:00"),
+        _stop_time("B", 3, "2", "09:00:00", "09:00:00"),
+    ])
+    events, skipped = checker.stop_visit_events(data, ["WK"])
+    assert skipped == 0
+    out = checker.detect_conflicts(events, "date")
+    intermediate = out[(out["Stop ID"] == "BAY") & (out["Time"] == "08:31")]
+    assert len(intermediate) == 1
+    assert intermediate.iloc[0]["Stop Sequence 1"] == "2"
+    assert intermediate.iloc[0]["Stop Sequence 2"] == "2"
+
+
+def test_scheduled_hold_counts_each_minute_not_just_endpoints() -> None:
+    data = _tables()
+    data["stop_times"] = pd.DataFrame([
+        _stop_time("A", 1, "1", "08:00:00", "08:00:00"),
+        _stop_time("A", 2, "BAY", "08:30:00", "08:33:00"),
+        _stop_time("A", 3, "2", "09:00:00", "09:00:00"),
+        _stop_time("B", 1, "BAY", "08:32:00", "08:32:00"),
+        _stop_time("B", 2, "2", "09:00:00", "09:00:00"),
+    ])
+    events, _ = checker.stop_visit_events(data, ["WK"])
+    out = checker.detect_conflicts(events, "date")
+    assert len(out[(out["Stop ID"] == "BAY") & (out["Time"] == "08:32")]) == 1
+    assert set(out.loc[out["Time"] == "08:32", ["Event 1", "Event 2"]].iloc[0]) == {
+        "DWELL", "ARRIVAL/DEPARTURE",
+    }
+
+
+def test_different_minutes_without_explicit_hold_do_not_conflict() -> None:
+    data = _tables()
+    data["stop_times"].loc[
+        (data["stop_times"]["trip_id"] == "B")
+        & (data["stop_times"]["stop_sequence"] == "1"),
+        ["arrival_time", "departure_time"],
+    ] = "08:31:00"
+    events, _ = checker.stop_visit_events(data, ["WK"])
+    assert checker.detect_conflicts(events, "date").empty
+
+
+def test_reject_departure_before_arrival() -> None:
+    data = _tables()
+    data["stop_times"].loc[
+        (data["stop_times"]["trip_id"] == "B")
+        & (data["stop_times"]["stop_sequence"] == "1"),
+        ["arrival_time", "departure_time"],
+    ] = ["08:33:00", "08:30:00"]
+    with pytest.raises(ValueError, match="departs before it arrives"):
+        checker.stop_visit_events(data, ["WK"])
 
 
 def test_service_date_prevents_other_day_false_positive() -> None:
     data = _tables()
     assert checker.select_service_ids(data, "20270712", []) == ["WK"]
     assert checker.select_service_ids(data, "20270710", []) == ["SAT"]
-    assert len(checker.detect_conflicts(checker.terminal_events(data, ["SAT"]), "date")) == 0
+    assert len(checker.detect_conflicts(checker.stop_visit_events(data, ["SAT"]), "date")) == 0
 
 
 def test_calendar_dates_exception_and_calendar_dates_only() -> None:
@@ -114,9 +174,9 @@ def test_calendar_dates_exception_and_calendar_dates_only() -> None:
 
 def test_filters_and_no_matches() -> None:
     data = _tables()
-    assert len(checker.terminal_events(data, ["WK"], stop_codes=["0003"])) == 2
-    with pytest.raises(ValueError, match="No terminal events match"):
-        checker.terminal_events(data, ["WK"], stop_ids=["nonexistent"])
+    assert len(checker.stop_visit_events(data, ["WK"], stop_codes=["0003"])[0]) == 2
+    with pytest.raises(ValueError, match="No stop visits match"):
+        checker.stop_visit_events(data, ["WK"], stop_ids=["nonexistent"])
 
 
 def test_gtfs_times_over_24_hours_remain_distinct() -> None:
@@ -130,8 +190,9 @@ def test_one_trip_never_conflicts_with_itself() -> None:
     data["stop_times"] = pd.DataFrame([
         _stop_time("A", 1, "BAY", "08:30:00", "08:30:00"),
     ])
-    events = checker.terminal_events(data, ["WK"])
+    events, skipped = checker.stop_visit_events(data, ["WK"])
     assert len(events) == 2
+    assert skipped == 0
     assert checker.detect_conflicts(events, "date").empty
 
 
@@ -139,14 +200,31 @@ def test_selected_frequency_template_is_rejected() -> None:
     data = _tables()
     data["frequencies"] = pd.DataFrame([{"trip_id": "A", "start_time": "08:00:00"}])
     with pytest.raises(ValueError, match="frequencies.txt"):
-        checker.terminal_events(data, ["WK"])
+        checker.stop_visit_events(data, ["WK"])
 
 
-def test_untimed_terminal_is_rejected() -> None:
+def test_partially_timed_stop_visit_uses_known_arrival() -> None:
     data = _tables()
-    data["stop_times"].loc[data["stop_times"]["trip_id"] == "B", "departure_time"] = ""
-    with pytest.raises(ValueError, match="untimed first departures"):
-        checker.terminal_events(data, ["WK"])
+    data["stop_times"].loc[
+        (data["stop_times"]["trip_id"] == "B")
+        & (data["stop_times"]["stop_sequence"] == "1"),
+        "departure_time",
+    ] = ""
+    events, skipped = checker.stop_visit_events(data, ["WK"])
+    assert skipped == 0
+    assert len(checker.detect_conflicts(events, "date")) == 1
+
+
+def test_fully_untimed_visit_skipped_with_disclosure() -> None:
+    data = _tables()
+    data["stop_times"].loc[
+        (data["stop_times"]["trip_id"] == "B")
+        & (data["stop_times"]["stop_sequence"] == "1"),
+        ["arrival_time", "departure_time"],
+    ] = ""
+    events, skipped = checker.stop_visit_events(data, ["WK"])
+    assert skipped == 1
+    assert checker.detect_conflicts(events, "date").empty
 
 
 def test_requires_service_selection() -> None:
