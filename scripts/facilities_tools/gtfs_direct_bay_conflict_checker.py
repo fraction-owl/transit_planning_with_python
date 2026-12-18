@@ -25,6 +25,7 @@ selection is an error rather than being reported as a clean schedule.
 Edit the CONFIGURATION section and run this file as a script or in a notebook.
 Requires pandas; no arcpy, blocking, or TODS files are needed.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -67,11 +68,25 @@ REQUIRED_GTFS_FILES = ("trips.txt", "stop_times.txt", "routes.txt", "stops.txt")
 OPTIONAL_GTFS_FILES = ("calendar.txt", "calendar_dates.txt", "frequencies.txt")
 
 OUTPUT_COLUMNS = [
-    "Service Selection", "Time", "Stop ID", "Stop Code", "Stop Name",
-    "Route 1", "Direction 1", "Trip 1", "Stop Sequence 1",
-    "Arrival 1", "Departure 1", "Event 1",
-    "Route 2", "Direction 2", "Trip 2", "Stop Sequence 2",
-    "Arrival 2", "Departure 2", "Event 2",
+    "Service Selection",
+    "Time",
+    "Stop ID",
+    "Stop Code",
+    "Stop Name",
+    "Route 1",
+    "Direction 1",
+    "Trip 1",
+    "Stop Sequence 1",
+    "Arrival 1",
+    "Departure 1",
+    "Event 1",
+    "Route 2",
+    "Direction 2",
+    "Trip 2",
+    "Stop Sequence 2",
+    "Arrival 2",
+    "Departure 2",
+    "Event 2",
 ]
 
 
@@ -81,8 +96,7 @@ def read_gtfs(path: str) -> dict[str, pd.DataFrame]:
     names = REQUIRED_GTFS_FILES + OPTIONAL_GTFS_FILES
     if source.is_dir():
         contents = {
-            name: (source / name).read_bytes()
-            for name in names if (source / name).is_file()
+            name: (source / name).read_bytes() for name in names if (source / name).is_file()
         }
     elif source.is_file() and zipfile.is_zipfile(source):
         contents = {}
@@ -231,7 +245,10 @@ def stop_visit_events(
             stops[col] = ""
     stop_times = stop_times.merge(
         stops[["stop_id", "stop_code", "stop_name"]],
-        on="stop_id", how="left", validate="many_to_one", indicator=True,
+        on="stop_id",
+        how="left",
+        validate="many_to_one",
+        indicator=True,
     )
     if stop_times["_merge"].ne("both").any():
         raise ValueError("Selected stop_times reference stops absent from stops.txt.")
@@ -271,20 +288,33 @@ def stop_visit_events(
         )
     rows = []
     columns = [
-        "trip_id", "stop_id", "stop_code", "stop_name", "stop_sequence",
-        "arrival_time", "departure_time", "route", "direction_id",
+        "trip_id",
+        "stop_id",
+        "stop_code",
+        "stop_name",
+        "stop_sequence",
+        "arrival_time",
+        "departure_time",
+        "route",
+        "direction_id",
     ]
-    for (trip_id, stop_id, code, name, sequence, arrival, departure, route, direction) in (
-        stop_times.loc[~untimed, columns].itertuples(index=False, name=None)
-    ):
+    for (
+        trip_id,
+        stop_id,
+        code,
+        name,
+        sequence,
+        arrival,
+        departure,
+        route,
+        direction,
+    ) in stop_times.loc[~untimed, columns].itertuples(index=False, name=None):
         arrival = str(arrival).strip()
         departure = str(departure).strip()
         start = scheduled_second(arrival) if arrival else None
         end = scheduled_second(departure) if departure else None
         if start is not None and end is not None and end < start:
-            raise ValueError(
-                f"Trip {trip_id} stop_sequence {sequence} departs before it arrives."
-            )
+            raise ValueError(f"Trip {trip_id} stop_sequence {sequence} departs before it arrives.")
         first_minute = (start if start is not None else end) // 60
         last_minute = (end if end is not None else start) // 60
         for minute in range(first_minute, last_minute + 1):
@@ -300,19 +330,21 @@ def stop_visit_events(
                 event = "DEPARTURE"
             else:
                 event = "DWELL"
-            rows.append({
-                "trip_id": trip_id,
-                "stop_id": stop_id,
-                "stop_code": code,
-                "stop_name": name,
-                "stop_sequence": sequence,
-                "arrival_time": arrival,
-                "departure_time": departure,
-                "route": route,
-                "direction_id": direction,
-                "minute": minute,
-                "event": event,
-            })
+            rows.append(
+                {
+                    "trip_id": trip_id,
+                    "stop_id": stop_id,
+                    "stop_code": code,
+                    "stop_name": name,
+                    "stop_sequence": sequence,
+                    "arrival_time": arrival,
+                    "departure_time": departure,
+                    "route": route,
+                    "direction_id": direction,
+                    "minute": minute,
+                    "event": event,
+                }
+            )
 
     events = pd.DataFrame(rows)
     if events.empty:
@@ -328,32 +360,44 @@ def detect_conflicts(events: pd.DataFrame, selection: str) -> pd.DataFrame:
         visits = []
         for trip_id, trip in group.groupby("trip_id", sort=True):
             first = trip.iloc[0]
-            visits.append((
-                str(trip_id),
-                str(first["route"]),
-                str(first["direction_id"]),
-                str(first["stop_sequence"]),
-                str(first["arrival_time"]),
-                str(first["departure_time"]),
-                "/".join(sorted(set(trip["event"]))),
-            ))
+            visits.append(
+                (
+                    str(trip_id),
+                    str(first["route"]),
+                    str(first["direction_id"]),
+                    str(first["stop_sequence"]),
+                    str(first["arrival_time"]),
+                    str(first["departure_time"]),
+                    "/".join(sorted(set(trip["event"]))),
+                )
+            )
         if len(visits) < 2:
             continue
         stop = group.iloc[0]
         for left, right in itertools.combinations(visits, 2):
-            rows.append({
-                "Service Selection": selection,
-                "Time": f"{minute // 60:02d}:{minute % 60:02d}",
-                "Stop ID": str(stop_id),
-                "Stop Code": str(stop["stop_code"]),
-                "Stop Name": str(stop["stop_name"]),
-                "Route 1": left[1], "Direction 1": left[2],
-                "Trip 1": left[0], "Stop Sequence 1": left[3],
-                "Arrival 1": left[4], "Departure 1": left[5], "Event 1": left[6],
-                "Route 2": right[1], "Direction 2": right[2],
-                "Trip 2": right[0], "Stop Sequence 2": right[3],
-                "Arrival 2": right[4], "Departure 2": right[5], "Event 2": right[6],
-            })
+            rows.append(
+                {
+                    "Service Selection": selection,
+                    "Time": f"{minute // 60:02d}:{minute % 60:02d}",
+                    "Stop ID": str(stop_id),
+                    "Stop Code": str(stop["stop_code"]),
+                    "Stop Name": str(stop["stop_name"]),
+                    "Route 1": left[1],
+                    "Direction 1": left[2],
+                    "Trip 1": left[0],
+                    "Stop Sequence 1": left[3],
+                    "Arrival 1": left[4],
+                    "Departure 1": left[5],
+                    "Event 1": left[6],
+                    "Route 2": right[1],
+                    "Direction 2": right[2],
+                    "Trip 2": right[0],
+                    "Stop Sequence 2": right[3],
+                    "Arrival 2": right[4],
+                    "Departure 2": right[5],
+                    "Event 2": right[6],
+                }
+            )
     return pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
 
 
@@ -390,13 +434,19 @@ def run() -> pd.DataFrame:
     (out / RUN_LOG_FILENAME).write_text(details, encoding="utf-8")
     logging.info(
         "Screened %s stop-minutes (%s untimed visits skipped), found %s conflict pairs: %s",
-        len(events), skipped, len(conflicts), report,
+        len(events),
+        skipped,
+        len(conflicts),
+        report,
     )
     return conflicts
 
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    if GTFS_PATH.startswith("your_") or OUTPUT_FOLDER.startswith("your_"):
+        logging.warning("Configure GTFS_PATH and OUTPUT_FOLDER before running.")
+        return 2
     try:
         run()
     except (ValueError, OSError, pd.errors.ParserError) as exc:
