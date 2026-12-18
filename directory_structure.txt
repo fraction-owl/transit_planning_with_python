@@ -210,6 +210,7 @@ transit_planning_with_python/
 │   ├── fixtures/
 │   │   ├── avl_apc_exports/
 │   │   │   ├── CLEVER_Runtime_and_OTP_by_Month_sample.csv
+│   │   │   ├── mock_ridership_by_route_and_stop_dc.xlsx
 │   │   │   ├── mock_statistics_by_route_and_trip_dc.xlsx
 │   │   │   ├── ridership_by_route_and_stop.csv
 │   │   │   ├── statistics_by_route_and_trip.csv
