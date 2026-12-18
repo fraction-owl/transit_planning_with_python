@@ -1,0 +1,11 @@
+stop_id,stop_code,shelter_status,decision_at_25
+S1,1001,present,no_action
+S2,1002,absent,flag
+S3,1003,absent,no_action
+S4,1004,unknown,review
+S5,1005,nearby,review
+S6,1006,unknown,review
+S7,1007,present,no_action
+S8,1008,present,no_action
+S9,1009,absent,no_action
+S10,1010,unknown,review

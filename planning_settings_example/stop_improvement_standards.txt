@@ -1,0 +1,11 @@
+# Optional stop improvement standards for the stop_flags report. Keep them outside the GTFS feed.
+# A missing, empty or comment-only file keeps the defaults shown below. A partial file changes
+# only the keys it supplies. Remove the "# " in front of a line to change that value.
+# ridership_metric names the units of every threshold. stop_ridership must have a column with
+# that name: average_weekday_boardings, average_saturday_boardings, average_sunday_boardings
+# or average_daily_boardings. Monthly totals are never compared with these daily thresholds.
+# Thresholds are boardings, zero or more. Illustrative values, the same as the defaults:
+# ridership_metric = average_weekday_boardings
+# shelter_min_boardings = 25
+# seating_min_boardings = 10
+# waste_containers_min_boardings = 10

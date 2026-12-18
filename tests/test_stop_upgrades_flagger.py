@@ -1,4 +1,5 @@
 import logging
+import shutil
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -655,3 +656,249 @@ def test_write_txt_log_zero_flagged_when_all_amenities_present(tmp_path: Path) -
     target._write_txt_log(df, flag_cols, out)
     content = out.read_text(encoding="utf-8")
     assert "Total flagged stops: 0" in content
+
+
+# =============================================================================
+# Proposed GTFS stop_amenities.txt and stop improvement standards
+# =============================================================================
+
+AMENITY_FIXTURE = Path("tests/fixtures/stop_amenities")
+BASIC_FEED = Path("tests/fixtures/gtfs_basic")
+EXPECTED = pd.read_csv(AMENITY_FIXTURE / "expected_shelter.csv", dtype=str)
+
+
+def _run_flagger(tmp_path: Path, **settings: object) -> tuple[int, dict[str, pd.DataFrame], str]:
+    out = tmp_path / "out"
+    options = {
+        "RIDERSHIP_PATH": AMENITY_FIXTURE / "stop_usage.csv",
+        "RIDERSHIP_METRIC": "average_weekday_boardings",
+        "AMENITIES_PATH": AMENITY_FIXTURE / "stop_amenities.txt",
+        "AMENITY_JOIN_FIELD": "stop_code",
+        "GTFS_PATH": BASIC_FEED,
+        "STANDARDS_PATH": AMENITY_FIXTURE / "stop_improvement_standards.txt",
+        "OUTPUT_FOLDER": out,
+        "TXT_LOG_PATH": out / "log.txt",
+        **settings,
+    }
+    with patch.multiple(target, **options):
+        code = target.main()
+    if code != 0:
+        return code, {}, ""
+    sheets = pd.read_excel(out / "stops_needing_improvement.xlsx", sheet_name=None, dtype=str)
+    return code, sheets, (out / "log.txt").read_text(encoding="utf-8")
+
+
+def _standards(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "stop_improvement_standards.txt"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_main_fixture_shelter_decisions_at_25(tmp_path: Path) -> None:
+    code, sheets, log = _run_flagger(tmp_path)
+    assert code == 0
+    flags = sheets["All Flags"].set_index("STOP_ID")
+    expected = EXPECTED.set_index("stop_code")
+    assert flags["SHELTER_DECISION"].to_dict() == expected["decision_at_25"].to_dict()
+    assert flags["SHELTER_STATUS"].to_dict() == expected["shelter_status"].to_dict()
+    assert sheets["Shelter"]["STOP_ID"].tolist() == ["1002"]
+    review = set(sheets["Needs Review"]["STOP_ID"])
+    assert {"1004", "1005", "1006", "1010"} <= review
+    usage = pd.read_csv(AMENITY_FIXTURE / "stop_usage.csv", dtype=str)
+    boardings = flags["XBOARDINGS"].astype(float).to_dict()
+    assert boardings == {k: float(v) for k, v in zip(usage["STOP_ID"], usage["XBOARDINGS"])}
+    assert set(flags["PAD_DECISION"]) == {"not_evaluated"}
+    assert not flags.filter(like="FLAG_PAD").astype(str).eq("True").any().any()
+    assert "_missing_ridership" not in flags.columns
+    assert "shelter_min_boardings = 25 (stop_improvement_standards.txt:3)" in log
+    assert "SHELTER: 3 present, 3 absent, 1 nearby, 3 unknown, 0 conflicting of 10" in log
+    assert "BENCH comes from GTFS seating" in log
+    assert sheets["Inventory Issues"].empty
+    assert sheets["Missing Ridership"].empty
+
+
+def test_main_threshold_change_moves_decisions_not_counts(tmp_path: Path) -> None:
+    at_25 = _run_flagger(tmp_path / "a")[1]["All Flags"].set_index("STOP_ID")
+    standards = _standards(tmp_path, "shelter_min_boardings = 26\n")
+    code, sheets, _ = _run_flagger(tmp_path / "b", STANDARDS_PATH=standards)
+    assert code == 0
+    at_26 = sheets["All Flags"].set_index("STOP_ID")
+    changed = at_26.index[at_26["SHELTER_DECISION"].ne(at_25["SHELTER_DECISION"])].tolist()
+    assert changed == ["1002", "1006"]
+    assert at_26.loc["1002", "SHELTER_DECISION"] == "no_action"
+    assert at_26.loc["1006", "SHELTER_DECISION"] == "no_action"
+    assert sheets["Shelter"].empty
+    status_cols = [c for c in at_26.columns if c.endswith(("_STATUS", "_RAW"))]
+    pd.testing.assert_frame_equal(at_25[status_cols], at_26[status_cols])
+    assert at_26["XBOARDINGS"].tolist() == at_25["XBOARDINGS"].tolist()
+
+
+def test_main_stop_id_key_gives_same_decisions(tmp_path: Path) -> None:
+    usage = pd.read_csv(AMENITY_FIXTURE / "stop_usage.csv", dtype=str)
+    usage["STOP_ID"] = "S" + usage["STOP_ID"].str[-2:].astype(int).astype(str)
+    rider = tmp_path / "usage_by_stop_id.csv"
+    usage.to_csv(rider, index=False)
+    code, sheets, _ = _run_flagger(tmp_path, RIDERSHIP_PATH=rider, AMENITY_JOIN_FIELD="stop_id")
+    assert code == 0
+    flags = sheets["All Flags"].set_index("STOP_ID")
+    assert (
+        flags["SHELTER_DECISION"].to_dict()
+        == EXPECTED.set_index("stop_id")["decision_at_25"].to_dict()
+    )
+
+
+def test_main_reads_stop_amenities_from_the_feed(tmp_path: Path) -> None:
+    feed = tmp_path / "feed"
+    shutil.copytree(BASIC_FEED, feed)
+    shutil.copy(AMENITY_FIXTURE / "stop_amenities.txt", feed)
+    explicit = _run_flagger(tmp_path / "a")[1]["All Flags"]
+    code, sheets, log = _run_flagger(tmp_path / "b", AMENITIES_PATH=None, GTFS_PATH=feed)
+    assert code == 0
+    pd.testing.assert_frame_equal(sheets["All Flags"], explicit)
+    assert "stop_amenities.txt in GTFS feed" in log
+
+
+@pytest.mark.parametrize("body", [None, "", "# only comments\n"])
+def test_main_missing_or_empty_standards_keep_defaults(tmp_path: Path, body: str | None) -> None:
+    path = tmp_path / "stop_improvement_standards.txt"
+    if body is not None:
+        path.write_text(body, encoding="utf-8")
+    code, sheets, log = _run_flagger(tmp_path, STANDARDS_PATH=path)
+    assert code == 0
+    standards = sheets["Standards"].set_index("setting")
+    assert standards.loc["shelter_min_boardings", "source"] == "script AMENITIES"
+    assert standards.loc["shelter_min_boardings", "value"] == "25"
+    assert sheets["Shelter"]["STOP_ID"].tolist() == ["1002"]
+    assert ("(not found)" in log) == (body is None)
+
+
+def test_main_partial_standards_override_only_their_keys(tmp_path: Path) -> None:
+    path = _standards(tmp_path, "seating_min_boardings = 9\n")
+    code, sheets, _ = _run_flagger(tmp_path, STANDARDS_PATH=path)
+    assert code == 0
+    standards = sheets["Standards"].set_index("setting")
+    assert standards.loc["seating_min_boardings", "source"] == "stop_improvement_standards.txt:1"
+    assert standards.loc["shelter_min_boardings", "source"] == "script AMENITIES"
+    assert "1007" not in set(sheets["Bench"]["STOP_ID"])  # 8 boardings, seating absent
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "shelter_min_boardings = -5\n",
+        "shelter_min_boardings = many\n",
+        "shelter_min_boardings = inf\n",
+        "shelter_min_boardings = 25\nshelter_min_boardings = 30\n",
+        "pad_min_boardings = 1\n",
+        "ridership_metric = monthly_boardings\n",
+    ],
+)
+def test_main_invalid_standards_block_the_report(
+    tmp_path: Path, body: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    code, _, _ = _run_flagger(tmp_path, STANDARDS_PATH=_standards(tmp_path, body))
+    assert code == 2
+    assert "stop_improvement_standards.txt line" in caplog.text
+    assert not (tmp_path / "out" / "stops_needing_improvement.xlsx").exists()
+
+
+def test_main_ridership_metric_must_match_thresholds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    code, _, _ = _run_flagger(tmp_path, RIDERSHIP_METRIC="monthly_boardings")
+    assert code == 2
+    assert "monthly_boardings" in caplog.text
+    code, _, _ = _run_flagger(tmp_path, RIDERSHIP_METRIC=None)
+    assert code == 2
+
+
+def test_main_long_inventory_needs_gtfs_path(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    code, _, _ = _run_flagger(tmp_path, GTFS_PATH=None)
+    assert code == 2
+    assert "Set GTFS_PATH" in caplog.text
+
+
+def test_main_blank_ridership_is_never_eligible(tmp_path: Path) -> None:
+    rider = tmp_path / "usage.csv"
+    rider.write_text("STOP_ID,XBOARDINGS\n1002,\n1003,abc\n1009,0\n", encoding="utf-8")
+    standards = _standards(tmp_path, "shelter_min_boardings = 0\n")
+    code, sheets, log = _run_flagger(tmp_path, RIDERSHIP_PATH=rider, STANDARDS_PATH=standards)
+    assert code == 0
+    flags = sheets["All Flags"].set_index("STOP_ID")
+    assert flags.loc["1002", "SHELTER_DECISION"] == "no_ridership"
+    assert flags.loc["1003", "SHELTER_DECISION"] == "no_ridership"
+    assert flags.loc["1009", "SHELTER_DECISION"] == "flag"
+    missing = sheets["Missing Ridership"]["STOP_ID"].tolist()
+    assert missing == ["1001", "1004", "1005", "1006", "1007", "1008"]  # 1010 has no record
+    assert "without ridership" in log
+
+
+def test_main_duplicate_ridership_rows_do_not_multiply(tmp_path: Path) -> None:
+    rider = tmp_path / "usage.csv"
+    rider.write_text("STOP_ID,XBOARDINGS\n1002,10\n1002,15\n1003,24\n", encoding="utf-8")
+    code, sheets, _ = _run_flagger(tmp_path, RIDERSHIP_PATH=rider)
+    assert code == 0
+    flags = sheets["All Flags"].set_index("STOP_ID")
+    assert len(flags) == 2
+    assert float(flags.loc["1002", "XBOARDINGS"]) == 25.0
+    assert flags.loc["1002", "SHELTER_DECISION"] == "flag"
+
+
+def test_main_local_pad_data_is_evaluated(tmp_path: Path) -> None:
+    usage = pd.read_csv(AMENITY_FIXTURE / "stop_usage.csv", dtype=str)
+    usage["PAD"] = "N"
+    rider = tmp_path / "usage.csv"
+    usage.to_csv(rider, index=False)
+    code, sheets, log = _run_flagger(tmp_path, RIDERSHIP_PATH=rider)
+    assert code == 0
+    flags = sheets["All Flags"].set_index("STOP_ID")
+    assert flags.loc["1001", "PAD_DECISION"] == "flag"
+    assert flags.loc["1009", "PAD_DECISION"] == "no_action"
+    assert "Pad not evaluated" not in log
+
+
+def test_main_lists_inventory_issues(tmp_path: Path) -> None:
+    amenities = tmp_path / "stop_amenities.txt"
+    amenities.write_text(
+        "stop_id,amenity_type,amenity_status\nS2,shelter,5\nNOPE,shelter,1\n", encoding="utf-8"
+    )
+    code, sheets, _ = _run_flagger(tmp_path, AMENITIES_PATH=amenities)
+    assert code == 0
+    issues = sheets["Inventory Issues"]
+    assert issues[["line", "issue"]].to_numpy().tolist() == [
+        ["2", "invalid_status"],
+        ["3", "orphan_stop_id"],
+    ]
+    assert sheets["All Flags"].set_index("STOP_ID").loc["1002", "SHELTER_DECISION"] == "review"
+
+
+def test_main_legacy_inputs_get_only_the_standards_sheet(tmp_path: Path) -> None:
+    rider = tmp_path / "rider.csv"
+    rider.write_text("STOP_ID,XBOARDINGS\n1257,30\n2169,4\n", encoding="utf-8")
+    amen = tmp_path / "amenities.csv"
+    amen.write_text("stop_code,bus_shelte,bench,trash_can,pad\n1257,N,Y,Y,Y\n", encoding="utf-8")
+    with patch.multiple(
+        target,
+        RIDERSHIP_PATH=rider,
+        AMENITIES_PATH=amen,
+        OUTPUT_FOLDER=tmp_path,
+        TXT_LOG_PATH=tmp_path / "log.txt",
+    ):
+        assert target.main() == 0
+    sheets = pd.read_excel(tmp_path / "stops_needing_improvement.xlsx", sheet_name=None, dtype=str)
+    assert list(sheets) == [
+        "Raw Data",
+        "All Flags",
+        "Shelter",
+        "Bench",
+        "TrashCan",
+        "Pad",
+        "Needs Review",
+        "Standards",
+    ]
+    flags = sheets["All Flags"]
+    assert not [c for c in flags.columns if c.endswith(("_DECISION", "_STATUS"))]
+    assert "_missing_ridership" not in flags.columns
+    assert flags.columns.tolist()[:2] == ["STOP_ID", "XBOARDINGS"]

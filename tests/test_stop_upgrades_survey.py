@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -465,3 +467,192 @@ def test_main_runs_with_only_required_gtfs_files(
     assert shelter[first_key] == "Y"
     assert len(detail) == (2 if use_stop_code else 3)
     assert (out_dir / target.SUMMARY_TXT_NAME).exists()
+
+
+# ---------------------------------------------------------------------------
+# Proposed GTFS stop_amenities.txt (tests/fixtures/stop_amenities)
+# ---------------------------------------------------------------------------
+
+AMENITY_FIXTURE = Path(__file__).parent / "fixtures" / "stop_amenities"
+BASIC_FEED = Path(__file__).parent / "fixtures" / "gtfs_basic"
+
+
+def _feed_copy(tmp_path: Path, amenities: Path | None = None, name: str = "feed") -> Path:
+    feed = tmp_path / name
+    shutil.copytree(BASIC_FEED, feed)
+    if amenities is not None:
+        shutil.copy(amenities, feed / "stop_amenities.txt")
+    return feed
+
+
+def _run_survey(
+    monkeypatch: pytest.MonkeyPatch,
+    out_dir: Path,
+    gtfs: Path,
+    improvements: Path | None,
+    use_stop_code: bool = True,
+    join_field: str = "stop_code",
+) -> pd.DataFrame:
+    monkeypatch.setattr(target, "GTFS_PATH", gtfs)
+    monkeypatch.setattr(target, "USE_STOP_CODE", use_stop_code)
+    monkeypatch.setattr(target, "IMPROVEMENTS_CSV", improvements)
+    monkeypatch.setattr(target, "IMPROVEMENTS_JOIN_FIELD", join_field)
+    monkeypatch.setattr(target, "ROUTE_WHITELIST", [])
+    monkeypatch.setattr(target, "ROUTE_BLACKLIST", [])
+    monkeypatch.setattr(target, "OUTPUT_DIR", out_dir)
+    assert target.main() == 0
+    return pd.read_csv(out_dir / target.DETAIL_CSV_NAME, dtype=str, keep_default_na=False)
+
+
+@pytest.mark.parametrize(
+    ("use_stop_code", "key", "s10"), [(True, "stop_code", "1010"), (False, "stop_id", "S10")]
+)
+def test_main_counts_fixture_shelters_against_served_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_stop_code: bool, key: str, s10: str
+) -> None:
+    out = tmp_path / "out"
+    detail = _run_survey(
+        monkeypatch, out, BASIC_FEED, AMENITY_FIXTURE / "stop_amenities.txt", use_stop_code
+    )
+    assert len(detail) == 10
+    assert detail["SHELTER_STATUS"].value_counts().to_dict() == {
+        "present": 3,
+        "absent": 3,
+        "unknown": 3,
+        "nearby": 1,
+    }
+    row = detail.set_index(key).loc[s10]
+    assert (row["SHELTER_STATUS"], row["SHELTER_RAW"]) == ("unknown", "")
+    summary = (out / target.SUMMARY_TXT_NAME).read_text(encoding="utf-8")
+    assert "Bench (GTFS seating)" in summary
+    assert "lighting" in summary
+    assert "ADA Pad is not in stop_amenities.txt" in summary
+    assert pd.read_csv(out / target.ISSUES_CSV_NAME).empty
+    inventory = pd.read_csv(out / target.INVENTORY_CSV_NAME, dtype=str)
+    assert len(inventory) == 28
+
+
+def test_main_reads_explicit_file_folder_and_zip_alike(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    amenities = AMENITY_FIXTURE / "stop_amenities.txt"
+    explicit = _run_survey(monkeypatch, tmp_path / "a", BASIC_FEED, amenities)
+    feed = _feed_copy(tmp_path, amenities)
+    folder = _run_survey(monkeypatch, tmp_path / "b", feed, None)
+    archive = tmp_path / "feed.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for path in feed.iterdir():
+            z.write(path, path.name)
+    zipped = _run_survey(monkeypatch, tmp_path / "c", archive, None)
+    pd.testing.assert_frame_equal(explicit, folder)
+    pd.testing.assert_frame_equal(explicit, zipped)
+
+
+def test_main_explicit_amenity_file_wins_over_feed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    all_present = tmp_path / "all_present.txt"
+    all_present.write_text(
+        "stop_id,amenity_type,amenity_status\n"
+        + "".join(f"S{i},shelter,1\n" for i in range(1, 11)),
+        encoding="utf-8",
+    )
+    feed = _feed_copy(tmp_path, all_present)
+    detail = _run_survey(
+        monkeypatch, tmp_path / "out", feed, AMENITY_FIXTURE / "stop_amenities.txt"
+    )
+    assert detail["SHELTER_STATUS"].value_counts()["present"] == 3
+    detail = _run_survey(monkeypatch, tmp_path / "out2", feed, None)
+    assert set(detail["SHELTER_STATUS"]) == {"present"}
+
+
+def test_main_legacy_wide_file_is_unchanged_and_nearby_is_kept_in_new_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wide = _run_survey(
+        monkeypatch, tmp_path / "wide", BASIC_FEED, AMENITY_FIXTURE / "expected_legacy.csv"
+    )
+    assert list(wide.columns) == [
+        "stop_code",
+        "stop_ids",
+        "stop_name",
+        "route_ids",
+        "route_short_names",
+        "SHELTER",
+        "BENCH",
+        "TRASHCAN",
+        "PAD",
+    ]
+    assert not (tmp_path / "wide" / target.ISSUES_CSV_NAME).exists()
+    long = _run_survey(
+        monkeypatch, tmp_path / "long", BASIC_FEED, AMENITY_FIXTURE / "stop_amenities.txt"
+    )
+    s5_wide = wide.set_index("stop_code").loc["1005"]
+    s5_long = long.set_index("stop_code").loc["1005"]
+    assert s5_wide["SHELTER"] == s5_long["SHELTER"]
+    assert (s5_long["SHELTER_STATUS"], s5_long["SHELTER_RAW"]) == ("nearby", "3")
+    for field in ["SHELTER", "BENCH", "TRASHCAN"]:
+        assert wide[field].tolist() == long[field].tolist()
+
+
+def test_main_applies_station_records_to_child_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed = _feed_copy(tmp_path)
+    stops = pd.read_csv(feed / "stops.txt", dtype=str)
+    stops["location_type"] = "0"
+    stops["parent_station"] = ""
+    stops.loc[stops["stop_id"].isin(["S1", "S2"]), "parent_station"] = "ST"
+    station = {"stop_id": "ST", "stop_name": "Main St Station", "location_type": "1"}
+    stops = pd.concat([stops, pd.DataFrame([station])], ignore_index=True)
+    stops.to_csv(feed / "stops.txt", index=False)
+    (feed / "stop_amenities.txt").write_text(
+        "stop_id,amenity_type,amenity_status\nST,shelter,1\nS2,shelter,2\n", encoding="utf-8"
+    )
+    out = tmp_path / "out"
+    detail = _run_survey(monkeypatch, out, feed, None, use_stop_code=False)
+    status = detail.set_index("stop_id")["SHELTER_STATUS"]
+    assert (status["S1"], status["S2"], status["S3"]) == ("present", "absent", "unknown")
+    assert "ST" not in status.index
+    issues = pd.read_csv(out / target.ISSUES_CSV_NAME, dtype=str)
+    assert issues[["stop_id", "issue"]].to_numpy().tolist() == [["S2", "station_child_difference"]]
+    inventory = pd.read_csv(out / target.INVENTORY_CSV_NAME, dtype=str)
+    s1 = inventory[inventory["stop_id"].eq("S1")].iloc[0]
+    assert s1["source"] == "station ST"
+
+
+def test_main_lists_malformed_rows_and_keeps_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    amenities = tmp_path / "stop_amenities.txt"
+    amenities.write_text(
+        "stop_id,amenity_type,amenity_status\n"
+        "S1,shelter,9\n"
+        "1002,shelter,1\n"
+        "S3,shelter\n"
+        "S4,shelter,1\n"
+        "S4,shelter,2\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    detail = _run_survey(monkeypatch, out, BASIC_FEED, amenities)
+    issues = pd.read_csv(out / target.ISSUES_CSV_NAME, dtype=str)
+    assert set(zip(issues["line"], issues["issue"])) == {
+        ("2", "invalid_status"),
+        ("3", "orphan_stop_id"),
+        ("4", "wrong_column_count"),
+        ("5", "duplicate"),
+        ("6", "duplicate"),
+    }
+    status = detail.set_index("stop_code")["SHELTER_STATUS"]
+    assert (status["1001"], status["1002"], status["1004"]) == ("unknown", "unknown", "conflicting")
+    assert len(detail) == 10
+
+
+def test_main_runs_on_gtfs_only_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = tmp_path / "out"
+    detail = _run_survey(monkeypatch, out, BASIC_FEED, None)
+    assert len(detail) == 10
+    assert not (out / target.ISSUES_CSV_NAME).exists()
+    assert not (out / target.INVENTORY_CSV_NAME).exists()
+    assert "SHELTER" not in detail.columns

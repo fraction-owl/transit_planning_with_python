@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Generator, Iterator, List, Optional, Sequence
+from typing import Any, Dict, Generator, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 # =============================================================================
 # CONFIGURATION
@@ -86,6 +86,8 @@ DEFAULTS = {
         "trips_performed": "",
         "proposed_gtfs": "",
         "demographics": "",
+        "stop_amenities": "",
+        "stop_ridership": "",
         "census_csv": "",
         "census_shp": "",
         "output_dir": "",
@@ -118,6 +120,28 @@ PM Peak = 15:00 - 18:00
 Late PM = 18:00 - 22:00
 Night = 22:00 - 04:00
 """
+# Optional thresholds for stop_flags. Comment-only, so an unedited copy keeps the defaults.
+STANDARDS = """\
+# Optional stop improvement standards for the stop_flags report. Keep them outside the GTFS feed.
+# A missing, empty or comment-only file keeps the defaults shown below. A partial file changes
+# only the keys it supplies. Remove the "# " in front of a line to change that value.
+# ridership_metric names the units of every threshold. stop_ridership must have a column with
+# that name: average_weekday_boardings, average_saturday_boardings, average_sunday_boardings
+# or average_daily_boardings. Monthly totals are never compared with these daily thresholds.
+# Thresholds are boardings, zero or more. Illustrative values, the same as the defaults:
+# ridership_metric = average_weekday_boardings
+# shelter_min_boardings = 25
+# seating_min_boardings = 10
+# waste_containers_min_boardings = 10
+"""
+STANDARDS_FILE = "stop_improvement_standards"
+# Mirrors the AMENITIES thresholds in scripts/facilities_tools/stop_upgrades_flagger.py.
+STOP_STANDARD_DEFAULTS = {
+    "ridership_metric": "average_weekday_boardings",
+    "shelter_min_boardings": "25",
+    "seating_min_boardings": "10",
+    "waste_containers_min_boardings": "10",
+}
 COUNTY_FIPS = """# County FIPS list for the Census scripts in scripts/national_data_tools/:
 # uscensus_table_build.py (COUNTY_FIPS_FILE), uscensus_tiger_join_gpd.py
 # (FIPS_FILE or --fips-file) and uscensus_tiger_join_arcpy.py (FIPS_FILE).
@@ -167,9 +191,12 @@ GUIDE = {
 # Coverage accepts a joined demographics shapefile OR both raw Census folders.
 # For raw data, set census_csv and census_shp and edit county_fips.txt.
 # python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
+# stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
+# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
+# in stop_improvement_standards.txt, such as average_weekday_boardings.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, spatial, coverage, changes, history
+# qa, scheduled, operations, ridership, spatial, coverage, changes, history, facilities
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
@@ -242,6 +269,15 @@ JOBS = {
     "stop_diff": Job(
         "changes", "stop_analysis/gtfs_stop_diff", needs="proposed stop_key stop_scope"
     ),
+    "stop_survey": Job(
+        "facilities", "facilities_tools/stop_upgrades_survey", needs="exclusions stop_amenities"
+    ),
+    "stop_flags": Job(
+        "facilities",
+        "facilities_tools/stop_upgrades_flagger",
+        "pandas openpyxl",
+        "stop_amenities stop_inventory stop_ridership stop_standards",
+    ),
 }
 SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
 # Settings files written before a key existed fall back to its default.
@@ -259,6 +295,8 @@ OPTIONAL_SETTINGS = {
     "gtfs_current",
     "gtfs_historical",
     "gtfs_expected_periods",
+    "stop_amenities",
+    "stop_ridership",
 }
 ROUTE_KEYS = {
     "auto": "route_id or route_short_name",
@@ -296,6 +334,7 @@ def templates(folder: Path, sample: bool = False) -> None:
     files["holidays"] = "# Optional additional Holiday dates, one YYYY-MM-DD per line.\n"
     files["time_periods"] = PERIODS
     files["county_fips"] = COUNTY_FIPS
+    files[STANDARDS_FILE] = STANDARDS
     if sample:
         files["express_routes"] = "DC_R20\n"
     for name, body in files.items():
@@ -373,6 +412,101 @@ def settings_from(folder: Path) -> dict[str, str]:
         if cfg[key] not in allowed:
             raise ValueError(f"{key} must be one of {sorted(allowed)}")
     return cfg
+
+
+# Copied from utils/stop_amenities_helpers.py. Keep the two identical.
+def load_stop_standards(
+    path: Optional[Path], defaults: Mapping[str, Any]
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Read optional stop improvement standards on top of *defaults*.
+
+    The file holds ``key = value`` lines. Blank lines and lines starting with
+    ``#`` are ignored, and a key with a blank value keeps its default. A
+    missing, empty or comment-only file keeps every default. A partial file
+    changes only the keys it supplies. Thresholds are boardings in the units of
+    ``ridership_metric``, a daily average, so monthly totals never meet a daily
+    threshold.
+
+    Args:
+        path: ``stop_improvement_standards.txt``, or ``None``.
+        defaults: ``ridership_metric`` plus each accepted ``*_min_boardings``
+            key. Keys outside *defaults* are rejected.
+
+    Returns:
+        ``(values, sources)``. *values* holds the metric as text and each
+        threshold as a float. *sources* maps every key to ``"default"`` or
+        ``"<file name>:<line>"``.
+
+    Raises:
+        ValueError: Every problem found, each with the file name, line and a
+            correction: unknown or repeated keys, a line without ``=``, an
+            unsupported metric, or a threshold that is negative, not a
+            number or not finite.
+    """
+    metrics = (
+        "average_weekday_boardings",
+        "average_saturday_boardings",
+        "average_sunday_boardings",
+        "average_daily_boardings",
+    )
+    values: Dict[str, Any] = {
+        k: (str(v) if k == "ridership_metric" else float(v)) for k, v in defaults.items()
+    }
+    sources = dict.fromkeys(defaults, "default")
+    if path is None or not Path(path).exists():
+        return values, sources
+    source = Path(path)
+    try:
+        lines = source.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{source.name}: cannot read the file ({exc}).") from exc
+    problems: List[str] = []
+    seen: Dict[str, int] = {}
+    for number, text in enumerate(lines, start=1):
+        line = text.strip()
+        if not line or line.startswith("#"):
+            continue
+        where = f"{source.name} line {number}"
+        key, sep, raw = line.partition("=")
+        key, value = key.strip().lower(), raw.strip().strip('"').strip()
+        if not sep:
+            problems.append(f"{where}: expected 'key = value', found {line!r}.")
+            continue
+        if key not in defaults:
+            problems.append(
+                f"{where}: unknown setting {key!r}. Use one of {', '.join(sorted(defaults))}."
+            )
+            continue
+        if key in seen:
+            problems.append(f"{where}: {key} repeats line {seen[key]}. Keep one line.")
+            continue
+        seen[key] = number
+        if not value:
+            continue
+        if key == "ridership_metric":
+            if value not in metrics:
+                problems.append(
+                    f"{where}: ridership_metric {value!r} is not supported. Use one of "
+                    f"{', '.join(metrics)}. Convert monthly totals to a daily average first."
+                )
+                continue
+            values[key] = value
+        else:
+            try:
+                number_value = float(value.replace(",", ""))
+            except ValueError:
+                number_value = math.nan
+            if not math.isfinite(number_value) or number_value < 0:
+                problems.append(
+                    f"{where}: {key} must be a number of boardings, zero or more, not "
+                    f"{value!r}. For example: {key} = {float(defaults[key]):g}"
+                )
+                continue
+            values[key] = number_value
+        sources[key] = f"{source.name}:{number}"
+    if problems:
+        raise ValueError(" | ".join(problems))
+    return values, sources
 
 
 def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
@@ -463,6 +597,8 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("coverage")
         if cfg["proposed_gtfs"]:
             profiles.add("changes")
+        if cfg.get("stop_amenities") or cfg.get("stop_ridership"):
+            profiles.add("facilities")
     if "all" in profiles:
         profiles.update(PROFILES)
     include, exclude = set(split(cfg["include"])), set(split(cfg["exclude"]))
@@ -666,6 +802,7 @@ class Inventory:
     holidays: list[str] = field(default_factory=list)
     period: tuple[str, str] = ("", "")
     route_entries: list[dict[str, str]] = field(default_factory=list)
+    standards: dict[str, Any] = field(default_factory=dict)
 
     def hours_view(self) -> Inventory:
         """Restore only the explicitly retained non-revenue work for the hours job."""
@@ -1174,6 +1311,7 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             inv.notes["proposed"] = f"Proposed GTFS range {proposed.span}"
         except ERRORS as exc:
             inv.blocked["proposed"] = str(exc)
+    inspect_stop_inputs(cfg, folder, inv, needed)
     if "demographics" in needed:
         try:
             check_demographics(cfg, folder, inv)
@@ -1187,6 +1325,68 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
                 inv.notes.get("demographics", "") + " All GTFS service days combined."
             ).strip()
     return inv
+
+
+def inspect_stop_inputs(
+    cfg: dict[str, str], folder: Path, inv: Inventory, needed: set[str]
+) -> None:
+    """Check the stop amenity inventory, standards and stop ridership for the facility reports.
+
+    The standards are read for every run so the run log records them. A problem blocks only
+    the reports that read that input: bad standards or ridership never block the survey.
+    """
+    path = folder / f"{STANDARDS_FILE}.txt"
+    inv.standards = {"file": str(path) if path.is_file() else "(none: defaults)"}
+    try:
+        values, sources = load_stop_standards(path, STOP_STANDARD_DEFAULTS)
+    except ValueError as exc:
+        inv.standards["error"] = str(exc)
+        inv.block("stop_standards", str(exc))
+        values = {"ridership_metric": STOP_STANDARD_DEFAULTS["ridership_metric"]}
+    else:
+        inv.standards.update(values=values, sources=sources)
+        supplied = sorted(k for k, s in sources.items() if s != "default")
+        inv.notes["stop_standards"] = (
+            f"Standards from {path.name}: {', '.join(supplied)}."
+            if supplied
+            else "Default standards."
+        )
+    if not needed & {"stop_amenities", "stop_inventory", "stop_ridership"}:
+        return
+    explicit = cfg.get("stop_amenities", "")
+    in_feed = "stop_amenities.txt" in names(Path(cfg["gtfs"]))
+    if explicit and not Path(explicit).is_file():
+        inv.block("stop_amenities", f"stop_amenities file not found: {explicit}")
+    elif explicit:
+        inv.notes["stop_amenities"] = f"Amenities from {Path(explicit).name}."
+    elif in_feed:
+        inv.notes["stop_amenities"] = "Amenities from stop_amenities.txt in the GTFS feed."
+    else:
+        inv.notes["stop_amenities"] = "No stop amenity inventory. Route coverage only."
+        inv.block(
+            "stop_inventory",
+            "No stop amenity inventory. Set stop_amenities or add stop_amenities.txt to the feed.",
+        )
+    if "stop_ridership" not in needed:
+        return
+    metric, key = values["ridership_metric"], cfg["stop_key"]
+    ridership = Path(cfg.get("stop_ridership", "") or ".")
+    try:
+        if not cfg.get("stop_ridership"):
+            raise ValueError("Set stop_ridership in input_paths.txt to a CSV of boardings by stop.")
+        if ridership.suffix.lower() != ".csv":
+            raise ValueError(f"stop_ridership must be a CSV file, not {ridership.name}.")
+        with table(ridership.parent, ridership.name) as reader:
+            missing = [c for c in (key, metric) if c not in (reader.fieldnames or [])]
+        if missing:
+            raise ValueError(
+                f"stop_ridership lacks column(s) {missing}. It needs {key} and {metric}, the "
+                "units of the thresholds. Monthly totals are never compared with them."
+            )
+    except ERRORS as exc:
+        inv.block("stop_ridership", str(exc))
+    else:
+        inv.notes["stop_ridership"] = f"{metric} by {key} from {ridership.name}."
 
 
 def schedule_tables(path: Path, inv: Inventory, destination: Path) -> None:
@@ -1367,6 +1567,31 @@ def arguments(
             args += ["--routes-include", *tides_routes(cfg, inv)]
         if inv.excluded:
             args += ["--routes-exclude", *inv.excluded]
+    elif name == "stop_survey":
+        opts = dict(
+            GTFS_PATH=gtfs,
+            USE_STOP_CODE=cfg["stop_key"] == "stop_code",
+            IMPROVEMENTS_CSV=cfg.get("stop_amenities") or None,
+            IMPROVEMENTS_JOIN_FIELD=cfg["stop_key"],
+            ROUTE_WHITELIST=[],
+            ROUTE_BLACKLIST=excluded_short_names(inv),
+            OUTPUT_DIR=out,
+        )
+    elif name == "stop_flags":
+        metric = inv.standards["values"]["ridership_metric"]
+        standards = folder / f"{STANDARDS_FILE}.txt"
+        opts = dict(
+            RIDERSHIP_PATH=cfg["stop_ridership"],
+            RIDERSHIP_FIELD=metric,
+            RIDERSHIP_METRIC=metric,
+            STOP_ID_FIELD=cfg["stop_key"],
+            AMENITIES_PATH=cfg.get("stop_amenities") or None,
+            AMENITY_JOIN_FIELD=cfg["stop_key"],
+            GTFS_PATH=gtfs,
+            STANDARDS_PATH=str(standards) if standards.is_file() else None,
+            OUTPUT_FOLDER=out,
+            TXT_LOG_PATH=str(dest / "stops_needing_improvement.txt"),
+        )
     elif name in {"stop_diff", "route_diff"}:
         args = ["--before", gtfs, "--after", cfg["proposed_gtfs"], "--out", out]
         if name == "stop_diff":
@@ -1735,7 +1960,7 @@ def run_batch(
     sidecar = summary.with_name(summary.stem + "_runlog.txt")
     snapshot = run / "settings"
     snapshot.mkdir()
-    for item in (*DEFAULTS, *LISTS, "time_periods"):
+    for item in (*DEFAULTS, *LISTS, "time_periods", STANDARDS_FILE):
         src = folder / (item + ".txt")
         if src.is_file():
             (snapshot / src.name).write_bytes(src.read_bytes())
@@ -1790,6 +2015,7 @@ def run_batch(
             routes_count=len(feed.routes),
             trips=len(feed.trips),
             blocks=len(feed.blocks),
+            stop_standards=inv.standards,
         )
         LOG.info(
             "%s | %s routes, %s trips | %s to %s",
@@ -1815,6 +2041,18 @@ def run_batch(
             ):
                 LOG.info("ridership | SKIPPED | %s", inv.blocked["apc"])
                 reports.append(Report(name, "SKIPPED", inv.blocked["apc"]))
+                continue
+            if (
+                name == "stop_flags"
+                and not cfg.get("stop_ridership")
+                and not cfg.get("explicit_selection")
+                and "auto" in split(cfg["profiles"])
+                and "stop_flags" not in split(cfg["include"])
+                and "facilities" not in split(cfg["profiles"])
+            ):
+                detail = "No stop_ridership file. The stop survey still runs."
+                LOG.info("stop_flags | SKIPPED | %s", detail)
+                reports.append(Report(name, "SKIPPED", detail))
                 continue
             needs = JOBS[name].needs.split()
             if name in ("headways", "hours", "interlining"):

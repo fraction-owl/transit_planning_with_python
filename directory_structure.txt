@@ -38,6 +38,7 @@ transit_planning_with_python/
 │   ├── non_revenue_routes.txt
 │   ├── run_settings.txt
 │   ├── service_standards.txt
+│   ├── stop_improvement_standards.txt
 │   └── time_periods.txt
 ├── sample_data/
 │   ├── gtfs/
@@ -258,6 +259,13 @@ transit_planning_with_python/
 │   │   │   ├── Private_Shuttle_Stops.zip
 │   │   │   ├── School_Facilities.zip
 │   │   │   └── Urgent_Care_Facilities.zip
+│   │   ├── stop_amenities/
+│   │   │   ├── README.md
+│   │   │   ├── expected_legacy.csv
+│   │   │   ├── expected_shelter.csv
+│   │   │   ├── stop_amenities.txt
+│   │   │   ├── stop_improvement_standards.txt
+│   │   │   └── stop_usage.csv
 │   │   ├── tods_bus_example/
 │   │   │   ├── gtfs/
 │   │   │   │   ├── agency.txt
@@ -419,6 +427,7 @@ transit_planning_with_python/
 │   ├── test_service_day_helpers.py
 │   ├── test_shapefile_helpers.py
 │   ├── test_site_route_proximity_gpd.py
+│   ├── test_stop_amenities_helpers.py
 │   ├── test_stop_impacts_target_routes.py
 │   ├── test_stop_pattern_id.py
 │   ├── test_stop_removal_impact_arcpy.py
@@ -459,6 +468,7 @@ transit_planning_with_python/
 │   ├── run_log.py
 │   ├── service_day_helpers.py
 │   ├── shapefile_helpers.py
+│   ├── stop_amenities_helpers.py
 │   └── time_helpers.py
 ├── .gitignore
 ├── .pre-commit-config.yaml
