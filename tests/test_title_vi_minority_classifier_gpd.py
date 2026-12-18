@@ -126,7 +126,7 @@ def _write_gtfs(folder: Path) -> Path:
             stop_id = f"s{len(stop_ids) + 1}"
             lon, lat = to_ll.transform(*_xy(x, y))
             stop_ids[(x, y)] = stop_id
-            stop_rows.append(f"{stop_id},Stop {stop_id},{lat:.8f},{lon:.8f}")
+            stop_rows.append(f"{stop_id},0{len(stop_ids)},Stop {stop_id},{lat:.8f},{lon:.8f}")
         return stop_ids[(x, y)]
 
     for shape_id, pts in shapes.items():
@@ -164,7 +164,8 @@ def _write_gtfs(folder: Path) -> Path:
         encoding="utf-8",
     )
     (folder / "stops.txt").write_text(
-        "stop_id,stop_name,stop_lat,stop_lon\n" + "\n".join(stop_rows) + "\n", encoding="utf-8"
+        "stop_id,stop_code,stop_name,stop_lat,stop_lon\n" + "\n".join(stop_rows) + "\n",
+        encoding="utf-8",
     )
     (folder / "shapes.txt").write_text(
         "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n" + "\n".join(shape_rows) + "\n",
@@ -330,9 +331,9 @@ def test_stop_containing_area_on_boundary_and_outside() -> None:
     assert result.loc[0, "area_id"] == "110010001001"
     labels = mod.classify_stops_by_area(shares).tolist()
     assert labels == [
-        mod.CLASS_MINORITY,
-        mod.CLASS_MINORITY,
-        mod.CLASS_NON_MINORITY,
+        mod.CLASS_MINORITY_AREA,
+        mod.CLASS_MINORITY_AREA,
+        mod.CLASS_NON_MINORITY_AREA,
         mod.CLASS_UNCLASSIFIED,
     ]
 
@@ -342,6 +343,26 @@ def test_classify_by_catchment_needs_residents() -> None:
         pd.Series([100.0, 100.0, 0.0]), pd.Series([60.0, 40.0, 0.0]), 0.5
     ).tolist()
     assert labels == [mod.CLASS_MINORITY, mod.CLASS_NON_MINORITY, mod.CLASS_UNCLASSIFIED]
+
+
+def test_classification_flag_leaves_unclassified_blank() -> None:
+    labels = pd.Series([mod.CLASS_MINORITY, mod.CLASS_NON_MINORITY, mod.CLASS_UNCLASSIFIED])
+    flag = mod.classification_flag(labels, mod.CLASS_MINORITY, mod.CLASS_NON_MINORITY)
+    assert flag.dtype == "boolean"
+    assert flag.iloc[:2].tolist() == [True, False]
+    assert pd.isna(flag.iloc[2])
+
+
+def test_file_fingerprint_reads_shapefile_attributes(tmp_path: Path) -> None:
+    """The counts live in the .dbf, so changing only them changes the fingerprint."""
+    path = _write_blocks(tmp_path)
+    before = mod.file_fingerprint(path)
+    assert len(before) == mod.FINGERPRINT_DIGITS
+    assert mod.file_fingerprint(path) == before
+    changed = _blocks_frame()
+    changed.loc[0, "minority"] = 79.0
+    changed.to_file(path)
+    assert mod.file_fingerprint(path) != before
 
 
 # ---------------------------------------------------------------------------
@@ -453,8 +474,8 @@ def test_run_classifies_routes_and_stops(tmp_path: Path) -> None:
 
     stops = result["stops"]
     assert set(stops["classification"]) <= {
-        mod.CLASS_MINORITY,
-        mod.CLASS_NON_MINORITY,
+        mod.CLASS_MINORITY_AREA,
+        mod.CLASS_NON_MINORITY_AREA,
         mod.CLASS_UNCLASSIFIED,
     }
     east = stops[stops["share_circle_outside_census"] == 1.0]
@@ -470,6 +491,67 @@ def test_run_classifies_routes_and_stops(tmp_path: Path) -> None:
     assert len(gpd.read_file(gpkg, layer="routes")) == 5
 
 
+def test_run_writes_keys_flags_and_basis(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    blocks_path = _write_blocks(tmp_path)
+    result = mod.run(
+        gtfs_path=_write_gtfs(tmp_path / "gtfs"),
+        census_blocks_path=blocks_path,
+        output_dir=out,
+        service_area_method="census_layer",
+        census_vintage="2020 Census DHC P9",
+        service_ids=["wk"],
+    )
+    routes, stops, areas = result["routes"], result["stops"], result["areas"]
+    basis = {
+        "geography_level": "block_group",
+        "service_area_method": "census_layer",
+        "service_ids": "wk",
+        "census_vintage": "2020 Census DHC P9",
+        "census_source": "blocks_plus_data.shp",
+        "census_fingerprint": mod.file_fingerprint(blocks_path),
+    }
+    for table in (routes, stops, areas):
+        for col, value in basis.items():
+            assert (table[col] == value).all(), col
+        assert table["service_area_share_minority"].eq(round(LAYER_SHARE, 4)).all()
+
+    # GTFS keys: route_short_name instead of a generic label, and stop_code kept as text.
+    assert "route" not in routes.columns
+    assert routes.columns[:2].tolist() == ["route_id", "route_short_name"]
+    assert stops.columns[:3].tolist() == ["stop_id", "stop_code", "stop_name"]
+    assert stops["stop_code"].str.startswith("0").all()
+    assert routes["route_minority_mile_share"].eq(round(1 / 3, 4)).all()
+
+    # Flags follow the text classification; unclassified rows are blank.
+    by_route = routes.set_index("route_id")
+    assert by_route.loc["A", "is_minority_route"] == True  # noqa: E712
+    assert by_route.loc["B", "is_minority_route"] == False  # noqa: E712
+    classified = stops["classification"] != mod.CLASS_UNCLASSIFIED
+    assert stops["is_minority_area_stop"].isna().eq(~classified).all()
+    assert (
+        stops.loc[classified, "is_minority_area_stop"]
+        .astype(bool)
+        .eq(stops.loc[classified, "classification"] == mod.CLASS_MINORITY_AREA)
+        .all()
+    )
+    assert (
+        areas["is_predominantly_minority"].eq(areas["classification"] == mod.CLASS_MINORITY).all()
+    )
+
+    # Serving routes pair up position by position (routes A and F both start at s1).
+    shared = stops.set_index("stop_id").loc["s1"]
+    assert shared["route_ids"] == "A; F"
+    assert shared["route_short_names"] == "A; F"
+    assert shared["n_routes"] == 2
+
+    # The CSV keeps codes as written and leaves unclassified flags blank.
+    csv = pd.read_csv(out / mod.STOPS_FILENAME, dtype={"stop_code": str})
+    assert csv["stop_code"].str.startswith("0").all()
+    assert csv["is_minority_area_stop"].isna().eq(~classified.to_numpy()).all()
+    assert "Census fingerprint:" in (out / mod.RUN_LOG_FILENAME).read_text(encoding="utf-8")
+
+
 def test_run_boundary_stops_survive_coordinate_rounding(tmp_path: Path) -> None:
     """Stops on x=2000 come back from GTFS lat/lon a hair off the line; still minority."""
     stops = mod.run(
@@ -479,7 +561,7 @@ def test_run_boundary_stops_survive_coordinate_rounding(tmp_path: Path) -> None:
     )["stops"]
     on_line = stops[stops["share_minority_circle"].round(3) == 0.5]
     assert len(on_line) >= 3  # route A's middle stop and route D's three stops
-    assert (on_line["classification"] == mod.CLASS_MINORITY).all()
+    assert (on_line["classification"] == mod.CLASS_MINORITY_AREA).all()
     assert on_line["near_boundary"].all()
     # Circles that only touch a boundary (100 ft away) are not flagged.
     whole = stops[stops["share_minority_circle"].round(3).isin([0.0, 1.0])]
@@ -502,6 +584,20 @@ def test_run_stop_catchment_method(tmp_path: Path) -> None:
     threshold = routes["service_area_share_minority"].iloc[0]
     expected = np.where(share > threshold, mod.CLASS_MINORITY, mod.CLASS_NON_MINORITY)
     assert routes["classification"].tolist() == expected.tolist()
+    stops = result["stops"]
+    assert stops["stop_method"].eq("stop_catchment").all()
+    stop_share = stops["share_minority_catchment"]
+    no_residents = stops["catchment_pop"] <= 0  # stops east of the layer
+    assert no_residents.any() and not no_residents.all()
+    expected_stops = np.select(
+        [no_residents, stop_share > threshold],
+        [mod.CLASS_UNCLASSIFIED, mod.CLASS_MINORITY_AREA],
+        mod.CLASS_NON_MINORITY_AREA,
+    )
+    assert stops["classification"].tolist() == expected_stops.tolist()
+    flags = stops["is_minority_area_stop"]
+    assert flags.isna().eq(no_residents).all()
+    assert flags[~no_residents].astype(bool).eq(stop_share[~no_residents] > threshold).all()
 
 
 def test_main_returns_0_and_2(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

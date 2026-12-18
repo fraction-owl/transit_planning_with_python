@@ -1,4 +1,4 @@
-"""Classify GTFS routes and stops as minority or non-minority for Title VI monitoring.
+"""Tag GTFS routes as minority or non-minority, and stops by area, for Title VI monitoring.
 
 Reads the Census block layer built by ``uscensus_tiger_join_gpd.py`` and a GTFS feed. It
 first finds the minority share of the transit service area: the residents within
@@ -10,15 +10,18 @@ Routes: under ``ROUTE_METHOD = "revenue_miles"``, the test FTA Circular 4702.1B 
 service monitoring, a route is minority when at least ``ROUTE_MINORITY_MILE_SHARE`` (1/3) of
 its revenue miles, weighted by trips, lie in predominantly minority areas. Under
 ``"stop_catchment"``, a route is minority when the residents near its stops have a higher
-minority share than the service area. Stops: under ``STOP_METHOD = "containing_area"`` a
-stop is minority when it sits in a predominantly minority area; under ``"stop_catchment"``,
-when the residents near it have a higher minority share than the service area.
+minority share than the service area. The circular defines no "minority stop", so a stop
+is tagged by area: under ``STOP_METHOD = "containing_area"`` it is a minority-area stop
+when it sits in a predominantly minority area; under ``"stop_catchment"``, when the
+residents near it have a higher minority share than the service area. The tags are
+comparison groups for monitoring, not findings; each row keeps its GTFS keys, a True/False
+flag (blank when unclassified) and the basis of its tag, Census vintage and file included.
 
 Streets often form the boundary between Census areas, and GTFS shapes and stops seldom sit
 exactly on it, so each route segment and each stop is judged by a strip or circle of
 ``BOUNDARY_TOLERANCE_FT`` around it: a street on a boundary splits its miles between the
-two sides, and a stop is minority when minority areas cover at least half of its circle.
-Residents within a buffer are counted in proportion to the share of each block it covers.
+two sides, and a stop is in a minority area when minority areas cover at least half of its
+circle. Residents within a buffer are counted in proportion to the share of each block.
 
 Inputs
 ------
@@ -30,10 +33,10 @@ Inputs
 Outputs
 -------
 - ``minority_routes.csv``: per route, revenue miles and their share in minority areas,
-  residents near its stops and their minority share, and the classification.
-- ``minority_stops.csv``: per stop, the routes serving it, the minority share of its
-  circle and of the residents near it, and the classification.
-- ``minority_areas.csv``: per Census area, population, minority share and classification.
+  residents near its stops and their minority share, and ``is_minority_route``.
+- ``minority_area_stops.csv``: per stop, the routes serving it, the minority share of its
+  circle and of the residents near it, and ``is_minority_area_stop``.
+- ``minority_areas.csv``: per Census area, population, minority share and its flag.
 - ``title_vi_minority_classification.gpkg``: the same as map layers, plus the service area.
 - ``title_vi_minority_classifier_runlog.txt``: run log with the verbatim CONFIGURATION.
 
@@ -43,6 +46,7 @@ Limitations
   every block and block group in a tract carries the tract's minority share.
 - Route ridership surveys, which the circular lets agencies use alongside Census data,
   are not read. frequencies.txt is not expanded; each trips.txt row counts once.
+- Trips are picked by service_id, not date; left empty, every service_id counts once.
 
 See Also:
     - ``uscensus_tiger_join_gpd.py``
@@ -109,6 +113,11 @@ BLOCK_ID_FIELD: str = "GEOID20"  # 15-digit block GEOID (TIGER/Line)
 POPULATION_FIELD: str = "total_pop"
 MINORITY_FIELD: str = "minority"
 
+# Label for the Census data behind the layer, written to every output row with the
+# layer's file name and fingerprint, e.g. "2020 Census DHC P9". The layer does not
+# record it, so blank leaves the column blank.
+CENSUS_VINTAGE: str = ""
+
 # Census areas that are tested against the service area: "block_group", "tract", or
 # "block" (the layer's own polygons). Blocks are dissolved into block groups or tracts
 # by GEOID. The circular names blocks, block groups and traffic analysis zones.
@@ -166,7 +175,7 @@ PROJECTED_CRS: Optional[str] = "EPSG:2248"
 # Output names (written inside OUTPUT_DIR). Set GEOPACKAGE_FILENAME to None to skip the
 # map layers.
 ROUTES_FILENAME: str = r"minority_routes.csv"
-STOPS_FILENAME: str = r"minority_stops.csv"
+STOPS_FILENAME: str = r"minority_area_stops.csv"
 AREAS_FILENAME: str = r"minority_areas.csv"
 GEOPACKAGE_FILENAME: Optional[str] = r"title_vi_minority_classification.gpkg"
 RUN_LOG_FILENAME: str = r"title_vi_minority_classifier_runlog.txt"
@@ -189,6 +198,10 @@ CLASS_MINORITY: str = "minority"
 CLASS_NON_MINORITY: str = "non-minority"
 CLASS_NO_RESIDENTS: str = "no residents"
 CLASS_UNCLASSIFIED: str = "unclassified"
+#: Stop classifications. FTA C 4702.1B defines minority routes but not minority stops,
+#: so a stop is named by the area it serves.
+CLASS_MINORITY_AREA: str = "minority area"
+CLASS_NON_MINORITY_AREA: str = "non-minority area"
 
 #: Area categories that route miles and stop circles are split between. An area with no
 #: residents is not predominantly minority; it is kept apart only to be reported.
@@ -208,6 +221,10 @@ OUTSIDE_WARN_SHARE: float = 0.05
 #: 0.50002 of its circle at random instead of the 0.5 the "at least half" rule expects.
 SHARE_DECIMALS: int = 3
 FEET_PER_MILE: float = 5280.0
+#: Shapefile parts read into the Census layer's fingerprint (the .dbf holds the counts).
+SHAPEFILE_PARTS: tuple[str, ...] = (".shp", ".shx", ".dbf", ".prj", ".cpg")
+#: Hex digits of SHA-256 kept as the fingerprint.
+FINGERPRINT_DIGITS: int = 12
 
 SOURCE_SHAPES: str = "shapes.txt"
 SOURCE_STOPS: str = "stop-to-stop"
@@ -968,10 +985,12 @@ def load_feed(
         routes_to_exclude: route_id or route_short_name values to leave out.
 
     Returns:
-        Dict with ``routes`` (route_id, route, route_long_name, route_type), ``trips``
-        (selected, with ``path_id``; NaN where no geometry could be built),
+        Dict with ``routes`` (route_id, route_short_name, route, route_long_name,
+        route_type; ``route`` is the display label: short name, else route_id),
+        ``trips`` (selected, with ``path_id``; NaN where no geometry could be built),
         ``route_stops`` (distinct route_id/stop_id pairs served), ``stops`` (served
-        stops with lon/lat), ``lines`` (WGS 84 lines by path_id) and ``sources``.
+        stops with stop_code, name and lon/lat; stop_code is blank when the feed has
+        none), ``lines`` (WGS 84 lines by path_id) and ``sources``.
 
     Raises:
         OSError: If a required GTFS file is missing.
@@ -1060,8 +1079,10 @@ def load_feed(
     stops = stops.copy()
     stops["stop_lat"] = pd.to_numeric(stops.get("stop_lat"), errors="coerce")
     stops["stop_lon"] = pd.to_numeric(stops.get("stop_lon"), errors="coerce")
-    if "stop_name" not in stops.columns:
-        stops["stop_name"] = ""
+    for col in ("stop_code", "stop_name"):
+        if col not in stops.columns:
+            stops[col] = ""
+        stops[col] = stops[col].fillna("").astype(str).str.strip()
     stops = stops[stops["stop_id"].isin(set(route_stops["stop_id"]))]
     unlocated = set(route_stops["stop_id"]) - set(
         stops.loc[stops["stop_lat"].notna() & stops["stop_lon"].notna(), "stop_id"]
@@ -1075,11 +1096,14 @@ def load_feed(
         )
         stops = stops[~stops["stop_id"].isin(unlocated)]
         route_stops = route_stops[~route_stops["stop_id"].isin(unlocated)]
-    stops = stops.drop_duplicates("stop_id")[["stop_id", "stop_name", "stop_lat", "stop_lon"]]
+    stops = stops.drop_duplicates("stop_id")[
+        ["stop_id", "stop_code", "stop_name", "stop_lat", "stop_lon"]
+    ]
 
     route_info = pd.DataFrame(
         {
             "route_id": routes["route_id"],
+            "route_short_name": short_names,
             "route": [route_label(s, r) for s, r in zip(short_names, routes["route_id"])],
             "route_long_name": routes.get(
                 "route_long_name", pd.Series("", index=routes.index)
@@ -1444,19 +1468,51 @@ def stop_containing_area(
 
 
 def classify_stops_by_area(share_minority_circle: pd.Series) -> pd.Series:
-    """Minority when minority areas cover at least half of the stop's circle.
+    """Minority area when minority areas cover at least half of the stop's circle.
 
-    Shares are rounded to ``SHARE_DECIMALS`` first, so a stop on a boundary is minority.
+    Shares are rounded to ``SHARE_DECIMALS`` first, so a stop on a boundary is in a
+    minority area.
     """
     share = share_minority_circle.round(SHARE_DECIMALS)
     return pd.Series(
         np.select(
             [share.isna(), share >= 0.5],
-            [CLASS_UNCLASSIFIED, CLASS_MINORITY],
-            CLASS_NON_MINORITY,
+            [CLASS_UNCLASSIFIED, CLASS_MINORITY_AREA],
+            CLASS_NON_MINORITY_AREA,
         ),
         index=share_minority_circle.index,
     )
+
+
+def classification_flag(classification: pd.Series, positive: str, negative: str) -> pd.Series:
+    """Return True for *positive*, False for *negative*, and NA for anything else.
+
+    Unclassified rows stay NA (blank in the CSV) so they don't fall into either group.
+    """
+    flag = pd.Series(pd.NA, index=classification.index, dtype="boolean")
+    flag[classification.eq(positive).to_numpy()] = True
+    flag[classification.eq(negative).to_numpy()] = False
+    return flag
+
+
+def file_fingerprint(path: Path) -> str:
+    """Return the first ``FINGERPRINT_DIGITS`` hex digits of SHA-256 over *path*.
+
+    For a ``.shp`` the sidecar parts in ``SHAPEFILE_PARTS`` are read too, since the
+    counts live in the ``.dbf``. Any rewrite of the file(s) changes the value, even with
+    the same data (a GeoPackage records write times).
+    """
+    parts = [path]
+    if path.suffix.lower() == ".shp":
+        parts = [path.with_suffix(ext) for ext in SHAPEFILE_PARTS]
+        parts = [part for part in parts if part.is_file()] or [path]
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part.suffix.lower().encode("utf-8"))
+        with part.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    return digest.hexdigest()[:FINGERPRINT_DIGITS]
 
 
 # =============================================================================
@@ -1627,6 +1683,7 @@ def run(
     block_id_field: Optional[str] = None,
     population_field: Optional[str] = None,
     minority_field: Optional[str] = None,
+    census_vintage: Optional[str] = None,
     geography_level: Optional[str] = None,
     service_area_method: Optional[str] = None,
     service_area_path: Optional[Path] = None,
@@ -1665,6 +1722,7 @@ def run(
     block_id_field = BLOCK_ID_FIELD if block_id_field is None else block_id_field
     population_field = POPULATION_FIELD if population_field is None else population_field
     minority_field = MINORITY_FIELD if minority_field is None else minority_field
+    census_vintage = CENSUS_VINTAGE if census_vintage is None else census_vintage
     geography_level = GEOGRAPHY_LEVEL if geography_level is None else geography_level
     service_area_method = (
         SERVICE_AREA_METHOD if service_area_method is None else service_area_method
@@ -1743,6 +1801,7 @@ def run(
         geography_level=geography_level,
         zip_member=census_zip_member,
     )
+    census_fingerprint = file_fingerprint(Path(census_blocks_path))
     if geography_level != "tract" and minority_share_varies_within_tracts(blocks) is False:
         logging.info(
             "Every block in a tract has the same minority share in this layer "
@@ -1787,6 +1846,18 @@ def run(
             "covers the counties the feed serves and that both have the right CRS."
         )
     sa_share = sa_minority / sa_pop
+    # What a tag rests on, written to every row so a later change of group can be traced
+    # to a change in the basis rather than in the route or stop.
+    basis: dict[str, Any] = {
+        "geography_level": geography_level,
+        "service_area_method": service_area_method,
+        "service_area_share_minority": sa_share,
+        "service_ids": "; ".join(service_ids) or "all",
+        "census_vintage": census_vintage,
+        "census_source": Path(census_blocks_path).name
+        + (f" ({census_zip_member})" if census_zip_member else ""),
+        "census_fingerprint": census_fingerprint,
+    }
     logging.info(
         "Service area (%s): %s residents, %s minority (%.2f%%).",
         service_area_method,
@@ -1838,8 +1909,6 @@ def run(
     route_table["share_minority_catchment"] = route_table["catchment_minority"].div(
         route_table["catchment_pop"].where(route_table["catchment_pop"] > 0)
     )
-    route_table["service_area_share_minority"] = sa_share
-    route_table["route_method"] = route_method
     if route_method == "revenue_miles":
         route_table["classification"] = np.select(
             [
@@ -1853,6 +1922,15 @@ def run(
         route_table["classification"] = classify_by_catchment(
             route_table["catchment_pop"], route_table["catchment_minority"], sa_share
         )
+    route_table["is_minority_route"] = classification_flag(
+        route_table["classification"], CLASS_MINORITY, CLASS_NON_MINORITY
+    )
+    route_table["route_method"] = route_method
+    route_table["route_minority_mile_share"] = (
+        mile_share if route_method == "revenue_miles" else np.nan
+    )
+    route_table["boundary_tolerance_ft"] = tolerance_ft
+    route_table = route_table.assign(**basis)
     route_table["note"] = route_notes(route_table)
     route_table = route_table.drop(columns="stop_traced")
     route_table = route_table.sort_values(
@@ -1872,11 +1950,17 @@ def run(
 
     # ---- Stops -------------------------------------------------------------------
     stop_table = stops.copy()
+    # Serving routes in label order; route_short_names falls back to the route_id where
+    # the feed has no short name, so the two lists pair up position by position.
     labels = dict(zip(routes["route_id"], routes["route"]))
-    serving = route_stops.assign(route=route_stops["route_id"].map(labels)).groupby("stop_id")
-    stop_table["routes"] = stop_table["stop_id"].map(
-        serving["route"].agg(lambda s: "; ".join(sorted(set(s), key=natural_sort_key)))
+    serving = (
+        route_stops.assign(route=route_stops["route_id"].map(labels))
+        .drop_duplicates()
+        .sort_values("route", key=lambda s: s.map(natural_sort_key), kind="mergesort")
+        .groupby("stop_id", sort=False)
     )
+    stop_table["route_ids"] = stop_table["stop_id"].map(serving["route_id"].agg("; ".join))
+    stop_table["route_short_names"] = stop_table["stop_id"].map(serving["route"].agg("; ".join))
     stop_table["n_routes"] = stop_table["stop_id"].map(serving["route_id"].nunique())
     contained = stop_containing_area(stop_points, blocks, tolerance)
     for col in contained.columns:
@@ -1891,18 +1975,31 @@ def run(
     stop_table["share_minority_catchment"] = stop_table["catchment_minority"].div(
         stop_table["catchment_pop"].where(stop_table["catchment_pop"] > 0)
     )
-    stop_table["stop_method"] = stop_method
     if stop_method == "containing_area":
         stop_table["classification"] = classify_stops_by_area(share_circle).to_numpy()
     else:
-        stop_table["classification"] = classify_by_catchment(
-            stop_table["catchment_pop"], stop_table["catchment_minority"], sa_share
-        ).to_numpy()
+        stop_table["classification"] = (
+            classify_by_catchment(
+                stop_table["catchment_pop"], stop_table["catchment_minority"], sa_share
+            )
+            .replace(
+                {CLASS_MINORITY: CLASS_MINORITY_AREA, CLASS_NON_MINORITY: CLASS_NON_MINORITY_AREA}
+            )
+            .to_numpy()
+        )
+    stop_table["is_minority_area_stop"] = classification_flag(
+        stop_table["classification"], CLASS_MINORITY_AREA, CLASS_NON_MINORITY_AREA
+    )
+    stop_table["stop_method"] = stop_method
+    stop_table["boundary_tolerance_ft"] = tolerance_ft
+    stop_table = stop_table.assign(**basis)
 
     # ---- Write -------------------------------------------------------------------
     output_dir.mkdir(parents=True, exist_ok=True)
     areas_out = areas.drop(columns="category")
-    areas_out.insert(1, "geography_level", geography_level)
+    areas_out["is_predominantly_minority"] = areas_out["classification"].eq(CLASS_MINORITY)
+    areas_out = areas_out.assign(**basis)
+    route_table = route_table.drop(columns="route")
     _round(
         route_table,
         {
@@ -1915,6 +2012,7 @@ def run(
             "catchment_minority": 1,
             "share_minority_catchment": 4,
             "service_area_share_minority": 4,
+            "route_minority_mile_share": 4,
         },
     )
     _round(
@@ -1925,9 +2023,19 @@ def run(
             "catchment_pop": 1,
             "catchment_minority": 1,
             "share_minority_catchment": 4,
+            "service_area_share_minority": 4,
         },
     )
-    _round(areas_out, {"pop": 1, "minority": 1, "share_minority": 4, "pop_in_service_area": 1})
+    _round(
+        areas_out,
+        {
+            "pop": 1,
+            "minority": 1,
+            "share_minority": 4,
+            "pop_in_service_area": 1,
+            "service_area_share_minority": 4,
+        },
+    )
     routes_path = output_dir / ROUTES_FILENAME
     stops_path = output_dir / STOPS_FILENAME
     areas_path = output_dir / AREAS_FILENAME
@@ -1969,7 +2077,7 @@ def run(
         write_geopackage(gpkg_path, layers)
 
     n_min_routes = int((route_table["classification"] == CLASS_MINORITY).sum())
-    n_min_stops = int((stop_table["classification"] == CLASS_MINORITY).sum())
+    n_min_stops = int((stop_table["classification"] == CLASS_MINORITY_AREA).sum())
     n_stop_paths = sum(1 for p in used_paths if sources.get(p) == SOURCE_STOPS)
     summary_lines = [
         f"GTFS feed:              {gtfs_path}",
@@ -1977,6 +2085,8 @@ def run(
         + (f" ({census_zip_member})" if census_zip_member else ""),
         f"Fields:                 id={block_id_field}, population={population_field}, "
         f"minority={minority_field}",
+        f"Census vintage:         {census_vintage or '(not set)'}",
+        f"Census fingerprint:     {census_fingerprint} (SHA-256 of the layer file(s))",
         f"Projected CRS:          {crs.to_string()} ({crs.name})",
         f"Service filter:         {', '.join(service_ids) or 'all service_ids'}",
         f"Routes excluded:        {', '.join(routes_to_exclude) or 'none'}",
@@ -1996,7 +2106,7 @@ def run(
         ),
         f"Minority routes:        {n_min_routes} of {len(route_table)}",
         f"Stop method:            {stop_method}",
-        f"Minority stops:         {n_min_stops} of {len(stop_table)}",
+        f"Minority-area stops:    {n_min_stops} of {len(stop_table)}",
         f"Routes CSV:             {routes_path}",
         f"Stops CSV:              {stops_path}",
         f"Areas CSV:              {areas_path}",
@@ -2008,8 +2118,8 @@ def run(
         )
 
     logging.info(
-        "Title VI classification completed successfully — %d of %d route(s) and %d of %d "
-        "stop(s) are minority (service area %.2f%% minority).",
+        "Title VI classification completed successfully — %d of %d route(s) are minority "
+        "and %d of %d stop(s) are in minority areas (service area %.2f%% minority).",
         n_min_routes,
         len(route_table),
         n_min_stops,
@@ -2028,8 +2138,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI parser; every flag defaults to its CONFIGURATION constant."""
     parser = argparse.ArgumentParser(
         description=(
-            "Classify GTFS routes and stops as minority or non-minority for Title VI "
-            "monitoring. Defaults come from the configuration block at the top of this file."
+            "Tag GTFS routes as minority or non-minority, and stops by whether they serve a "
+            "predominantly minority area, for Title VI monitoring. Defaults come from the "
+            "configuration block at the top of this file."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -2056,6 +2167,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--minority-field", default=MINORITY_FIELD, help="Minority population field."
+    )
+    parser.add_argument(
+        "--census-vintage",
+        default=CENSUS_VINTAGE,
+        help='Label for the Census data, written to every output row (e.g. "2020 Census DHC P9").',
     )
     parser.add_argument(
         "--geography-level",
@@ -2152,6 +2268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             block_id_field=args.block_id_field,
             population_field=args.population_field,
             minority_field=args.minority_field,
+            census_vintage=args.census_vintage,
             geography_level=args.geography_level,
             service_area_method=args.service_area_method,
             service_area_path=args.service_area_path,
