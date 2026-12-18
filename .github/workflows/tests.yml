@@ -28,10 +28,11 @@ jobs:
 
       - name: Run tests with coverage
         env:
+          COVERAGE_CORE: "sysmon"
           PYTHONPATH: "."
           MPLBACKEND: "Agg"
         run: |
-          pytest -q --cov=utils --cov=scripts --cov-report=term-missing:skip-covered
+          pytest -q -n auto --cov=utils --cov=scripts --cov-report=term-missing:skip-covered
 
   # requirements.txt installs different numpy and scipy on Python 3.13 (see its
   # header). This job keeps those versions tested; `test` above stays on 3.12.
@@ -56,4 +57,4 @@ jobs:
           PYTHONPATH: "."
           MPLBACKEND: "Agg"
         run: |
-          pytest -q
+          pytest -q -n auto
