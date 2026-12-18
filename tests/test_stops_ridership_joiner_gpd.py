@@ -1263,3 +1263,357 @@ def test_main_period_comparison_writes_changes(tmp_path: Path, split: bool) -> N
         assert table.loc["1001", "boardings_pct_change"] == pytest.approx(50.0)
         assert table.loc["2002", "boardings_pct_change"] == pytest.approx(-50.0)
         assert pd.isna(table.loc["2002", "alightings_pct_change"])
+
+
+# ---------------------------------------------------------------------------
+# Stop keys and stop filter
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2133.0", "2133"),
+        ("2133.00", "2133"),
+        ("2133.5", "2133.5"),
+        ("0123", "0123"),
+        ("12A", "12A"),
+        ("12A.0", "12A.0"),
+    ],
+)
+def test_clean_id_strips_zero_fraction_from_text(value: str, expected: str) -> None:
+    assert target._clean_id(value) == expected
+
+
+def test_load_stop_filter_list_dedupes_and_normalizes() -> None:
+    with patch("stops_ridership_joiner_gpd.STOP_FILTER_LIST", ["2133", "2133.0", " 7111 ", ""]):
+        assert target.load_stop_filter() == ["2133", "7111"]
+
+
+def test_load_stop_filter_empty_config_means_no_filter() -> None:
+    assert target.load_stop_filter() == []
+
+
+def test_load_stop_filter_file_overrides_list(tmp_path: Path) -> None:
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text("﻿# Glade Dr\n2142\n\n  2143  \n", encoding="utf-8")
+    with (
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_FILE", str(stop_file)),
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_LIST", ["9999"]),
+    ):
+        assert target.load_stop_filter() == ["2142", "2143"]
+
+
+def test_load_stop_filter_rejects_comment_only_file(tmp_path: Path) -> None:
+    stop_file = tmp_path / "stops.txt"
+    stop_file.write_text("# nothing here\n\n", encoding="utf-8")
+    with (
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_FILE", str(stop_file)),
+        pytest.raises(ValueError, match="no usable identifiers"),
+    ):
+        target.load_stop_filter()
+
+
+def test_load_stop_filter_rejects_non_txt_and_missing_file(tmp_path: Path) -> None:
+    with (
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_FILE", str(tmp_path / "stops.csv")),
+        pytest.raises(ValueError, match=r"\.txt"),
+    ):
+        target.load_stop_filter()
+    with (
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_FILE", str(tmp_path / "missing.txt")),
+        pytest.raises(FileNotFoundError),
+    ):
+        target.load_stop_filter()
+
+
+# ---------------------------------------------------------------------------
+# Ridership schema and summary rows
+# ---------------------------------------------------------------------------
+
+
+def test_select_ridership_columns_auto_picks_the_complete_pair() -> None:
+    assert target.select_ridership_columns(["STOP_ID", "XBOARDINGS", "XALIGHTINGS"]) == (
+        "XBOARDINGS",
+        "XALIGHTINGS",
+    )
+    # An incomplete X pair does not count, so BOARD_ALL is unambiguous.
+    assert target.select_ridership_columns(["XBOARDINGS", "BOARD_ALL", "ALIGHT_ALL"]) == (
+        "BOARD_ALL",
+        "ALIGHT_ALL",
+    )
+
+
+def test_select_ridership_columns_both_pairs_need_explicit_schema() -> None:
+    both = ["XBOARDINGS", "XALIGHTINGS", "BOARD_ALL", "ALIGHT_ALL"]
+    with pytest.raises(ValueError, match="RIDERSHIP_SCHEMA"):
+        target.select_ridership_columns(both)
+    with patch("stops_ridership_joiner_gpd.RIDERSHIP_SCHEMA", "board_all"):
+        assert target.select_ridership_columns(both) == ("BOARD_ALL", "ALIGHT_ALL")
+
+
+def test_select_ridership_columns_rejects_bad_or_unmet_schema() -> None:
+    with (
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SCHEMA", "x"),
+        pytest.raises(ValueError, match="requires columns"),
+    ):
+        target.select_ridership_columns(["BOARD_ALL", "ALIGHT_ALL"])
+    with (
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SCHEMA", "daily"),
+        pytest.raises(ValueError, match="must be"),
+    ):
+        target.select_ridership_columns(["XBOARDINGS", "XALIGHTINGS"])
+
+
+def test_reject_overlapping_summaries() -> None:
+    detail = pd.DataFrame(
+        {
+            "ROUTE_NAME": ["101", "101"],
+            "STOP_ID": ["2133", "2133"],
+            "TIME_PERIOD": ["AM PEAK", "PM PEAK"],
+        }
+    )
+    target.reject_overlapping_summaries(detail)  # all detail: fine
+    target.reject_overlapping_summaries(detail.assign(TIME_PERIOD=["All Day", " TOTAL "]))
+    with pytest.raises(ValueError, match="TIME_PERIOD contains summary and detail"):
+        target.reject_overlapping_summaries(detail.assign(TIME_PERIOD=["AM PEAK", "All Day"]))
+    # Blank stop IDs are grouped together rather than skipped.
+    blank_ids = detail.assign(STOP_ID=[None, None], TIME_PERIOD=["AM PEAK", "ALL"])
+    with pytest.raises(ValueError, match="summary and detail"):
+        target.reject_overlapping_summaries(blank_ids)
+
+
+# ---------------------------------------------------------------------------
+# Reading the workbook: schema, filters, sheet
+# ---------------------------------------------------------------------------
+
+
+def _ridecheck_excel(tmp_path: Path) -> Path:
+    """BOARD_ALL export: route 101 / stop 2133 split by period and direction."""
+    return _write_excel(
+        tmp_path / "ridecheck.xlsx",
+        {
+            "ROUTE_NAME": ["101", "101", "101", "202", "101"],
+            "STOP_ID": [2133, 2133, 2133, 2133, 9999],
+            "TIME_PERIOD": ["AM", "PM", "AM", "AM", "AM"],
+            "DIRECTION_NAME": ["NB", "NB", "SB", "NB", "NB"],
+            "BOARD_ALL": ["1,200", 3, 5, 7, 100],
+            "ALIGHT_ALL": [10, 20, 30, 1, 100],
+            "TRIPS_ALL": [40, 40, 40, 12, 40],
+        },
+    )
+
+
+def test_read_board_all_schema_renames_and_parses_commas(tmp_path: Path) -> None:
+    with patch("stops_ridership_joiner_gpd.EXCEL_FILE", _ridecheck_excel(tmp_path)):
+        rows, issues = target.read_and_filter_excel()
+    assert "BOARD_ALL" not in rows.columns
+    assert rows["XBOARDINGS"].tolist() == [1200.0, 3.0, 5.0, 7.0, 100.0]
+    assert issues.empty
+    per_stop = target.aggregate_excel_per_stop(rows).set_index("STOP_ID")
+    assert per_stop.loc["2133", "XBOARDINGS"] == pytest.approx(1215.0)
+    assert per_stop.loc["2133", "TOTAL"] == pytest.approx(1276.0)
+
+
+def test_value_issues_name_the_source_column(tmp_path: Path) -> None:
+    excel = _write_excel(
+        tmp_path / "r.xlsx",
+        {
+            "STOP_ID": ["1", "2"],
+            "ROUTE_NAME": ["1", "1"],
+            "BOARD_ALL": [10.0, "n/a"],
+            "ALIGHT_ALL": [1.0, 2.0],
+        },
+    )
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        patch("stops_ridership_joiner_gpd.MALFORMED_VALUE_POLICY", "zero"),
+    ):
+        rows, issues = target.read_and_filter_excel()
+    assert rows["XBOARDINGS"].tolist() == [10.0, 0.0]
+    assert (issues.iloc[0]["excel_row"], issues.iloc[0]["field"]) == (3, "BOARD_ALL")
+
+
+def test_explicit_schema_drops_the_unused_same_named_pair(tmp_path: Path) -> None:
+    excel = _write_excel(
+        tmp_path / "r.xlsx",
+        {
+            "STOP_ID": ["1"],
+            "ROUTE_NAME": ["1"],
+            "XBOARDINGS": [999.0],
+            "XALIGHTINGS": [999.0],
+            "BOARD_ALL": [4.0],
+            "ALIGHT_ALL": [6.0],
+        },
+    )
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SCHEMA", "board_all"),
+    ):
+        rows, _ = target.read_and_filter_excel()
+    assert list(rows.columns).count("XBOARDINGS") == 1
+    assert rows[["XBOARDINGS", "XALIGHTINGS", "TOTAL"]].iloc[0].tolist() == [4.0, 6.0, 10.0]
+
+
+def test_read_applies_time_direction_and_stop_filters(tmp_path: Path) -> None:
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", _ridecheck_excel(tmp_path)),
+        patch("stops_ridership_joiner_gpd.TIME_PERIOD_FILTER_LIST", [" am "]),
+        patch("stops_ridership_joiner_gpd.DIRECTION_FILTER_LIST", ["nb"]),
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_LIST", ["2133.0", "4444"]),
+    ):
+        rows, _ = target.read_and_filter_excel()
+    assert rows[["ROUTE_NAME", "STOP_ID", "XBOARDINGS"]].to_numpy().tolist() == [
+        ["101", "2133", 1200.0],
+        ["202", "2133", 7.0],
+    ]
+
+
+def test_stop_filter_drops_blank_stop_ids(tmp_path: Path) -> None:
+    excel = _write_excel(
+        tmp_path / "r.xlsx",
+        {
+            "STOP_ID": ["1001", None],
+            "ROUTE_NAME": ["10A", "10A"],
+            "XBOARDINGS": [1.0, 50.0],
+            "XALIGHTINGS": [0.0, 0.0],
+        },
+    )
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_LIST", ["1001"]),
+    ):
+        rows, _ = target.read_and_filter_excel()
+    assert rows["STOP_ID"].tolist() == ["1001"]
+
+
+def test_read_raises_when_filters_leave_no_rows(tmp_path: Path) -> None:
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", _ridecheck_excel(tmp_path)),
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_LIST", ["4444"]),
+        pytest.raises(ValueError, match="No ridership records remain"),
+    ):
+        target.read_and_filter_excel()
+
+
+def test_read_rejects_filter_on_missing_column(tmp_path: Path) -> None:
+    excel = _values_excel(tmp_path, [1.0], [1.0])
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        patch("stops_ridership_joiner_gpd.TIME_PERIOD_FILTER_LIST", ["AM"]),
+        pytest.raises(ValueError, match="missing column TIME_PERIOD"),
+    ):
+        target.read_and_filter_excel()
+
+
+def test_read_rejects_summary_mixed_with_detail(tmp_path: Path) -> None:
+    excel = _write_excel(
+        tmp_path / "r.xlsx",
+        {
+            "STOP_ID": ["2133", "2133"],
+            "ROUTE_NAME": ["101", "101"],
+            "DIRECTION_NAME": ["NB", "Both Directions"],
+            "XBOARDINGS": [1.0, 1.0],
+            "XALIGHTINGS": [2.0, 2.0],
+        },
+    )
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        pytest.raises(ValueError, match="DIRECTION_NAME contains summary and detail"),
+    ):
+        target.read_and_filter_excel()
+
+
+def test_read_uses_configured_sheet(tmp_path: Path) -> None:
+    excel = tmp_path / "two_sheets.xlsx"
+    columns = ["STOP_ID", "ROUTE_NAME", "XBOARDINGS", "XALIGHTINGS"]
+    with pd.ExcelWriter(excel) as writer:
+        pd.DataFrame([["1", "1", 1.0, 1.0]], columns=columns).to_excel(
+            writer, sheet_name="Notes", index=False
+        )
+        pd.DataFrame([["2", "1", 5.0, 5.0]], columns=columns).to_excel(
+            writer, sheet_name="Weekday", index=False
+        )
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SHEET", "Weekday"),
+    ):
+        rows, _ = target.read_and_filter_excel()
+    assert rows["STOP_ID"].tolist() == ["2"]
+
+
+# ---------------------------------------------------------------------------
+# Pipelines with the stop filter
+# ---------------------------------------------------------------------------
+
+
+def test_run_single_reads_ridership_before_loading_stops(tmp_path: Path) -> None:
+    with (
+        patch("stops_ridership_joiner_gpd.read_and_filter_excel", side_effect=ValueError("bad")),
+        patch("stops_ridership_joiner_gpd.load_bus_stops") as load_stops,
+    ):
+        with pytest.raises(ValueError, match="bad"):
+            target.run_single(tmp_path)
+        with pytest.raises(ValueError, match="bad"):
+            target.run_split_by_route(tmp_path)
+    load_stops.assert_not_called()
+
+
+def test_main_checks_stop_filter_file_before_creating_run_folder(tmp_path: Path) -> None:
+    gtfs_dir, excel, out = _main_inputs(tmp_path)
+    patches = _patch_main(gtfs_dir, excel, out, False)
+    patches.append(
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_FILE", str(tmp_path / "missing.txt"))
+    )
+    for p in patches:
+        p.start()
+    try:
+        with pytest.raises(FileNotFoundError):
+            target.main()
+    finally:
+        for p in patches:
+            p.stop()
+    assert not out.exists()
+
+
+def test_main_stop_filter_limits_reconciliation(tmp_path: Path) -> None:
+    gtfs_dir, excel, out = _main_inputs(tmp_path)
+    patches = _patch_main(gtfs_dir, excel, out, False)
+    patches.append(patch("stops_ridership_joiner_gpd.STOP_FILTER_LIST", ["2002"]))
+    for p in patches:
+        p.start()
+    try:
+        assert target.main() == 0
+    finally:
+        for p in patches:
+            p.stop()
+    (run_dir,) = out.glob("stops_ridership_*")
+    recon = pd.read_csv(run_dir / "ridership_reconciliation.csv").set_index("category")
+    assert recon.loc["grand_total", "XBOARDINGS"] == pytest.approx(30.0)
+    assert recon.loc["blank_stop_id", "XBOARDINGS"] == pytest.approx(0.0)
+    assert recon.loc["matched_to_stops", "XBOARDINGS"] == pytest.approx(30.0)
+
+
+def test_period_comparison_limited_to_filtered_stops(tmp_path: Path) -> None:
+    gtfs_dir = tmp_path / "gtfs"
+    _write_min_gtfs(gtfs_dir)
+    columns = ["STOP_ID", "ROUTE_NAME", "XBOARDINGS", "XALIGHTINGS"]
+    sep, oct_ = tmp_path / "sep.xlsx", tmp_path / "oct.xlsx"
+    for path, boardings in ((sep, 20.0), (oct_, 30.0)):
+        pd.DataFrame(
+            [["1001", "10A", boardings, 4.0], ["2002", "20", 10.0, 0.0]], columns=columns
+        ).to_excel(path, index=False)
+    out = tmp_path / "out"
+    with (
+        patch(
+            "stops_ridership_joiner_gpd.PERIOD_INPUTS",
+            [("sep", gtfs_dir, sep), ("oct", gtfs_dir, oct_)],
+        ),
+        patch("stops_ridership_joiner_gpd.OUTPUT_FOLDER", out),
+        patch("stops_ridership_joiner_gpd.STOP_FILTER_LIST", ["1001"]),
+    ):
+        assert target.main() == 0
+    (run_dir,) = out.glob("stops_ridership_*")
+    table = pd.read_csv(run_dir / "stop_ridership_by_period.csv", dtype={"stop_key": str})
+    assert table["stop_key"].tolist() == ["1001"]
+    assert table.loc[0, "boardings_pct_change"] == pytest.approx(50.0)
