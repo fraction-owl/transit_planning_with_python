@@ -828,7 +828,7 @@ def test_step2_discloses_estimated_times_and_trip_only_blocks(
         "THROUGH_DWELL_MINUTES": 2,
         "POST_ARRIVAL_MINUTES": 2,
         "INTERPOLATE_UNTIMED_STOPS": True,
-        "TRIP_ONLY_WITHOUT_BLOCK_ID": True,
+        "TRIP_MODE": "missing_blocks",
     }
     for name, value in settings.items():
         monkeypatch.setattr(step1, name, value)
@@ -859,11 +859,89 @@ def test_step2_discloses_estimated_times_and_trip_only_blocks(
     rows = list(openpyxl.load_workbook(workbook)["Summary"].iter_rows(values_only=True))
     values = {row[0]: row[1] for row in rows}
     assert values["Conflict events involving interpolated stop times"] == 1
-    assert (
-        values["Trips analyzed without a block_id (layovers and vehicle continuity unknown)"] == 2
+    label = (
+        "Trips analyzed without a block (block_id missing or ignored; "
+        "layovers and vehicle continuity unknown)"
     )
+    assert values[label] == 2
     notes = " ".join(str(row[1]) for row in rows)
     assert "ESTIMATED_STOP_VISITS=1" in notes
     assert "TRIP_ONLY_TRIPS=2" in notes
     runs = pd.read_excel(workbook, sheet_name="Layover Runs", dtype=str)
     assert set(runs["Type"]) == {"trip only"}
+
+
+def test_step2_scheduled_only_flags_only_same_minute_visits_without_overflow_bays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.gtfs_exports.block_status_timeline_exporter as step1
+
+    # B1 runs T1 into Hub bay S1 at 07:10, then T2 out of it at 07:20. T3 (B2) leaves S1
+    # at 07:10 and T4 (B3) ends there at 07:15. Blocked, B1 would sit in S1 from 07:11 to
+    # 07:19 and meet T4; scheduled-only checks the GTFS minutes alone.
+    feed = tmp_path / "feed"
+    feed.mkdir()
+    tables = {
+        "routes": "route_id,route_short_name,route_type\nR1,1,3\n",
+        "stops": "stop_id,stop_name\nS1,Hub Bay 1\nS3,Elm St\nS4,Oak St\n",
+        "trips": "route_id,service_id,trip_id,direction_id,block_id\n"
+        "R1,WKDY,T1,0,B1\nR1,WKDY,T2,1,B1\nR1,WKDY,T3,1,B2\nR1,WKDY,T4,0,B3\n",
+        "stop_times": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+        "T1,07:00:00,07:00:00,S3,1\nT1,07:10:00,07:10:00,S1,2\n"
+        "T2,07:20:00,07:20:00,S1,1\nT2,07:30:00,07:30:00,S4,2\n"
+        "T3,07:10:00,07:10:00,S1,1\nT3,07:20:00,07:20:00,S4,2\n"
+        "T4,07:05:00,07:05:00,S3,1\nT4,07:15:00,07:15:00,S1,2\n",
+    }
+    for name, text in tables.items():
+        (feed / f"{name}.txt").write_text(text, encoding="utf-8")
+    settings = {
+        "GTFS_PATH": str(feed),
+        "BLOCK_OUTPUT_FOLDER": str(tmp_path / "step1"),
+        "SCENARIO_NAME": "",
+        "CALENDAR_SERVICE_IDS": ["WKDY"],
+        "SERVICE_DATE": "",
+        "WRITE_PER_BLOCK_FILES": False,
+        "BUS_STOP_CLUSTERS_STEP1": [{"name": "Hub", "stops": ["S1"]}],
+        "ROUTE_SHORTNAME_FILTER": [],
+        "STOP_ID_FILTER": [],
+        "STOP_CODE_FILTER": [],
+        "BAY_OVERRIDES": [],
+        "THROUGH_DWELL_MINUTES": 1,
+        "PRE_DEPARTURE_MINUTES": 0,
+        "POST_ARRIVAL_MINUTES": 0,
+        "TRIP_MODE": "scheduled_only",
+    }
+    for name, value in settings.items():
+        monkeypatch.setattr(step1, name, value)
+    step1.run_step1_gtfs_to_blocks()
+
+    clusters = {
+        "Hub": {
+            "single_bay_stops": ["S1"],
+            "double_bay_stops": [],
+            "triple_bay_stops": [],
+            "overflow_bays": [],
+        }
+    }
+    monkeypatch.setattr(target, "BLOCK_OUTPUT_FOLDER", str(tmp_path / "step1"))
+    monkeypatch.setattr(target, "SCENARIO_NAME", "")
+    monkeypatch.setattr(target, "CLUSTER_CONFLICT_OUTPUT_FOLDER", str(tmp_path / "step2"))
+    monkeypatch.setattr(target, "CLUSTER_DEFINITIONS", clusters)
+    target.run_step2_conflict_detection()
+
+    workbook = tmp_path / "step2" / "Hub_Conflicts.xlsx"
+    events = pd.read_excel(workbook, sheet_name="Conflict Events", dtype=str)
+    assert len(events) == 1  # 07:10 only; nothing is inferred between T1 and T2
+    event = events.iloc[0]
+    assert (event["Stop Name"], event["Start"], event["End"]) == ("Hub Bay 1", "07:10", "07:10")
+    assert {event["Bus 1"], event["Bus 2"]} == {
+        "1 (blk trip-only:T1, trip T1)",
+        "1 (blk trip-only:T3, trip T3)",
+    }
+    rows = list(openpyxl.load_workbook(workbook)["Summary"].iter_rows(values_only=True))
+    values = {row[0]: row[1] for row in rows}
+    assert values["Overflow bays defined"] == 0
+    assert values["Minutes with any stop over capacity"] == 1
+    assert "TRIP_MODE=scheduled_only" in " ".join(str(row[1]) for row in rows)
+    overflow = pd.read_excel(workbook, sheet_name="Overflow Events", dtype=str)
+    assert overflow.empty

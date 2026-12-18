@@ -175,7 +175,8 @@ LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 
 CONFLICT_FILL = PatternFill(start_color="FFF4CCCC", end_color="FFF4CCCC", fill_type="solid")
 
-# Step 1 names the block of a trip analyzed without a block_id "trip-only:<trip_id>".
+# Step 1 names the block of a trip analyzed on its own "trip-only:<trip_id>": its
+# block_id was missing, or ignored by TRIP_MODE = "scheduled_only".
 TRIP_ONLY_BLOCK_PREFIX = "trip-only:"
 
 # ==================================================================================================
@@ -865,7 +866,7 @@ def _layover_run_row(
     if last["Status"] == "LOADING" and not next_tid:
         next_tid = _txt(last.get("Trip ID"))
     if str(block).startswith(TRIP_ONLY_BLOCK_PREFIX):
-        # Step 1 had no block_id for this trip: where the bus comes from or goes is unknown.
+        # Step 1 analyzed this trip without a block: where the bus comes from or goes is unknown.
         run_type = "trip only"
     elif not prev_tid:
         run_type = "pull-out"
@@ -912,7 +913,7 @@ def build_layover_runs(df_in: DataFrame, cluster_name: str) -> DataFrame:
     status is in ``SIT_STATUSES`` and whose stop is in the cluster. Runs are
     typed ``in bay`` (all minutes in a bay), ``overflow`` (some minutes on
     the overflow space), ``pull-out`` (no previous trip), ``pull-in`` (no
-    next trip) or ``trip only`` (a trip Step 1 analyzed without a block_id,
+    next trip) or ``trip only`` (a trip Step 1 analyzed without a block,
     whose vehicle's previous and next trips are unknown). ``Flag`` marks
     in-bay runs ending in a departure whose length is between
     ``SIT_FLAG_MIN_MINUTES`` and ``SIT_FLAG_MAX_MINUTES``.
@@ -1198,7 +1199,7 @@ def _write_summary_sheet(
     """Write the Summary sheet: assumptions, per-stop tally, and minute counts by rule.
 
     Also states how many conflict events rest on interpolated stop times and
-    how many blocks were analyzed trip by trip without a block_id.
+    how many trips were analyzed one at a time, without a block.
     """
     lines: List[Tuple[str, Any]] = [("Cluster", cname)]
     lines += [("Step 1 assumption", a) for a in assumptions] or [
@@ -1215,7 +1216,8 @@ def _write_summary_sheet(
         ("Overflow bays defined", rules["overflow_capacity"]),
         ("Conflict events involving interpolated stop times", estimated_events),
         (
-            "Trips analyzed without a block_id (layovers and vehicle continuity unknown)",
+            "Trips analyzed without a block (block_id missing or ignored; "
+            "layovers and vehicle continuity unknown)",
             trip_only_blocks,
         ),
         ("", ""),

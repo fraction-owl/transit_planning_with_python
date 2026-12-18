@@ -31,7 +31,8 @@ Inputs
 - One Step 1 output folder per standard (``TIMELINES``) from
   ``block_status_timeline_exporter.py``, all for the same trips and bay assignments.
   Sweeps need its ``schedule_snapshot.json`` and ``timeline_manifest.json``
-  sidecars; trip-only exports (trips without a block_id) are refused.
+  sidecars; trip-only exports (trips without a block_id, or exported with
+  ``TRIP_MODE = "scheduled_only"``) are refused.
 
 Outputs
 -------
@@ -1290,8 +1291,9 @@ def load_schedule_snapshot(folder: str) -> Optional[dict[str, Any]]:
 
     Raises:
         ValueError: If the snapshot predates the current exporter, has no trips,
-            or holds trips exported without a block_id (trip-only mode), whose
-            vehicles' other trips the block chains would need.
+            or holds trips exported without a block (block_id missing, or ignored
+            by ``TRIP_MODE = "scheduled_only"``), whose vehicles' other trips the
+            block chains would need.
     """
     manifest = read_run_manifest(folder)
     if manifest is None:
@@ -1305,6 +1307,12 @@ def load_schedule_snapshot(folder: str) -> Optional[dict[str, Any]]:
     if not snapshot.get("trips"):
         raise ValueError("Schedule snapshot has no trips.")
     trip_only = snapshot.get("trip_only_trips", [])
+    if trip_only and snapshot.get("trip_mode") == "scheduled_only":
+        raise ValueError(
+            f'{folder} was exported with TRIP_MODE = "scheduled_only", which ignores '
+            "block_id, so vehicles' other trips are unknown and block chains cannot be built. "
+            'Rerun Step 1 with TRIP_MODE = "blocks".'
+        )
     if trip_only:
         raise ValueError(
             f"{folder} was exported in trip-only mode: {len(trip_only)} trip(s) have no "

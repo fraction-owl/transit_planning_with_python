@@ -1195,7 +1195,7 @@ def test_trip_only_mode_analyzes_each_blockless_trip_alone_and_discloses_it(
 ) -> None:
     trips = "route_id,service_id,trip_id,direction_id\nR1,WKDY,T1,0\nR1,WKDY,T2,1\n"  # no block_id
     out = _export(
-        _feed(tmp_path, trips=trips), tmp_path / "out", monkeypatch, TRIP_ONLY_WITHOUT_BLOCK_ID=True
+        _feed(tmp_path, trips=trips), tmp_path / "out", monkeypatch, TRIP_MODE="missing_blocks"
     )
     rows = _timeline(out)
     assert set(rows["Block"]) == {"trip-only:T1", "trip-only:T2"}
@@ -1216,13 +1216,63 @@ def test_trip_only_mode_analyzes_each_blockless_trip_alone_and_discloses_it(
 def test_trip_only_block_ids_cannot_collide_with_real_blocks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(mod, "TRIP_ONLY_WITHOUT_BLOCK_ID", True)
+    monkeypatch.setattr(mod, "TRIP_MODE", "missing_blocks")
     trips = (
         "route_id,service_id,trip_id,direction_id,block_id\n"
         "R1,WKDY,T1,0,trip-only:T2\nR1,WKDY,T2,1,\n"
     )
     with pytest.raises(ValueError, match="'trip-only:T2' is used in trips.txt"):
         _merged(_FEED["stop_times"], trips=trips)
+
+
+# The "direct conflict" occupancy preset: a visit occupies only its scheduled minute(s).
+_DIRECT = {"THROUGH_DWELL_MINUTES": 1, "PRE_DEPARTURE_MINUTES": 0, "POST_ARRIVAL_MINUTES": 0}
+
+
+def test_scheduled_only_ignores_block_id_and_infers_nothing_between_trips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed = _feed(tmp_path)  # B1 runs T1 into the Hub at 07:10, then T2 out of it at 07:20
+    blocked = _timeline(_export(feed, tmp_path / "blocks", monkeypatch, **_DIRECT))
+    hub = blocked.set_index("Timestamp").loc["07:10":"07:20", "Status"]
+    assert list(hub) == ["ARRIVE"] + ["DWELL"] * 9 + ["DEPART"]  # block_id implies a layover
+
+    out = _export(feed, tmp_path / "scheduled", monkeypatch, TRIP_MODE="scheduled_only", **_DIRECT)
+    rows = _timeline(out)
+    assert set(rows["Block"]) == {"trip-only:T1", "trip-only:T2"}
+    at_hub = rows[rows["Stop ID"] == "S1"]
+    assert sorted(zip(at_hub["Timestamp"], at_hub["Trip ID"], at_hub["Status"])) == [
+        ("07:10", "T1", "ARRIVE"),
+        ("07:20", "T2", "DEPART"),
+    ]
+    inferred = {"LOADING", "DWELL", "LAYOVER", "LONG BREAK", "DEADHEAD"}
+    assert not rows["Status"].isin(inferred).any()
+    assumptions = (out / mod.ASSUMPTIONS_FILE).read_text(encoding="utf-8")
+    assert "TRIP_MODE=scheduled_only" in assumptions
+    assert "TRIP_ONLY_TRIPS=2 trip(s) were analyzed one at a time" in assumptions
+    snapshot = _json(out / mod.SCHEDULE_SNAPSHOT_FILE)
+    assert (snapshot["trip_mode"], snapshot["trip_only_trips"]) == ("scheduled_only", ["T1", "T2"])
+
+
+def test_scheduled_only_accepts_block_ids_that_would_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A draft block_id puts T2 (from 07:05) on B1 while T1 is still running (to 07:10).
+    stop_times = _FEED["stop_times"].replace(
+        "T2,07:20:00,07:20:00,S1,1", "T2,07:05:00,07:05:00,S1,1"
+    )
+    feed = _feed(tmp_path, stop_times=stop_times)
+    with pytest.raises(ValueError, match="Overlapping trips in block B1"):
+        _export(feed, tmp_path / "blocks", monkeypatch)
+    out = _export(feed, tmp_path / "scheduled", monkeypatch, TRIP_MODE="scheduled_only")
+    assert set(_timeline(out)["Block"]) == {"trip-only:T1", "trip-only:T2"}
+
+
+@pytest.mark.parametrize("value", [True, "trip_only", ""])
+def test_trip_mode_must_be_a_known_mode(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    monkeypatch.setattr(mod, "TRIP_MODE", value)
+    with pytest.raises(ValueError, match="TRIP_MODE must be one of blocks, missing_blocks"):
+        mod.validate_configuration()
 
 
 def test_first_stop_hold_occupies_the_bay_and_reports_the_scheduled_departure(

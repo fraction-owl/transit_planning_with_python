@@ -15,8 +15,9 @@ Inputs
   run. Frequency-based trips (frequencies.txt) in the selection stop the export.
 - A route without a route_short_name is named by its route_long_name, then route_id; a
   stop without a stop_name by its stop_id. Untimed intermediate stops and trips without
-  a block_id stop the export unless ``INTERPOLATE_UNTIMED_STOPS`` /
-  ``TRIP_ONLY_WITHOUT_BLOCK_ID`` allow them; the assumptions file then records them.
+  a block_id stop the export unless ``INTERPOLATE_UNTIMED_STOPS`` / ``TRIP_MODE`` allow
+  them; the assumptions file then records them. ``TRIP_MODE = "scheduled_only"``
+  ignores block_id and checks each trip's scheduled visits alone.
 
 Occupancy assumptions
 ---------------------
@@ -142,14 +143,26 @@ STOP_CODE_FILTER: list[str] = []
 # uses it for both, also flagged. A trip's first and last stops must be timed.
 INTERPOLATE_UNTIMED_STOPS: bool = False
 
-# Trips without a block_id. The block says which trips one vehicle runs in turn;
-# without it, how that bus spends the time between trips is unknown. False: the
-# export stops and names the trips. True ("trip-only" mode): each such trip is
-# analyzed on its own as block "trip-only:<trip_id>" -- its stop visits and the
-# loading/arrival buffers around it count toward bay occupancy, but any layover
-# before or after it is not modeled. The assumptions file records the trips, and
-# the bay-change sweep refuses such runs because it needs complete blocks.
-TRIP_ONLY_WITHOUT_BLOCK_ID: bool = False
+# How trips are grouped into vehicles. The block_id says which trips one vehicle
+# runs in turn; without it, how that bus spends the time between trips is unknown.
+#   "blocks" ........... use block_id; a selected trip without one stops the export
+#                        and is named. For normal operational analysis.
+#   "missing_blocks" ... use block_id where it is given; a trip without one is
+#                        analyzed on its own ("trip-only" mode, below).
+#   "scheduled_only" ... ignore block_id and analyze every trip on its own, e.g. a
+#                        draft timetable that operations has not blocked yet, or
+#                        one whose block_ids are not trusted.
+# A trip analyzed on its own becomes block "trip-only:<trip_id>": its stop visits
+# and the loading/arrival buffers around it count toward bay occupancy, but any
+# layover before or after it is not modeled, so no trip is placed in an overflow
+# or layover space. With "scheduled_only" and the "direct conflict" occupancy
+# preset, a bus occupies a stop only in the minutes its GTFS times give, so a
+# conflict is two scheduled visits to one stop in the same minute -- a schedule
+# check, not a capacity analysis. The assumptions file records the trips, and the
+# bay-change sweep refuses such runs because it needs complete blocks. Each trip
+# is its own block, so on a large feed set WRITE_PER_BLOCK_FILES = False and use
+# the combined CSV.
+TRIP_MODE: str = "blocks"
 
 WRITE_PER_BLOCK_FILES = True
 # Also write one workbook per route and direction (route_<route>_dir_<direction>.xlsx)
@@ -199,8 +212,9 @@ LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 REQUIRED_GTFS_FILES: tuple[str, ...] = ("trips.txt", "stop_times.txt", "stops.txt", "routes.txt")
 OPTIONAL_GTFS_FILES: tuple[str, ...] = ("calendar.txt", "calendar_dates.txt", "frequencies.txt")
 
-# Block ID given to each trip analyzed in trip-only mode (TRIP_ONLY_WITHOUT_BLOCK_ID).
+# Block ID given to each trip analyzed on its own (see TRIP_MODE).
 TRIP_ONLY_BLOCK_PREFIX = "trip-only:"
+TRIP_MODES: tuple[str, ...] = ("blocks", "missing_blocks", "scheduled_only")
 
 # Columns of the route/direction workbooks (WRITE_ROUTE_DIRECTION_FILES).
 ROUTE_DIRECTION_COLUMNS: tuple[str, ...] = (
@@ -266,9 +280,10 @@ def validate_configuration() -> None:
     stops = [str(stop) for cluster in BUS_STOP_CLUSTERS_STEP1 for stop in cluster["stops"]]
     if len(stops) != len(set(stops)):
         raise ValueError("A stop may belong to only one cluster.")
-    for name in ("INTERPOLATE_UNTIMED_STOPS", "TRIP_ONLY_WITHOUT_BLOCK_ID"):
-        if not isinstance(globals()[name], bool):
-            raise ValueError(f"{name} must be True or False.")
+    if not isinstance(INTERPOLATE_UNTIMED_STOPS, bool):
+        raise ValueError("INTERPOLATE_UNTIMED_STOPS must be True or False.")
+    if TRIP_MODE not in TRIP_MODES:
+        raise ValueError(f"TRIP_MODE must be one of {', '.join(TRIP_MODES)}; got {TRIP_MODE!r}.")
     for override in BAY_OVERRIDES:
         if ("route_id" in override) == ("route_short_name" in override):
             raise ValueError(
@@ -1157,14 +1172,19 @@ def label_unnamed_stops(stops_df: pd.DataFrame) -> tuple[pd.DataFrame, set[str]]
 def assign_trip_only_blocks(trips_df: pd.DataFrame) -> pd.DataFrame:
     """Mark trips without a block_id and give each its own block, ``trip-only:<trip_id>``.
 
-    Adds a boolean ``trip_only`` column. Whether such trips may be analyzed is
-    decided once the selection is known (see ``TRIP_ONLY_WITHOUT_BLOCK_ID``).
+    With ``TRIP_MODE = "scheduled_only"`` every trip is marked, its block_id
+    ignored. Adds a boolean ``trip_only`` column. Whether trips without a
+    block_id may be analyzed is decided once the selection is known (see
+    ``TRIP_MODE``).
 
     Raises:
         ValueError: If a real block_id equals one of the generated block IDs.
     """
     trips_df = trips_df.copy()
-    blockless = blank_text(trips_df["block_id"])
+    if TRIP_MODE == "scheduled_only":
+        blockless = pd.Series(True, index=trips_df.index)
+    else:
+        blockless = blank_text(trips_df["block_id"])
     generated = TRIP_ONLY_BLOCK_PREFIX + trips_df["trip_id"].astype(str)
     clash = generated[blockless].isin(set(trips_df.loc[~blockless, "block_id"].astype(str)))
     if clash.any():
@@ -1372,11 +1392,12 @@ def _merge_and_filter_data(
             _listed(unnamed_used),
         )
     blockless = sorted(merged_df.loc[merged_df["trip_only"], "trip_id"].astype(str).unique())
-    if blockless and not TRIP_ONLY_WITHOUT_BLOCK_ID:
+    if blockless and TRIP_MODE == "blocks":
         raise ValueError(
             f"{len(blockless)} selected trip(s) have no block_id ({_listed(blockless)}). Block "
             "analysis needs the trips each vehicle runs: fill in block_id, exclude these trips "
-            "with the filters, or set TRIP_ONLY_WITHOUT_BLOCK_ID = True to analyze each alone."
+            'with the filters, or set TRIP_MODE = "missing_blocks" to analyze each alone '
+            '(or "scheduled_only" to ignore block_id for every trip).'
         )
     if merged_df["stop_sequence"].isna().any():
         raise ValueError("Selected stop_times contain missing or invalid stop_sequence values.")
@@ -1460,6 +1481,7 @@ def run_step1_gtfs_to_blocks() -> None:
             "clusters": clusters,
             "trips": summaries,
             "service_ids": service_ids,
+            "trip_mode": TRIP_MODE,
             "trip_only_trips": trip_only,
             "estimated_stop_visits": len(estimated),
             "stops": label_unnamed_stops(data["stops"])[0][["stop_id", "stop_name"]].to_dict(
@@ -1539,7 +1561,7 @@ def disclosure_notes(trip_only: Sequence[str], estimated: pd.DataFrame) -> list[
     """State what this run estimated or could not know, for the assumptions file and log.
 
     Args:
-        trip_only: Trips analyzed without a block_id (trip-only mode).
+        trip_only: Trips analyzed on their own, block_id missing or ignored (``TRIP_MODE``).
         estimated: Selected stop visits whose times were interpolated.
     """
     notes = []
@@ -1549,7 +1571,13 @@ def disclosure_notes(trip_only: Sequence[str], estimated: pd.DataFrame) -> list[
             f"{estimated['trip_id'].nunique()} trip(s) have interpolated times; their rows "
             "are flagged in the timeline's Estimated Time column."
         )
-    if trip_only:
+    if trip_only and TRIP_MODE == "scheduled_only":
+        notes.append(
+            f"TRIP_ONLY_TRIPS={len(trip_only)} trip(s) were analyzed one at a time as blocks "
+            f"{TRIP_ONLY_BLOCK_PREFIX}<trip_id>, ignoring block_id (TRIP_MODE=scheduled_only): "
+            "between-trip layovers and vehicle continuity are not modeled or counted."
+        )
+    elif trip_only:
         notes.append(
             f"TRIP_ONLY_TRIPS={len(trip_only)} trip(s) without a block_id were analyzed one "
             f"at a time as blocks {TRIP_ONLY_BLOCK_PREFIX}<trip_id>: their between-trip "
@@ -1571,7 +1599,7 @@ def assumptions_text(service_ids: Optional[Sequence[str]] = None, notes: Sequenc
         f"IN_BAY_LAYOVER_MAX_MINUTES={IN_BAY_LAYOVER_MAX_MINUTES}",
         f"LAYOVER_THRESHOLD={LAYOVER_THRESHOLD}",
         f"INTERPOLATE_UNTIMED_STOPS={INTERPOLATE_UNTIMED_STOPS}",
-        f"TRIP_ONLY_WITHOUT_BLOCK_ID={TRIP_ONLY_WITHOUT_BLOCK_ID}",
+        f"TRIP_MODE={TRIP_MODE}",
         f"BAY_OVERRIDES={BAY_OVERRIDES}",
         f"ROUTE_SHORTNAME_FILTER={ROUTE_SHORTNAME_FILTER}",
         f"STOP_ID_FILTER={STOP_ID_FILTER}",
