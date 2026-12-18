@@ -1,0 +1,6 @@
+STOP_ID,SHELTER_STATUS,BENCH_STATUS,TRASHCAN_STATUS,FLAG_SHELTER,FLAG_BENCH,FLAG_TRASHCAN,REVIEW_SHELTER,REVIEW_BENCH,REVIEW_TRASHCAN,NEEDS_IMPROVEMENT,NEEDS_REVIEW
+1257,present,present,absent,False,False,False,False,False,False,False,False
+2169,absent,absent,present,False,False,False,False,False,False,False,False
+9839,unknown,nearby,absent,False,False,False,False,False,False,False,False
+8434,nearby,present,unknown,False,False,False,False,False,False,False,False
+5572,absent,absent,nearby,False,True,False,False,False,True,True,True
