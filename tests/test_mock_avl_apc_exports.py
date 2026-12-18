@@ -9,6 +9,7 @@ tests/fixtures/gtfs/mock_gtfs_dc.zip: one row per observed weekday trip, in the
 from __future__ import annotations
 
 import datetime as dt
+import io
 import re
 import zipfile
 from pathlib import Path
@@ -70,10 +71,19 @@ def visits(runs: pd.DataFrame) -> pd.DataFrame:
 
 
 def test_fixture_matches_the_generator_output() -> None:
-    assert EXPORT.read_bytes() == gen.workbook_bytes(gen.build_rows()), (
-        "Regenerate with dev_tools/generate_mock_avl_apc_exports.py and copy the "
-        "workbook to tests/fixtures/avl_apc_exports/."
-    )
+    # Compares cell values, as test_mock_ntd_dc.py does, not bytes: openpyxl writes the
+    # XML with lxml when it is installed and with the standard library otherwise, so the
+    # bytes differ between environments. If this fails, regenerate with
+    # dev_tools/generate_mock_avl_apc_exports.py and copy the workbook to
+    # tests/fixtures/avl_apc_exports/.
+    generated = gen.workbook_bytes(gen.build_rows())
+    actual = pd.read_excel(io.BytesIO(generated), sheet_name=gen.SHEET_NAME)
+    pd.testing.assert_frame_equal(actual, pd.read_excel(EXPORT, sheet_name=gen.SHEET_NAME))
+
+
+def test_workbook_bytes_are_reproducible() -> None:
+    rows = gen.build_rows()
+    assert gen.workbook_bytes(rows) == gen.workbook_bytes(rows)
 
 
 def test_layout_follows_the_vendor_export(export: pd.DataFrame) -> None:
