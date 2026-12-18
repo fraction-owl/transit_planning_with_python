@@ -92,6 +92,10 @@ def test_no_conflict_when_different_minute_or_bay() -> None:
         (data["stop_times"]["trip_id"] == "B")
         & (data["stop_times"]["stop_sequence"] == "1"), "departure_time"
     ] = "08:31:00"
+    data["stop_times"].loc[
+        (data["stop_times"]["trip_id"] == "B")
+        & (data["stop_times"]["stop_sequence"] == "1"), "arrival_time"
+    ] = "08:31:00"
     assert checker.detect_conflicts(checker.stop_visit_events(data, ["WK"])[0], "date").empty
 
 
@@ -191,7 +195,7 @@ def test_one_trip_never_conflicts_with_itself() -> None:
         _stop_time("A", 1, "BAY", "08:30:00", "08:30:00"),
     ])
     events, skipped = checker.stop_visit_events(data, ["WK"])
-    assert len(events) == 2
+    assert len(events) == 1
     assert skipped == 0
     assert checker.detect_conflicts(events, "date").empty
 
