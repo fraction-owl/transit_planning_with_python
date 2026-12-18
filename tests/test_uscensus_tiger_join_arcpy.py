@@ -1,8 +1,8 @@
-"""Tests for the pandas (CSV) stage of scripts/national_data_tools/uscensus_tiger_join_arcpy.py.
+"""Tests for scripts/national_data_tools/uscensus_tiger_join_arcpy.py.
 
 ArcPy is unavailable outside ArcGIS Pro, so a minimal stand-in module is installed
-for the import. Only the pandas-level CSV stage and main()'s exit codes are
-exercised; no geoprocessing function is called.
+for the import. Tests exercise the CSV stage, exit codes and layer selection
+with simulated geoprocessing calls. One additional test requires ArcGIS Pro.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import importlib
 import logging
 import sys
 import types
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -291,3 +292,63 @@ def test_block_group_download_missing_part_of_a_tract_warns(
         mod.build_joined_table_from_folder(tmp_path, county_fips_filter=["11001"])
     assert "INCOME_FILES: 1 tract(s) (e.g. 11001000100)" in caplog.text
     assert "110010001001" in caplog.text and "300 residents" in caplog.text
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_prefilter_layers_before_arcgis_merge(
+    mod: Any, monkeypatch: pytest.MonkeyPatch, matched: bool
+) -> None:
+    layers: dict[str, str] = {}
+    deleted = []
+
+    def make_layer(path: str, name: str, query: str) -> None:
+        assert "STATEFP20 = '01' AND COUNTYFP20 IN ('001','003')" in query
+        assert "STATEFP20 = '51' AND COUNTYFP20 IN ('059')" in query
+        layers[name] = path
+
+    def merge(names: list[str]) -> str:
+        assert not deleted
+        assert [layers[n] for n in names] == ["va.shp"]
+        return "merged"
+
+    mod.arcpy.ListFields = lambda _: [
+        types.SimpleNamespace(name=n) for n in ("STATEFP20", "COUNTYFP20")
+    ]
+    mod.arcpy.AddFieldDelimiters = lambda _, name: name
+    mod.arcpy.management = types.SimpleNamespace(
+        MakeFeatureLayer=make_layer,
+        GetCount=lambda name: types.SimpleNamespace(
+            getOutput=lambda _: "1" if matched and layers[name] == "va.shp" else "0"
+        ),
+        Delete=deleted.append,
+    )
+    monkeypatch.setattr(mod, "merge_shapefiles", merge)
+    paths = ["dc.shp", "va.shp"]
+    codes = ["01001", "01003", "51059"]
+    if matched:
+        assert mod.merge_county_blocks(paths, codes) == "merged"
+    else:
+        with pytest.raises(ValueError, match="No TIGER blocks"):
+            mod.merge_county_blocks(paths, codes)
+    assert deleted == list(layers)
+    assert list(layers.values()) == paths
+
+
+def test_native_tiger_county_selection(tmp_path: Path) -> None:
+    """Check actual definition queries and Merge against the repository fixtures."""
+    arcpy = pytest.importorskip("arcpy", reason="Requires ArcGIS Pro")
+    job = importlib.import_module(MODULE)
+    paths = []
+    for state in ("11", "24"):
+        stem = f"tl_2025_{state}_tabblock20_sample"
+        with zipfile.ZipFile(Path("tests/fixtures") / f"{stem}.zip") as archive:
+            archive.extractall(tmp_path)
+        paths.append(str(tmp_path / f"{stem}.shp"))
+    with arcpy.EnvManager(overwriteOutput=True, extent=None):
+        merged = job.merge_county_blocks(paths, ["11001"])
+        try:
+            with arcpy.da.SearchCursor(merged, ["GEOID20"]) as cursor:
+                codes = [str(row[0])[:5] for row in cursor]
+            assert codes == ["11001"] * 14
+        finally:
+            arcpy.management.Delete(merged)

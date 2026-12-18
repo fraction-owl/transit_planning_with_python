@@ -1,6 +1,6 @@
 # Planning batch runner
 
-`run_planning_tools.py` sits at the repository root, beside the `scripts` and `sample_data` folders. `planning_settings_example/` shows the settings files that `--init` writes. `--init` creates your own copy in `planning_settings/`. That includes `county_fips.txt`, the county list for the `uscensus_*` Census scripts, which the runner itself never reads. Git ignores `planning_settings/`, any other `planning_settings*` folder and `planning_runs/`, so local paths, results and agency-specific edits stay out of commits.
+`run_planning_tools.py` sits at the repository root, beside the `scripts` and `sample_data` folders. `planning_settings_example/` shows the settings files that `--init` writes. `--init` creates your own copy in `planning_settings/`. That includes the county list for [raw Census preparation](#prepare-census-data-for-coverage). Git ignores `planning_settings/`, any other `planning_settings*` folder and `planning_runs/`, so local paths, results and agency-specific edits stay out of commits.
 
 ## First run
 
@@ -112,9 +112,66 @@ Review the following files in the run's `clever` directory before interpreting O
 - `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. Conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
 - `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.
 
+## Prepare Census data for coverage
+
+Choose one input method in `input_paths.txt`. Both require the current GTFS feed.
+
+- For a prepared layer, set `demographics` to a compatible polygon shapefile with its SHX, DBF and PRJ files. Leave both raw paths blank. The runner uses the layer's existing geographic scope and ignores `county_fips.txt`.
+- For raw downloads, leave `demographics` blank and supply both directories. If the settings and Census directories are siblings, use the following entries.
+
+```ini
+demographics = ""
+census_csv = ../Census/census_csv
+census_shp = ../Census/census_shp
+```
+
+The runner searches nested directories for Census tables (CSV, CSV.GZ or ZIP) and extracted TIGER blocks named `tl_*_*_tabblock20.shp`. Include each state once, with its sidecars. A ZIP may stay beside its extracted copy. ArcPy requires block-level P1. GeoPandas uses TIGER POP20. Supply block-level H9 for household counts. Without it GeoPandas uses housing units, including vacant units. Review optional table warnings before interpreting the results.
+
+Edit `county_fips.txt` in your settings directory. Enter one five-digit county or independent city code per line. Preserve leading zeros. The runner reads the first word, ignores names and comments, and removes duplicates. All example entries are commented out. For example, these two entries include Fairfax County and the independent City of Fairfax.
+
+```text
+51059 Fairfax County
+51600 Fairfax city
+```
+
+A missing or empty list blocks raw coverage by default. For an intentional all-county run, leave the list empty and set `allow_unfiltered_census = true` in `run_settings.txt`. Active codes still apply. Malformed codes block preparation in either mode. Existing settings directories can add the new keys by hand. `--init` only creates missing files.
+
+```shell
+python run_planning_tools.py --only coverage --validate-only
+python run_planning_tools.py --only coverage
+```
+
+Validation checks paths, filenames, sidecars, code format and package availability. It does not open the Census tables or run a spatial join. Verify the listed counties in `run_summary.csv`. During execution the `census` step prepares `census/joined.shp` for `coverage` in the same run folder and GIS environment. ArcPy selects features on each source layer. GeoPandas reads one layer at a time and retains matching rows before combining them. Review `census/console.log` for retained counts. Zero matching blocks fail preparation. Before coverage, the runner checks the completed layer against every selected county. Other eligible reports can run independently.
+
+### Retry coverage after a completed join
+
+Keep `joined.shp` and its sidecars together. You can rerun only coverage without editing the raw paths or rebuilding the layer. Replace `run_example` with the previous run folder. These command paths resolve from the repository root.
+
+```shell
+python run_planning_tools.py --coverage-log planning_runs/run_example
+python run_planning_tools.py --resume-coverage planning_runs/run_example/census/joined.shp --validate-only
+python run_planning_tools.py --resume-coverage planning_runs/run_example/census/joined.shp
+```
+
+For a pasted notebook cell, set `RESUME_COVERAGE` near the top of the runner to the joined shapefile path. Leave `ONLY_JOBS` blank or set it to `coverage`. Clear `RESUME_COVERAGE` after the retry. To read a prior log without running a report, call `show_coverage_log(Path("planning_runs/run_example"))` in a subsequent cell. Failed Census and coverage jobs show the last 40 log lines in the notebook.
+
+A retry uses the current GTFS and coverage settings and writes a fresh run folder. It checks the saved block geography and the population field for the selected GIS backend. Use the same backend that produced the layer. The saved counties must match the active list exactly. If you explicitly allow an empty list, the runner reports the counties found and cannot check for omitted counties. Rebuild after changing data vintages or geographic scope. To adopt a layer permanently as an ordinary prepared input, set `demographics` and clear the raw paths.
+
+ArcPy uses a private temporary file geodatabase for the working copy and projections. Before calculating areas, it verifies the copy's location, record count and fields. If the copy remains unreadable or incomplete after brief retries, it attempts a separate export. If both attempts fail, check the coverage log for both errors. The original layer remains unchanged. Temporary files are removed at the end of the run when ArcGIS releases its locks.
+
+### Check whether Dissolve lost any coverage
+
+ArcPy screens buffers with WITHIN. A buffer can span two pieces of a dissolved area or lie along a slightly shifted boundary. The screen alone does not measure missing area. The tool subtracts all dissolved features from each flagged buffer and saves a CSV in the report folder for each attempt with flagged buffers.
+
+- `COVERED` means no measurable area remains.
+- `WITHIN_TOLERANCE` means the uncovered area fits both bounds. It cannot exceed the buffer perimeter times the dataset XY tolerance or 0.001 percent of the original buffer area. This is a numerical allowance for this check.
+- `LOSS` means the uncovered area exceeds at least one bound. When Pairwise Dissolve and overwriting are available, the script makes one new dissolve from the original buffers and checks it again. If verification still fails, the analysis stops before clipping or estimating demographics.
+
+Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. Each row shows a buffer identifier, stop ID when available, original and uncovered square metres, uncovered percentage and the allowed area. Overlapping buffers can share the same uncovered area. Summing the rows would double count those gaps. A passing retry uses the recalculated service area. The original audit stays available.
+
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer adds coverage. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
 
 | Profile | Jobs | Main output or assumption |
 | --- | --- | --- |
@@ -124,7 +181,7 @@ Choose comma-separated profiles in `run_settings.txt`. The default `auto` select
 | operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, and an agency target comparison |
 | ridership | ridership | TIDES ridership and load summaries where counts are available |
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
-| coverage | coverage | Network coverage using quarter-mile stop buffers and a compatible Census polygon shapefile |
+| coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
 | changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
 
 The runner dispatches only these 11 jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
@@ -138,7 +195,7 @@ The runner dispatches only these 11 jobs. It never discovers and executes arbitr
 - **Internal operating work.** List internal routes in `non_revenue_routes.txt` and repeat only the routes to retain in hours in `operating_non_revenue_routes.txt`. These must occupy isolated, continuous blocks. Inspect `hours/operating_non_revenue_by_date.csv` for recorded movements. These durations do not establish pay.
 - **TODS.** Supply a matching TODS 2.1 movement supplement folder or ZIP. Only use `tods_movements_complete = true` when every pull-out, pull-in and deadhead is present. Shared block IDs alone cannot prove completeness. Without confirmation, total vehicle and non-revenue hours stay blank. A configured invalid supplement blocks hours instead of falling back silently.
 - **OTP.** The 85% target is a performance benchmark. The child script retains its default scoring window and timepoint rules. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
-- **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Use a compatible unzipped demographics shapefile with SHX, DBF and PRJ files. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.
+- **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Configure [Census inputs](#prepare-census-data-for-coverage) for coverage. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.
 
 ## How route lists reach each report
 

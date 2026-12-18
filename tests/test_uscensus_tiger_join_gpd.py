@@ -2108,3 +2108,22 @@ def test_parse_args_accepts_fips_file() -> None:
     args = mod.parse_args(["--fips-file", "county_fips.txt"])
     assert args.fips_file == "county_fips.txt"
     assert mod.parse_args([]).fips_file == mod.FIPS_FILE
+
+
+def test_filter_each_tiger_layer_before_concat(
+    tiger_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = mod.discover_tiger_datasets(tiger_dir, "tl_*_*_*.shp")
+    concat = pd.concat
+    calls = []
+
+    def record(frames: Any, **kwargs: Any) -> Any:
+        calls.append([set(frame["FIPS"]) for frame in frames])
+        return concat(frames, **kwargs)
+
+    monkeypatch.setattr(mod.pd, "concat", record)
+    result = mod.merge_shapefiles(paths, fips_values=["11001"])
+    assert calls == [[{"11001"}]]
+    assert len(result) == EXPECTED_COUNTS[0]
+    with pytest.raises(ValueError, match="No TIGER blocks"):
+        mod.merge_shapefiles(paths, fips_values=["99999"])
