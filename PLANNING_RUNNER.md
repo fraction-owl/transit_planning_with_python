@@ -10,7 +10,7 @@ From the repository root, try the non-GIS reports on the repository's Mock DC Tr
 python run_planning_tools.py --sample
 ```
 
-For agency data, set `gtfs` in `planning_settings/input_paths.txt` to a ZIP or an extracted feed folder. Use plain paths, including UNC paths. Relative data paths resolve from the settings directory. Optional paths can stay blank. Use the Python environment that normally runs the repository scripts.
+For agency data, set `gtfs` in `planning_settings/input_paths.txt` to a ZIP or an extracted feed folder. Use plain paths, including UNC paths. Relative data paths resolve from the settings directory. Optional paths can stay blank. The file groups paths by data source. Where a group takes a prepared input or raw source files, fill in one and leave the other blank. Keys can appear in any order, so settings files from earlier versions still work. Use the Python environment that normally runs the repository scripts.
 
 ```shell
 python run_planning_tools.py --init

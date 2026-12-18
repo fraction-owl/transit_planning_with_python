@@ -74,22 +74,23 @@ DEFAULTS = {
         "long_spacing_ft": "1500",
         "coverage_miles": "0.25",
     },
+    # Key order sets the grouping in input_paths.txt. INPUT_GROUPS heads each group.
     "input_paths": {
         "gtfs": "",
         "gtfs_current": "",
         "gtfs_historical": "",
         "gtfs_expected_periods": "",
+        "proposed_gtfs": "",
         "tods": "",
-        "clever_folder": "",
-        "clever_crosswalk": "",
         "stop_visits": "",
         "trips_performed": "",
-        "proposed_gtfs": "",
+        "clever_folder": "",
+        "clever_crosswalk": "",
         "demographics": "",
-        "stop_amenities": "",
-        "stop_ridership": "",
         "census_csv": "",
         "census_shp": "",
+        "stop_amenities": "",
+        "stop_ridership": "",
         "output_dir": "",
         "python_exe": "",
         "gis_python_exe": "",
@@ -181,19 +182,9 @@ COUNTY_FIPS = """# County FIPS list for the Census scripts in scripts/national_d
 # 51685  Manassas Park city
 """
 GUIDE = {
-    "input_paths": """# GTFS and TODS accept a folder or ZIP. TIDES accepts CSV or Parquet files.
-# Choose gtfs (legacy) or gtfs_current. Only gtfs_current accepts a one-feed parent folder.
-# gtfs_historical is a folder of prior feeds. gtfs_expected_periods is an optional CSV.
-# Keep the current feed outside the historical folder. The archive job checks both.
-# For raw CLEVER exports use clever_folder and leave both TIDES paths blank.
-# clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
+    "input_paths": """\
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
-# Coverage accepts a joined demographics shapefile OR both raw Census folders.
-# For raw data, set census_csv and census_shp and edit county_fips.txt.
-# python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
-# stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
-# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
-# in stop_improvement_standards.txt, such as average_weekday_boardings.
+# A group marked "prepared OR raw" takes either option. Fill in one and leave the other blank.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
 # qa, scheduled, operations, ridership, spatial, coverage, changes, history, facilities
@@ -212,6 +203,52 @@ GUIDE = {
 # route_key = auto, route_id or route_short_name sets how route lists are read.
 """,
     "service_standards": "# Short and long spacing are separate tests. OTP is a percent.\n",
+}
+# Comments written above input_paths keys. Keep them in DEFAULTS key order.
+INPUT_GROUPS = {
+    "gtfs": """
+# --- GTFS ---
+# GTFS accepts a folder or ZIP.
+# Choose gtfs (legacy) or gtfs_current. Only gtfs_current accepts a one-feed parent folder.
+""",
+    "gtfs_historical": """\
+# gtfs_historical is a folder of prior feeds. gtfs_expected_periods is an optional CSV.
+# Keep the current feed outside the historical folder. The archive job checks both.
+""",
+    "proposed_gtfs": """\
+# proposed_gtfs is an optional proposed feed for the changes profile.
+""",
+    "tods": """
+# --- TODS ---
+# TODS accepts a folder or ZIP.
+""",
+    "stop_visits": """
+# --- Operations: prepared TIDES OR raw CLEVER exports ---
+# Prepared: TIDES accepts CSV or Parquet files.
+""",
+    "clever_folder": """\
+# Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.
+# clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
+""",
+    "demographics": """
+# --- Coverage: prepared demographics OR raw Census ---
+# Prepared: a joined demographics shapefile.
+""",
+    "census_csv": """\
+# Raw: set census_csv and census_shp and edit county_fips.txt.
+""",
+    "stop_amenities": """
+# --- Facilities ---
+# stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
+""",
+    "stop_ridership": """\
+# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
+# in stop_improvement_standards.txt, such as average_weekday_boardings.
+""",
+    "output_dir": """
+# --- Output and Python ---
+# python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
+""",
 }
 
 
@@ -321,8 +358,10 @@ def templates(folder: Path, sample: bool = False) -> None:
                 stop_visits="../sample_data/tides/stop_visits.csv",
                 trips_performed="../sample_data/tides/trips_performed.csv",
             )
+        notes = INPUT_GROUPS if name == "input_paths" else {}
         files[name] = GUIDE[name] + "".join(
-            f'{k} = ""\n' if k.startswith(("clever_", "census_")) and not v else f"{k} = {v}\n"
+            notes.get(k, "")
+            + (f'{k} = ""\n' if k.startswith(("clever_", "census_")) and not v else f"{k} = {v}\n")
             for k, v in settings.items()
         )
     for name in LISTS:

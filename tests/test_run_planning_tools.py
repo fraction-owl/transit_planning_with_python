@@ -283,6 +283,14 @@ def test_example_settings_match_init(tmp_path: Path) -> None:
         )
 
 
+def test_input_groups_name_input_paths(tmp_path: Path) -> None:
+    assert runner.INPUT_GROUPS.keys() <= runner.DEFAULTS["input_paths"].keys()
+    runner.templates(tmp_path)
+    text = (tmp_path / "input_paths.txt").read_text(encoding="utf-8")
+    for key, note in runner.INPUT_GROUPS.items():
+        assert note + f"{key} = " in text
+
+
 def test_settings_without_route_key_use_auto(tmp_path: Path) -> None:
     config(tmp_path)
     path = tmp_path / "agency_settings.txt"

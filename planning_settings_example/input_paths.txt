@@ -1,31 +1,47 @@
-# GTFS and TODS accept a folder or ZIP. TIDES accepts CSV or Parquet files.
-# Choose gtfs (legacy) or gtfs_current. Only gtfs_current accepts a one-feed parent folder.
-# gtfs_historical is a folder of prior feeds. gtfs_expected_periods is an optional CSV.
-# Keep the current feed outside the historical folder. The archive job checks both.
-# For raw CLEVER exports use clever_folder and leave both TIDES paths blank.
-# clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
 # Paths are relative to this settings directory unless absolute. Leave optional paths blank.
-# Coverage accepts a joined demographics shapefile OR both raw Census folders.
-# For raw data, set census_csv and census_shp and edit county_fips.txt.
-# python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
-# stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
-# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
-# in stop_improvement_standards.txt, such as average_weekday_boardings.
+# A group marked "prepared OR raw" takes either option. Fill in one and leave the other blank.
+
+# --- GTFS ---
+# GTFS accepts a folder or ZIP.
+# Choose gtfs (legacy) or gtfs_current. Only gtfs_current accepts a one-feed parent folder.
 gtfs = 
 gtfs_current = 
+# gtfs_historical is a folder of prior feeds. gtfs_expected_periods is an optional CSV.
+# Keep the current feed outside the historical folder. The archive job checks both.
 gtfs_historical = 
 gtfs_expected_periods = 
+# proposed_gtfs is an optional proposed feed for the changes profile.
+proposed_gtfs = 
+
+# --- TODS ---
+# TODS accepts a folder or ZIP.
 tods = 
-clever_folder = ""
-clever_crosswalk = ""
+
+# --- Operations: prepared TIDES OR raw CLEVER exports ---
+# Prepared: TIDES accepts CSV or Parquet files.
 stop_visits = 
 trips_performed = 
-proposed_gtfs = 
+# Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.
+# clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
+clever_folder = ""
+clever_crosswalk = ""
+
+# --- Coverage: prepared demographics OR raw Census ---
+# Prepared: a joined demographics shapefile.
 demographics = 
-stop_amenities = 
-stop_ridership = 
+# Raw: set census_csv and census_shp and edit county_fips.txt.
 census_csv = ""
 census_shp = ""
+
+# --- Facilities ---
+# stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).
+stop_amenities = 
+# stop_ridership is a CSV with a stop_key column and a column named for ridership_metric
+# in stop_improvement_standards.txt, such as average_weekday_boardings.
+stop_ridership = 
+
+# --- Output and Python ---
+# python_exe defaults to this interpreter. gis_python_exe defaults to python_exe.
 output_dir = 
 python_exe = 
 gis_python_exe = 
