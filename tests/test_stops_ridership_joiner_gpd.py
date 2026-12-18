@@ -1263,3 +1263,117 @@ def test_main_period_comparison_writes_changes(tmp_path: Path, split: bool) -> N
         assert table.loc["1001", "boardings_pct_change"] == pytest.approx(50.0)
         assert table.loc["2002", "boardings_pct_change"] == pytest.approx(-50.0)
         assert pd.isna(table.loc["2002", "alightings_pct_change"])
+
+
+# ---------------------------------------------------------------------------
+# Ridership sources (RIDERSHIP_SOURCE)
+# ---------------------------------------------------------------------------
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_route_and_stop_export_renamed_to_output_fields(tmp_path: Path) -> None:
+    excel = _write_excel(
+        tmp_path / "RIDERSHIP_BY_ROUTE_AND_STOP.xlsx",
+        {
+            "TIME_PERIOD": ["AM PEAK", "MIDDAY", "AM PEAK"],
+            "ROUTE_NAME": [101, 101, 101],
+            "STOP": ["Oak", "Oak", "Elm"],
+            "STOP_ID": [1001, 1001, 1002],
+            "BOARD_ALL": [2.5, 1.5, None],
+            "ALIGHT_ALL": [1.0, 0.5, 2.0],
+        },
+    )
+    with (
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SOURCE", "ridership_by_route_and_stop"),
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+    ):
+        rows, issues = target.read_and_filter_ridership()
+    per_stop = target.aggregate_excel_per_stop(rows).set_index("STOP_ID")
+
+    assert per_stop.loc["1001", "XBOARDINGS"] == pytest.approx(4.0)
+    assert per_stop.loc["1001", "TOTAL"] == pytest.approx(5.5)
+    # The blank cell is reported under its workbook column name.
+    assert issues[["field", "issue"]].to_numpy().tolist() == [["BOARD_ALL", "blank"]]
+
+
+def test_wrong_excel_layout_names_the_right_source(tmp_path: Path) -> None:
+    excel = _write_excel(
+        tmp_path / "r.xlsx",
+        {"ROUTE_NAME": ["1"], "STOP_ID": ["1001"], "BOARD_ALL": [1.0], "ALIGHT_ALL": [1.0]},
+    )
+    with (
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", excel),
+        pytest.raises(ValueError, match="RIDERSHIP_SOURCE = 'ridership_by_route_and_stop'"),
+    ):
+        target.read_and_filter_excel()
+
+
+def test_load_bus_stops_keys_on_stop_id_for_tides(tmp_path: Path) -> None:
+    _write_min_gtfs(tmp_path)
+    with (
+        patch("stops_ridership_joiner_gpd.BUS_STOPS_INPUT", tmp_path),
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SOURCE", "tides"),
+    ):
+        _stops, key = target.load_bus_stops()
+        coords = target.load_stop_coords(tmp_path)
+    assert key == "stop_id"
+    assert list(coords["stop_id"]) == ["A", "B"]
+
+
+def _patch_tides_main(out: Path, split: bool) -> list:
+    return [
+        patch("stops_ridership_joiner_gpd.BUS_STOPS_INPUT", FIXTURES / "mock_gtfs_dc.zip"),
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SOURCE", "tides"),
+        patch("stops_ridership_joiner_gpd.TIDES_STOP_VISITS_PATH", FIXTURES / "stop_visits.csv"),
+        patch(
+            "stops_ridership_joiner_gpd.TIDES_TRIPS_PERFORMED_PATH",
+            FIXTURES / "trips_performed.csv",
+        ),
+        patch("stops_ridership_joiner_gpd.POLYGON_LAYER", None),
+        patch("stops_ridership_joiner_gpd.OUTPUT_FOLDER", out),
+        patch("stops_ridership_joiner_gpd.SPLIT_BY_ROUTE", split),
+        patch("stops_ridership_joiner_gpd.DRAW_PLOTS", False),
+    ]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_main_runs_on_tides(tmp_path: Path, split: bool) -> None:
+    out = tmp_path / "out"
+    patches = _patch_tides_main(out, split)
+    for p in patches:
+        p.start()
+    try:
+        assert target.main() == 0
+    finally:
+        for p in patches:
+            p.stop()
+    (run_dir,) = out.glob("stops_ridership_*")
+    recon = pd.read_csv(run_dir / "ridership_reconciliation.csv").set_index("category")
+    assert recon.loc["matched_to_stops", "XBOARDINGS"] > 0
+    assert recon.loc["matched_to_stops", "XBOARDINGS"] == pytest.approx(
+        recon.loc["grand_total", "XBOARDINGS"]
+    )
+    assert not (run_dir / "ridership_value_issues.csv").exists()
+    if split:
+        assert (run_dir / "vector" / "bus_stops_matched_DC_R10.shp").exists()
+
+
+def test_main_rejects_tides_with_period_inputs(tmp_path: Path) -> None:
+    with (
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SOURCE", "tides"),
+        patch("stops_ridership_joiner_gpd.PERIOD_INPUTS", [("a", tmp_path, tmp_path)]),
+        pytest.raises(ValueError, match="PERIOD_INPUTS"),
+    ):
+        target.main()
+
+
+def test_main_returns_2_on_tides_placeholders(tmp_path: Path) -> None:
+    with (
+        patch("stops_ridership_joiner_gpd.RIDERSHIP_SOURCE", "tides"),
+        patch("stops_ridership_joiner_gpd.BUS_STOPS_INPUT", tmp_path),
+        patch("stops_ridership_joiner_gpd.EXCEL_FILE", tmp_path / "r.xlsx"),
+        patch("stops_ridership_joiner_gpd.OUTPUT_FOLDER", tmp_path / "out"),
+    ):
+        assert target.main() == 2
+    assert not (tmp_path / "out").exists()
