@@ -2023,6 +2023,55 @@ def test_skip_placeholder_output_passes_through_real_path() -> None:
     )
 
 
+def test_run_on_census_downloads_and_tiger_blocks(tmp_path: Path, tiger_dir: Path) -> None:
+    fixtures = FIXTURE_DIR / "census"
+    csv_dir = tmp_path / "tables"
+    csv_dir.mkdir()
+    for topic in ("B19001", "B08201", "B01001", "P9", "C16001", "S0801"):
+        (archive,) = fixtures.glob(f"*.{topic}_*.zip")
+        shutil.copy(archive, csv_dir)
+    jobs = []
+    for state in ("dc", "md", "va"):
+        wac = fixtures / f"{state}_wac_S000_JT00_2023.csv.gz"
+        shutil.copy(wac, csv_dir)
+        jobs.append(pd.read_csv(wac, dtype={"w_geocode": str}).set_index("w_geocode")["C000"])
+
+    out = tmp_path / "blocks.gpkg"
+    totals = tmp_path / "tracts.csv"
+    code = mod.run(
+        input_csv_dir=str(csv_dir),
+        input_shp_dir=str(tiger_dir),
+        final_joined_features=str(out),
+        tiger_input_glob="tl_*_*_*.shp",
+        fips_to_filter=[],
+        intermediate_combined_csv=str(totals),
+        intermediate_merged_shp="",
+    )
+    assert code == 0
+    blocks = gpd.read_file(out).set_index("GEOID20", verify_integrity=True)
+    assert len(blocks) == EXPECTED_TOTAL
+    assert {"low_income", "lo_veh_hh", "youth", "minority", "lep", "cmt_wrkrs"} <= set(blocks)
+    expected_jobs = pd.concat(jobs, verify_integrity=True)
+    assert len(expected_jobs) == 67
+    assert blocks.loc[expected_jobs.index, "tot_empl"].tolist() == expected_jobs.tolist()
+
+    # The sample contains only a few blocks per tract. Check that each count
+    # sums back to its input wherever the sample has weight to distribute it.
+    tracts = pd.read_csv(totals, dtype={"tract_fips": str}).set_index("tract_fips")
+    assert len(tracts) == 103
+    by_tract = blocks.groupby(blocks.index.str[:11]).sum(numeric_only=True)
+    assert set(by_tract.index) == set(tracts.index)
+    for source in tracts.columns:
+        weight, output = mod.TRACT_COUNT_DISAGG.get(
+            source, ("total_hh" if source in mod.HOUSEHOLD_UNIVERSE_COUNTS else "total_pop", source)
+        )
+        eligible = by_tract.index[by_tract[weight] > 0]
+        assert len(eligible) > 0
+        assert by_tract.loc[eligible, output].tolist() == pytest.approx(
+            tracts.loc[eligible, source].fillna(0).tolist()
+        ), source
+
+
 def test_run_proceeds_when_only_intermediates_are_placeholders(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
