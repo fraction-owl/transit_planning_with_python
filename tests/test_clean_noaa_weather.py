@@ -13,7 +13,7 @@ import pytest
 
 from scripts.national_data_tools import clean_noaa_weather as mod
 
-FIXTURE_CSV = Path("tests/fixtures/4331222_sample.csv")
+FIXTURE_CSV = Path("tests/fixtures/other_federal/4331222_sample.csv")
 
 
 # ---------------------------------------------------------------------------

@@ -282,6 +282,17 @@ transit_planning_with_python/
 │   │   │   ├── mock_ntd_dc.zip
 │   │   │   ├── ntd_monthly_config_example.txt
 │   │   │   └── ntd_monthly_multi_month.csv
+│   │   ├── other_federal/
+│   │   │   ├── 4331222_sample.csv
+│   │   │   ├── EDGE_GEOCODE_POSTSEC_1920_sample.zip
+│   │   │   ├── EDGE_GEOCODE_PRIVATESCH_1920_sample.zip
+│   │   │   ├── EDGE_GEOCODE_PUBLICSCH_1920_sample.zip
+│   │   │   ├── ELSI_csv_export_private_1920_sample.csv
+│   │   │   ├── ELSI_csv_export_public_1920_sample.csv
+│   │   │   ├── PET_PRI_GND_DCUS_NUS_W_Data_1__sample.csv
+│   │   │   ├── UNRATE_sample.csv
+│   │   │   ├── ccd_sch_052_1920_sample.zip
+│   │   │   └── effy2019_sample.csv
 │   │   ├── planning_settings/
 │   │   │   ├── county_fips.txt
 │   │   │   ├── county_fips_no_codes.txt
@@ -325,17 +336,7 @@ transit_planning_with_python/
 │   │   │   │   │   └── trips_supplement.txt
 │   │   │   │   └── README.md
 │   │   │   └── mock_tods_dc.zip
-│   │   ├── 4331222_sample.csv
-│   │   ├── EDGE_GEOCODE_POSTSEC_1920_sample.zip
-│   │   ├── EDGE_GEOCODE_PRIVATESCH_1920_sample.zip
-│   │   ├── EDGE_GEOCODE_PUBLICSCH_1920_sample.zip
-│   │   ├── ELSI_csv_export_private_1920_sample.csv
-│   │   ├── ELSI_csv_export_public_1920_sample.csv
-│   │   ├── PET_PRI_GND_DCUS_NUS_W_Data_1__sample.csv
-│   │   ├── UNRATE_sample.csv
 │   │   ├── capitalbikeshare_fixtures_24mo.zip
-│   │   ├── ccd_sch_052_1920_sample.zip
-│   │   ├── effy2019_sample.csv
 │   │   ├── express_origin_stops.txt
 │   │   ├── mock_cbd_dc.zip
 │   │   ├── output_road_shps_dc.zip

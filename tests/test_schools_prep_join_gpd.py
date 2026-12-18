@@ -1,6 +1,6 @@
 """Tests for scripts/national_data_tools/schools_prep_join_gpd.py.
 
-Fixtures (in ``tests/fixtures``) are small, ID-aligned samples of the 2019-20
+Fixtures (in ``tests/fixtures/other_federal``) are small, ID-aligned samples of the 2019-20
 NCES collections this script consumes:
 
     - ``EDGE_GEOCODE_PUBLICSCH_1920_sample.zip``   EDGE public-school points (5)
@@ -32,7 +32,7 @@ from shapely.geometry import Point
 
 from scripts.national_data_tools import schools_prep_join_gpd as mod
 
-FIXTURE_DIR = Path("tests/fixtures")
+FIXTURE_DIR = Path("tests/fixtures/other_federal")
 SCHOOL_FIXTURES = (
     "EDGE_GEOCODE_PUBLICSCH_1920_sample.zip",
     "EDGE_GEOCODE_PRIVATESCH_1920_sample.zip",

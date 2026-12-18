@@ -121,7 +121,7 @@ If you add or significantly modify a function in the `utils/` directory:
 
 - Write a **unit test** that exercises its normal behavior and at least one error condition.
 - Save new tests under `tests/` following the naming pattern `test_<module>.py`.
-- Save fixture files in the `tests/fixtures/` subfolder for their data: `gtfs/`, `tods/`, `tides/`, `ntd/`, `census/`, `avl_apc_exports/` (vendor AVL and APC exports) or `planning_settings/` (files in the format of `planning_settings_example/`).
+- Save fixture files in the `tests/fixtures/` subfolder for their data: `gtfs/`, `tods/`, `tides/`, `ntd/`, `census/`, `other_federal/` (other federal data, such as NCES school, EIA, FRED and NOAA samples), `avl_apc_exports/` (vendor AVL and APC exports) or `planning_settings/` (files in the format of `planning_settings_example/`).
 - Use small, synthetic input data—do **not** rely on external files or network access.
 - Tests should run quickly (<1 s each) and be deterministic.
 - These tests protect against silent failures caused by future changes to dependencies (e.g., pandas, geopandas).
