@@ -146,6 +146,10 @@ missing-attribute = "warn"
 missing-union-attribute = "warn"
 unresolved-global = "warn"
 
+[tool.coverage.report]
+# The folders under scripts/ have no __init__.py. Include untested scripts at 0%.
+include_namespace_packages = true
+
 # ================================================================
 # COMMIT MESSAGE LINTING
 # ================================================================

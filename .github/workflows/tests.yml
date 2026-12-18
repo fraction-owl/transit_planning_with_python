@@ -31,7 +31,7 @@ jobs:
           PYTHONPATH: "."
           MPLBACKEND: "Agg"
         run: |
-          pytest -q --cov=utils --cov-report=term-missing:skip-covered
+          pytest -q --cov=utils --cov=scripts --cov-report=term-missing:skip-covered
 
   # requirements.txt installs different numpy and scipy on Python 3.13 (see its
   # header). This job keeps those versions tested; `test` above stays on 3.12.
