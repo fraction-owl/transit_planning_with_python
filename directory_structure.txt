@@ -188,7 +188,8 @@ transit_planning_with_python/
 │   │   ├── school_coverage_by_route_arcpy.py
 │   │   ├── school_coverage_by_route_gpd.py
 │   │   ├── site_route_proximity_arcpy.py
-│   │   └── site_route_proximity_gpd.py
+│   │   ├── site_route_proximity_gpd.py
+│   │   └── title_vi_minority_classifier_gpd.py
 │   └── stop_analysis/
 │       ├── gtfs_linear_diff_gpd.py
 │       ├── gtfs_route_diff.py
@@ -447,6 +448,7 @@ transit_planning_with_python/
 │   ├── test_tides_qaqc.py
 │   ├── test_tides_to_parquet.py
 │   ├── test_time_helpers.py
+│   ├── test_title_vi_minority_classifier_gpd.py
 │   ├── test_tods_bus_example.py
 │   ├── test_trip_cut_savings.py
 │   ├── test_trip_runtime_diagnostics_from_avl.py
