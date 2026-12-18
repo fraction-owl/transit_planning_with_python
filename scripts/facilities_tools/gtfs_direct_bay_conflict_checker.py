@@ -443,6 +443,7 @@ def run() -> pd.DataFrame:
 
 
 def main() -> int:
+    """Run the configured check, returning 2 for placeholders and 1 for errors."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
     if GTFS_PATH.startswith("your_") or OUTPUT_FOLDER.startswith("your_"):
         logging.warning("Configure GTFS_PATH and OUTPUT_FOLDER before running.")
