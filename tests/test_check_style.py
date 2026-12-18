@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from dev_tools.check_style import (
+    check_imperial_units,
     check_notebook_guard,
     check_raw_string_paths,
     check_success_message,
@@ -146,3 +147,46 @@ def test_success_message_flags_missing_completion(call: str) -> None:
     violations = check_success_message(call + "\n")
     assert len(violations) == 1
     assert violations[0].check == "success_message"
+
+
+# =============================================================================
+# imperial_units
+# =============================================================================
+# An underscore is a word character in Python regular expressions. A leading
+# \b alone cannot match a unit suffix inside MAX_ACCESS_WALK_MILES.
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "MAX_ACCESS_WALK_MILES = 0.5",
+        "CONTEXT_MARGIN_FT = 200",
+        "BUFFER_MI = 0.25",
+        "BUFFER_FEET = 5",
+        "MILES_PER_KM = 0.621",
+        "MIN_WALK_MILES_MAX = 0.5",
+        "WALK_SPEED_MPH = 3.0",
+        "0.25 miles",
+        "reached on foot",
+        "METERS_PER_MILE = 1609.344",
+    ],
+)
+def test_imperial_units_recognizes_units_in_names_and_prose(reference: str) -> None:
+    assert check_imperial_units(f"DISTANCE_METERS = 100\n{reference}\n") == []
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    [
+        "",
+        "FOOTWAY = True",
+        "FOOTBALL = False",
+        "MILESTONE = 7",
+        "footwear and footnote",
+        "DISTANCE_KM = 0.25",
+    ],
+)
+def test_imperial_units_still_flags_metric_only_sources(unrelated: str) -> None:
+    violations = check_imperial_units(f"DISTANCE_METERS = 100\n{unrelated}\n")
+    assert len(violations) == 1
+    assert violations[0].check == "imperial_units"
