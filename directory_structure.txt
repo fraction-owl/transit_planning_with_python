@@ -19,6 +19,7 @@ transit_planning_with_python/
 │   ├── check_style.py
 │   ├── export_repo_file_tree.py
 │   ├── export_requirements.py
+│   ├── generate_mock_avl_apc_exports.py
 │   ├── generate_mock_bikeshare_trips.py
 │   ├── generate_mock_cbd.py
 │   ├── generate_mock_gtfs.py
@@ -36,6 +37,7 @@ transit_planning_with_python/
 │   ├── holidays.txt
 │   ├── input_paths.txt
 │   ├── non_revenue_routes.txt
+│   ├── operating_non_revenue_routes.txt
 │   ├── run_settings.txt
 │   ├── service_standards.txt
 │   ├── stop_improvement_standards.txt
@@ -206,49 +208,86 @@ transit_planning_with_python/
 │       └── stop_spacing_flagger_gpd.py
 ├── tests/
 │   ├── fixtures/
-│   │   ├── gtfs_basic/
-│   │   │   ├── agency.txt
-│   │   │   ├── calendar.txt
-│   │   │   ├── calendar_dates.txt
-│   │   │   ├── fare_attributes.txt
-│   │   │   ├── fare_rules.txt
-│   │   │   ├── feed_info.txt
-│   │   │   ├── frequencies.txt
-│   │   │   ├── routes.txt
-│   │   │   ├── shapes.txt
-│   │   │   ├── stop_times.txt
-│   │   │   ├── stops.txt
-│   │   │   ├── transfers.txt
-│   │   │   └── trips.txt
-│   │   ├── gtfs_holiday_negation/
-│   │   │   ├── agency.txt
-│   │   │   ├── calendar.txt
-│   │   │   ├── calendar_dates.txt
-│   │   │   ├── routes.txt
-│   │   │   ├── stop_times.txt
-│   │   │   ├── stops.txt
-│   │   │   └── trips.txt
-│   │   ├── gtfs_route_diff_replacement_day/
-│   │   │   ├── after/
+│   │   ├── avl_apc_exports/
+│   │   │   ├── CLEVER_Runtime_and_OTP_by_Month_sample.csv
+│   │   │   ├── mock_statistics_by_route_and_trip_dc.xlsx
+│   │   │   ├── ridership_by_route_and_stop.csv
+│   │   │   ├── statistics_by_route_and_trip.csv
+│   │   │   └── stop_usage_by_stop_id_sample.csv
+│   │   ├── census/
+│   │   │   ├── ACSDT5Y2024.B01001_2026-05-23T135534.zip
+│   │   │   ├── ACSDT5Y2024.B08201_2026-05-23T135430.zip
+│   │   │   ├── ACSDT5Y2024.B19001_2026-05-23T135307.zip
+│   │   │   ├── ACSDT5Y2024.C16001_2026-05-23T135348.zip
+│   │   │   ├── ACSST5Y2024.S0801_20260613T122436.zip
+│   │   │   ├── DECENNIALDHC2020.H1_2026-05-23T134937.zip
+│   │   │   ├── DECENNIALDHC2020.P9_2026-05-23T135214.zip
+│   │   │   ├── DECENNIALPL2020.P1_2026-05-23T133835.zip
+│   │   │   ├── dc_wac_S000_JT00_2023.csv.gz
+│   │   │   ├── md_wac_S000_JT00_2023.csv.gz
+│   │   │   ├── sample_block_geoids.csv
+│   │   │   ├── supplemental_jobs.csv
+│   │   │   ├── tl_2025_11_tabblock20_sample.zip
+│   │   │   ├── tl_2025_24_tabblock20_sample.zip
+│   │   │   ├── tl_2025_51_tabblock20_sample.zip
+│   │   │   └── va_wac_S000_JT00_2023.csv.gz
+│   │   ├── gtfs/
+│   │   │   ├── gtfs_basic/
+│   │   │   │   ├── agency.txt
+│   │   │   │   ├── calendar.txt
+│   │   │   │   ├── calendar_dates.txt
+│   │   │   │   ├── fare_attributes.txt
+│   │   │   │   ├── fare_rules.txt
+│   │   │   │   ├── feed_info.txt
+│   │   │   │   ├── frequencies.txt
+│   │   │   │   ├── routes.txt
+│   │   │   │   ├── shapes.txt
+│   │   │   │   ├── stop_times.txt
+│   │   │   │   ├── stops.txt
+│   │   │   │   ├── transfers.txt
+│   │   │   │   └── trips.txt
+│   │   │   ├── gtfs_holiday_negation/
+│   │   │   │   ├── agency.txt
 │   │   │   │   ├── calendar.txt
 │   │   │   │   ├── calendar_dates.txt
 │   │   │   │   ├── routes.txt
 │   │   │   │   ├── stop_times.txt
+│   │   │   │   ├── stops.txt
 │   │   │   │   └── trips.txt
-│   │   │   └── before/
-│   │   │       ├── calendar.txt
-│   │   │       ├── calendar_dates.txt
-│   │   │       ├── routes.txt
-│   │   │       ├── stop_times.txt
-│   │   │       └── trips.txt
-│   │   ├── gtfs_split_weekday/
-│   │   │   ├── agency.txt
-│   │   │   ├── calendar.txt
-│   │   │   ├── calendar_dates.txt
-│   │   │   ├── routes.txt
-│   │   │   ├── stop_times.txt
-│   │   │   ├── stops.txt
-│   │   │   └── trips.txt
+│   │   │   ├── gtfs_route_diff_replacement_day/
+│   │   │   │   ├── after/
+│   │   │   │   │   ├── calendar.txt
+│   │   │   │   │   ├── calendar_dates.txt
+│   │   │   │   │   ├── routes.txt
+│   │   │   │   │   ├── stop_times.txt
+│   │   │   │   │   └── trips.txt
+│   │   │   │   └── before/
+│   │   │   │       ├── calendar.txt
+│   │   │   │       ├── calendar_dates.txt
+│   │   │   │       ├── routes.txt
+│   │   │   │       ├── stop_times.txt
+│   │   │   │       └── trips.txt
+│   │   │   ├── gtfs_split_weekday/
+│   │   │   │   ├── agency.txt
+│   │   │   │   ├── calendar.txt
+│   │   │   │   ├── calendar_dates.txt
+│   │   │   │   ├── routes.txt
+│   │   │   │   ├── stop_times.txt
+│   │   │   │   ├── stops.txt
+│   │   │   │   └── trips.txt
+│   │   │   ├── mock_gtfs_dc.zip
+│   │   │   └── mock_gtfs_dc_archive.zip
+│   │   ├── ntd/
+│   │   │   ├── mock_ntd_dc.zip
+│   │   │   ├── ntd_monthly_config_example.txt
+│   │   │   └── ntd_monthly_multi_month.csv
+│   │   ├── planning_settings/
+│   │   │   ├── county_fips.txt
+│   │   │   ├── county_fips_no_codes.txt
+│   │   │   ├── event_routes.txt
+│   │   │   ├── express_routes.txt
+│   │   │   ├── non_revenue_routes.txt
+│   │   │   └── time_periods.txt
 │   │   ├── points_of_interest/
 │   │   │   ├── Bus_Stations.zip
 │   │   │   ├── Colleges_and_Universities.zip
@@ -267,29 +306,25 @@ transit_planning_with_python/
 │   │   │   ├── stop_amenities.txt
 │   │   │   ├── stop_improvement_standards.txt
 │   │   │   └── stop_usage.csv
-│   │   ├── tods_bus_example/
-│   │   │   ├── gtfs/
-│   │   │   │   ├── agency.txt
-│   │   │   │   ├── calendar.txt
-│   │   │   │   ├── routes.txt
-│   │   │   │   ├── stop_times.txt
-│   │   │   │   ├── stops.txt
-│   │   │   │   └── trips.txt
-│   │   │   ├── tods/
-│   │   │   │   ├── stop_times_supplement.txt
-│   │   │   │   ├── stops_supplement.txt
-│   │   │   │   └── trips_supplement.txt
-│   │   │   └── README.md
+│   │   ├── tides/
+│   │   │   ├── stop_visits.csv
+│   │   │   └── trips_performed.csv
+│   │   ├── tods/
+│   │   │   ├── tods_bus_example/
+│   │   │   │   ├── gtfs/
+│   │   │   │   │   ├── agency.txt
+│   │   │   │   │   ├── calendar.txt
+│   │   │   │   │   ├── routes.txt
+│   │   │   │   │   ├── stop_times.txt
+│   │   │   │   │   ├── stops.txt
+│   │   │   │   │   └── trips.txt
+│   │   │   │   ├── tods/
+│   │   │   │   │   ├── stop_times_supplement.txt
+│   │   │   │   │   ├── stops_supplement.txt
+│   │   │   │   │   └── trips_supplement.txt
+│   │   │   │   └── README.md
+│   │   │   └── mock_tods_dc.zip
 │   │   ├── 4331222_sample.csv
-│   │   ├── ACSDT5Y2024.B01001_2026-05-23T135534.zip
-│   │   ├── ACSDT5Y2024.B08201_2026-05-23T135430.zip
-│   │   ├── ACSDT5Y2024.B19001_2026-05-23T135307.zip
-│   │   ├── ACSDT5Y2024.C16001_2026-05-23T135348.zip
-│   │   ├── ACSST5Y2024.S0801_20260613T122436.zip
-│   │   ├── CLEVER_Runtime_and_OTP_by_Month_sample.csv
-│   │   ├── DECENNIALDHC2020.H1_2026-05-23T134937.zip
-│   │   ├── DECENNIALDHC2020.P9_2026-05-23T135214.zip
-│   │   ├── DECENNIALPL2020.P1_2026-05-23T133835.zip
 │   │   ├── EDGE_GEOCODE_POSTSEC_1920_sample.zip
 │   │   ├── EDGE_GEOCODE_PRIVATESCH_1920_sample.zip
 │   │   ├── EDGE_GEOCODE_PUBLICSCH_1920_sample.zip
@@ -299,38 +334,13 @@ transit_planning_with_python/
 │   │   ├── UNRATE_sample.csv
 │   │   ├── capitalbikeshare_fixtures_24mo.zip
 │   │   ├── ccd_sch_052_1920_sample.zip
-│   │   ├── county_fips.txt
-│   │   ├── county_fips_no_codes.txt
-│   │   ├── dc_wac_S000_JT00_2023.csv.gz
 │   │   ├── effy2019_sample.csv
-│   │   ├── event_routes.txt
 │   │   ├── express_origin_stops.txt
-│   │   ├── express_routes.txt
-│   │   ├── md_wac_S000_JT00_2023.csv.gz
 │   │   ├── mock_cbd_dc.zip
-│   │   ├── mock_gtfs_dc.zip
-│   │   ├── mock_gtfs_dc_archive.zip
-│   │   ├── mock_ntd_dc.zip
-│   │   ├── mock_tods_dc.zip
-│   │   ├── non_revenue_routes.txt
-│   │   ├── ntd_monthly_config_example.txt
-│   │   ├── ntd_monthly_multi_month.csv
 │   │   ├── output_road_shps_dc.zip
 │   │   ├── private_shuttles_sample.csv
-│   │   ├── ridership_by_route_and_stop.csv
-│   │   ├── sample_block_geoids.csv
-│   │   ├── statistics_by_route_and_trip.csv
 │   │   ├── stop_clusters_sample.zip
-│   │   ├── stop_ids.txt
-│   │   ├── stop_usage_by_stop_id_sample.csv
-│   │   ├── stop_visits.csv
-│   │   ├── supplemental_jobs.csv
-│   │   ├── time_periods.txt
-│   │   ├── tl_2025_11_tabblock20_sample.zip
-│   │   ├── tl_2025_24_tabblock20_sample.zip
-│   │   ├── tl_2025_51_tabblock20_sample.zip
-│   │   ├── trips_performed.csv
-│   │   └── va_wac_S000_JT00_2023.csv.gz
+│   │   └── stop_ids.txt
 │   ├── test_apply_supplement.py
 │   ├── test_bay_assignment_optimizer.py
 │   ├── test_bay_change_sweep.py
@@ -364,9 +374,11 @@ transit_planning_with_python/
 │   ├── test_gbfs_ridership_join.py
 │   ├── test_gbfs_stations_exporter.py
 │   ├── test_generate_mock_cbd.py
+│   ├── test_gtfs_archive_workflow.py
 │   ├── test_gtfs_calendar_inspector.py
 │   ├── test_gtfs_feed_merger.py
 │   ├── test_gtfs_linear_diff_gpd.py
+│   ├── test_gtfs_path_flag_aliases.py
 │   ├── test_gtfs_route_diff.py
 │   ├── test_gtfs_route_features_gpd.py
 │   ├── test_gtfs_route_summary.py
@@ -390,6 +402,7 @@ transit_planning_with_python/
 │   ├── test_land_use_intensity_gpd.py
 │   ├── test_load_factor_monitor.py
 │   ├── test_load_gtfs_data.py
+│   ├── test_mock_avl_apc_exports.py
 │   ├── test_mock_gtfs_dc_archive.py
 │   ├── test_mock_ntd_dc.py
 │   ├── test_mock_tides_dc.py
@@ -427,6 +440,7 @@ transit_planning_with_python/
 │   ├── test_service_cut_impact_gpd.py
 │   ├── test_service_day_helpers.py
 │   ├── test_shapefile_helpers.py
+│   ├── test_site_route_proximity_arcpy.py
 │   ├── test_site_route_proximity_gpd.py
 │   ├── test_stop_amenities_helpers.py
 │   ├── test_stop_impacts_target_routes.py

@@ -21,7 +21,7 @@ from scripts.field_tools.gtfs_route_summary import (
     trip_durations_seconds,
 )
 
-FIXTURE_DIR = Path(__file__).parent / "fixtures" / "gtfs_basic"
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic"
 
 
 # ---------------------------------------------------------------------------

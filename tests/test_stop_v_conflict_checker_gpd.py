@@ -35,7 +35,7 @@ def _make_stops_txt(tmp_path: Path, rows: list[dict]) -> Path:  # type: ignore[t
 
 
 def _dc_stops_txt(tmp_path: Path) -> Path:
-    with zipfile.ZipFile(FIXTURES / "mock_gtfs_dc.zip") as zf:
+    with zipfile.ZipFile(FIXTURES / "gtfs" / "mock_gtfs_dc.zip") as zf:
         zf.extractall(tmp_path)
     dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
     return dirs[0] / "stops.txt"
@@ -139,13 +139,13 @@ def test_pandas_dedupe_stops_xy_tolerance_merges_close(tmp_path: Path) -> None:
 
 def test_read_stops_from_zipped_feed_matches_stops_txt(tmp_path: Path) -> None:
     """The mock DC fixture keeps its files in a dc/ wrapper folder inside the zip."""
-    from_zip = target._read_stops(str(FIXTURES / "mock_gtfs_dc.zip"))
+    from_zip = target._read_stops(str(FIXTURES / "gtfs" / "mock_gtfs_dc.zip"))
     from_txt = target._read_stops(str(_dc_stops_txt(tmp_path)))
     pd.testing.assert_frame_equal(from_zip, from_txt)
 
 
 def test_resolve_stops_path_accepts_zipped_gtfs_dir(monkeypatch: pytest.MonkeyPatch) -> None:
-    zipped = str(FIXTURES / "mock_gtfs_dc.zip")
+    zipped = str(FIXTURES / "gtfs" / "mock_gtfs_dc.zip")
     monkeypatch.setattr(target, "STOPS_TXT_PATH", "")
     monkeypatch.setattr(target, "GTFS_PATH", zipped)
     assert target._resolve_stops_path() == zipped

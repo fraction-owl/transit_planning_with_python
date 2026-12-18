@@ -15,9 +15,9 @@ from utils.gtfs_helpers import (
 )
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-NON_REVENUE_FIXTURE = FIXTURES / "non_revenue_routes.txt"
-EVENT_FIXTURE = FIXTURES / "event_routes.txt"
-EXPRESS_FIXTURE = FIXTURES / "express_routes.txt"
+NON_REVENUE_FIXTURE = FIXTURES / "planning_settings" / "non_revenue_routes.txt"
+EVENT_FIXTURE = FIXTURES / "planning_settings" / "event_routes.txt"
+EXPRESS_FIXTURE = FIXTURES / "planning_settings" / "express_routes.txt"
 
 
 def test_load_express_route_ids_reads_fixture() -> None:

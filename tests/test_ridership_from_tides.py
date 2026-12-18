@@ -24,10 +24,10 @@ sys.path.append(str(script_dir))
 
 import ridership_from_tides as target  # noqa: E402
 
-STOP_VISITS = Path("tests/fixtures/stop_visits.csv")
-TRIPS_PERFORMED = Path("tests/fixtures/trips_performed.csv")
-PERIODS_FIXTURE = Path("tests/fixtures/time_periods.txt")
-MOCK_GTFS = Path("tests/fixtures/mock_gtfs_dc.zip")
+STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
+TRIPS_PERFORMED = Path("tests/fixtures/tides/trips_performed.csv")
+PERIODS_FIXTURE = Path("tests/fixtures/planning_settings/time_periods.txt")
+MOCK_GTFS = Path("tests/fixtures/gtfs/mock_gtfs_dc.zip")
 HOLIDAY = dt.date(2026, 1, 1)  # the fixtures' holiday-service date, a Thursday
 PRESIDENTS_DAY = dt.date(2026, 2, 16)  # a public holiday running weekday service
 

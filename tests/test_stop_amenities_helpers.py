@@ -20,7 +20,7 @@ from utils.stop_amenities_helpers import (
 )
 
 FIXTURE = Path("tests/fixtures/stop_amenities")
-GTFS = Path("tests/fixtures/gtfs_basic")
+GTFS = Path("tests/fixtures/gtfs/gtfs_basic")
 FIELDS = {"shelter": "SHELTER", "seating": "BENCH", "waste-containers": "TRASHCAN"}
 DEFAULTS = {
     "ridership_metric": "average_weekday_boardings",

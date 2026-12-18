@@ -10,7 +10,7 @@ from scripts.ridership_tools import load_factor_monitor
 def input_df() -> pd.DataFrame:
     # Load the CSV fixture
     # We assume the test is run from the root of the repo
-    csv_path = "tests/fixtures/statistics_by_route_and_trip.csv"
+    csv_path = "tests/fixtures/avl_apc_exports/statistics_by_route_and_trip.csv"
     df = pd.read_csv(csv_path)
 
     # The script expects 'TRIP_START_TIME' to be time-like objects (Timestamp or time)

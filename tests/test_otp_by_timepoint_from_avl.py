@@ -11,7 +11,7 @@ from scripts.operations_tools import otp_by_timepoint_from_avl
 def tides_input_csv(tmp_path: Path) -> Path:
     """Creates a temporary TIDES-style CSV input file."""
     # Load fixture
-    fixture_path = Path("tests/fixtures/stop_visits.csv")
+    fixture_path = Path("tests/fixtures/tides/stop_visits.csv")
     df = pd.read_csv(fixture_path)
 
     # Add simulated joined columns

@@ -734,7 +734,7 @@ def test_compare_routes_no_reblock_for_block_id_reused_on_another_service_day() 
 # feeds); R2 runs on WK (3 -> 4 trips) and has one MOD trip in both feeds. The
 # fixture is synthetic: it models the suspected cause, not the reported feeds.
 
-_REPLACEMENT_DAY = FIXTURES / "gtfs_route_diff_replacement_day"
+_REPLACEMENT_DAY = FIXTURES / "gtfs" / "gtfs_route_diff_replacement_day"
 
 
 def test_pick_representative_weekday_skips_replacement_day() -> None:

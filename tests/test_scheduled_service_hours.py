@@ -20,8 +20,8 @@ from openpyxl import load_workbook
 import scripts.gtfs_exports.scheduled_service_hours as target
 
 FIXTURES = Path(__file__).parent / "fixtures"
-GTFS_ZIP = FIXTURES / "mock_gtfs_dc.zip"
-TODS_ZIP = FIXTURES / "mock_tods_dc.zip"
+GTFS_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
+TODS_ZIP = FIXTURES / "tods" / "mock_tods_dc.zip"
 
 
 def write_feed(folder: Path, tables: dict[str, list[dict[str, str]]]) -> Path:

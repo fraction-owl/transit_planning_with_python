@@ -1,6 +1,6 @@
 # Stop amenities fixture
 
-This is a synthetic test case for the [draft GTFS amenities proposal](https://github.com/google/transit/issues/608), reviewed December 17, 2026. Use it with the baseline feed in `tests/fixtures/gtfs_basic/`, which stays unchanged. `tests/test_stop_amenities_helpers.py`, `tests/test_stop_upgrades_survey.py`, `tests/test_stop_upgrades_flagger.py` and `tests/test_run_planning_tools.py` use it.
+This is a synthetic test case for the [draft GTFS amenities proposal](https://github.com/google/transit/issues/608), reviewed December 17, 2026. Use it with the baseline feed in `tests/fixtures/gtfs/gtfs_basic/`, which stays unchanged. `tests/test_stop_amenities_helpers.py`, `tests/test_stop_upgrades_survey.py`, `tests/test_stop_upgrades_flagger.py` and `tests/test_run_planning_tools.py` use it.
 
 ## Contents and assumptions
 

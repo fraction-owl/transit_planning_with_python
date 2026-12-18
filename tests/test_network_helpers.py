@@ -422,7 +422,7 @@ def test_transit_missing_required_columns_raises() -> None:
 
 
 def _extract_dc_gtfs(tmp_path: Path) -> Path:
-    with zipfile.ZipFile(FIXTURES / "mock_gtfs_dc.zip") as zf:
+    with zipfile.ZipFile(FIXTURES / "gtfs" / "mock_gtfs_dc.zip") as zf:
         zf.extractall(tmp_path)
     dirs = [p for p in tmp_path.iterdir() if p.is_dir()]
     return dirs[0]

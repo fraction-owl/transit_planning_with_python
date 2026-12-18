@@ -14,7 +14,7 @@ sys.path.append(str(script_dir))
 import data_request_by_stop_processor as target  # noqa: E402
 
 # Fixture path
-FIXTURE_PATH = Path("tests/fixtures/ridership_by_route_and_stop.csv")
+FIXTURE_PATH = Path("tests/fixtures/avl_apc_exports/ridership_by_route_and_stop.csv")
 
 
 def test_extract_config_block(tmp_path: Path) -> None:

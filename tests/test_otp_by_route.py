@@ -13,8 +13,8 @@ import otp_by_route as target  # noqa: E402
 
 import scripts.operations_tools.otp_runtime_from_tides as exporter  # noqa: E402
 
-STOP_VISITS = Path("tests/fixtures/stop_visits.csv")
-TRIPS_PERFORMED = Path("tests/fixtures/trips_performed.csv")
+STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
+TRIPS_PERFORMED = Path("tests/fixtures/tides/trips_performed.csv")
 
 
 def _write_table(path: Path) -> Path:

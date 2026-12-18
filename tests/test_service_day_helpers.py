@@ -18,7 +18,7 @@ DEFAULT_MAPPING = {
     "Late PM": ("18:00", "22:00"),
     "Night": ("22:00", "04:00"),
 }
-PERIODS_FIXTURE = Path("tests/fixtures/time_periods.txt")
+PERIODS_FIXTURE = Path("tests/fixtures/planning_settings/time_periods.txt")
 
 
 def _periods(*specs: str) -> list[sdh.TimePeriod]:

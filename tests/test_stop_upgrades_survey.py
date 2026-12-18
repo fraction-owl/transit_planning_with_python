@@ -474,7 +474,7 @@ def test_main_runs_with_only_required_gtfs_files(
 # ---------------------------------------------------------------------------
 
 AMENITY_FIXTURE = Path(__file__).parent / "fixtures" / "stop_amenities"
-BASIC_FEED = Path(__file__).parent / "fixtures" / "gtfs_basic"
+BASIC_FEED = Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic"
 
 
 def _feed_copy(tmp_path: Path, amenities: Path | None = None, name: str = "feed") -> Path:

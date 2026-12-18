@@ -59,7 +59,7 @@ def test_open_gtfs_file_ignores_macos_metadata_member(tmp_path) -> None:
 
 def test_open_gtfs_file_mock_dc_fixture() -> None:
     """The shared fixture nests its files in a ``dc/`` wrapper folder."""
-    fixture = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+    fixture = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
     with open_gtfs_file(fixture, "stops.txt") as handle:
         df = pd.read_csv(handle, dtype=str)
     assert {"stop_id", "stop_lat", "stop_lon"} <= set(df.columns)

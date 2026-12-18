@@ -719,7 +719,7 @@ def test_step2_end_to_end_on_step1_output(tmp_path: Path, monkeypatch: pytest.Mo
 
     # Step 1 stops on gtfs_basic's frequency-based trip T2; treat it as scheduled here.
     fixture = tmp_path / "gtfs_basic_scheduled"
-    shutil.copytree(Path(__file__).parent / "fixtures" / "gtfs_basic", fixture)
+    shutil.copytree(Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic", fixture)
     (fixture / "frequencies.txt").unlink()
     step1_out = tmp_path / "step1"
     monkeypatch.setattr(step1, "GTFS_PATH", str(fixture))

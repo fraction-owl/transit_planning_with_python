@@ -23,7 +23,7 @@ from scripts.service_coverage.cabi_coverage_by_route_gpd import (
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-GTFS_BASIC = Path("tests/fixtures/gtfs_basic")
+GTFS_BASIC = Path("tests/fixtures/gtfs/gtfs_basic")
 
 
 def _write_stations(path: Path) -> None:

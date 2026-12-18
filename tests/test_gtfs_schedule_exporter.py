@@ -17,7 +17,7 @@ from openpyxl import Workbook, load_workbook
 import scripts.gtfs_exports.gtfs_schedule_exporter as g
 from utils.gtfs_helpers import stop_pattern_id as canonical_pattern_id
 
-MOCK_FEED = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+MOCK_FEED = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
 
 
 @dataclass(frozen=True)

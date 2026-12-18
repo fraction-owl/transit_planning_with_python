@@ -14,7 +14,7 @@ import trip_runtime_diagnostics_from_avl as target  # noqa: E402
 import scripts.conversion_tools.convert_to_tides_stop_visits as stop_converter  # noqa: E402
 import scripts.conversion_tools.convert_to_tides_trips_performed as trip_converter  # noqa: E402
 
-FIXTURE_PATH = Path("tests/fixtures/trips_performed.csv")
+FIXTURE_PATH = Path("tests/fixtures/tides/trips_performed.csv")
 
 
 def test_load_trip_files_tides_support() -> None:

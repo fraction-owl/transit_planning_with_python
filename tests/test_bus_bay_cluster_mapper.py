@@ -20,7 +20,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # Five transit-center zones in Maryland State Plane feet (EPSG:2248) over the mock DC
 # feed; the same pair test_cluster_stops_from_zones_gpd.py checks.
 STOP_CLUSTERS_ZIP = FIXTURES / "stop_clusters_sample.zip"
-MOCK_GTFS_DC_ZIP = FIXTURES / "mock_gtfs_dc.zip"
+MOCK_GTFS_DC_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
 
 # Synthetic stops sit at metre offsets in UTM zone 18N, the zone local_crs picks for
 # Washington, DC, so review distances are exact. The "Center" cluster is a 100 m square

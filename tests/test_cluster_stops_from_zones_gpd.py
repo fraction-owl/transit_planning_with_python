@@ -18,7 +18,7 @@ import scripts.facilities_tools.cluster_stops_from_zones_gpd as target
 # hold stops; 01 and the empty 04 have stops just outside; 05 has no stop within 1,000 ft.
 # A zipped shapefile in Maryland State Plane (US feet, EPSG:2248) with one NAME field.
 STOP_CLUSTERS_ZIP = Path(__file__).parent / "fixtures" / "stop_clusters_sample.zip"
-MOCK_GTFS_DC_ZIP = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+MOCK_GTFS_DC_ZIP = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
 
 # The workbook is on by default; runs on the stops-only synthetic feed turn it off.
 TEXT_ONLY = "--no-bay-assignment-xlsx"

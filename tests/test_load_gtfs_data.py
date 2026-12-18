@@ -148,7 +148,7 @@ def test_load_gtfs_data_full_spec_fixture_loads_with_defaults() -> None:
     and raises if any is missing, so this doubles as a guard that the fixture
     stays spec-complete.
     """
-    fixture = Path(__file__).parent / "fixtures" / "gtfs_basic"
+    fixture = Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic"
 
     result = load_gtfs_data(str(fixture))
 
@@ -186,7 +186,7 @@ def test_load_gtfs_data_mock_dc_fixture_fares() -> None:
     cover blank (unlimited) transfers within a window, no transfers, and a $0
     fare.
     """
-    fixture = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+    fixture = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
 
     result = load_gtfs_data(
         str(fixture),
@@ -265,7 +265,7 @@ def test_load_gtfs_data_zip_root_layout(tmp_path) -> None:
 def test_load_gtfs_data_zip_wrapper_folder_layout(tmp_path) -> None:
     """Zip nesting the feed inside one wrapper folder (e.g. 'dc/stops.txt') also loads.
 
-    This mirrors how tests/fixtures/mock_gtfs_dc.zip is packaged, and how some
+    This mirrors how tests/fixtures/gtfs/mock_gtfs_dc.zip is packaged, and how some
     real-world GTFS producers ship feeds despite the spec asking for root-level
     files.
     """

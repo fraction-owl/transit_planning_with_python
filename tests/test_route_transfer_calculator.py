@@ -20,7 +20,7 @@ from scripts.gtfs_exports.route_transfer_calculator import (
     service_ids_active_on_day,
 )
 
-GTFS_BASIC = Path(__file__).parent / "fixtures" / "gtfs_basic"
+GTFS_BASIC = Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic"
 
 # ---------------------------------------------------------------------------
 # parse_gtfs_time
@@ -814,7 +814,7 @@ def test_main_end_to_end_on_gtfs_basic(tmp_path: Path) -> None:
 
 
 def test_read_feed_zipped_feed_matches_folder(tmp_path: Path) -> None:
-    fixture = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+    fixture = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
     with zipfile.ZipFile(fixture) as zf:
         zf.extractall(tmp_path / "extracted")
     folder = tmp_path / "extracted" / "dc"

@@ -12,7 +12,7 @@ sys.path.append(str(script_dir))
 
 import stop_upgrades_flagger as target  # noqa: E402
 
-FIXTURE_PATH = Path("tests/fixtures/stop_usage_by_stop_id_sample.csv")
+FIXTURE_PATH = Path("tests/fixtures/avl_apc_exports/stop_usage_by_stop_id_sample.csv")
 
 
 # =============================================================================
@@ -663,7 +663,7 @@ def test_write_txt_log_zero_flagged_when_all_amenities_present(tmp_path: Path) -
 # =============================================================================
 
 AMENITY_FIXTURE = Path("tests/fixtures/stop_amenities")
-BASIC_FEED = Path("tests/fixtures/gtfs_basic")
+BASIC_FEED = Path("tests/fixtures/gtfs/gtfs_basic")
 EXPECTED = pd.read_csv(AMENITY_FIXTURE / "expected_shelter.csv", dtype=str)
 
 

@@ -23,8 +23,8 @@ from scripts.gtfs_exports.gtfs_route_features_gpd import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
-GTFS_BASIC = FIXTURES / "gtfs_basic"
-MOCK_GTFS_DC_ZIP = FIXTURES / "mock_gtfs_dc.zip"
+GTFS_BASIC = FIXTURES / "gtfs" / "gtfs_basic"
+MOCK_GTFS_DC_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
 MOCK_CBD_ZIP = FIXTURES / "mock_cbd_dc.zip"
 
 

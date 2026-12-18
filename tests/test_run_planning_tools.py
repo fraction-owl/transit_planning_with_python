@@ -24,7 +24,9 @@ FIXTURES = ROOT / "tests" / "fixtures"
 def config(tmp_path: Path) -> dict[str, str]:
     runner.templates(tmp_path)
     p = tmp_path / "input_paths.txt"
-    p.write_text(p.read_text().replace("gtfs = ", f"gtfs = {FIXTURES / 'mock_gtfs_dc.zip'}", 1))
+    p.write_text(
+        p.read_text().replace("gtfs = ", f"gtfs = {FIXTURES / 'gtfs' / 'mock_gtfs_dc.zip'}", 1)
+    )
     return runner.settings_from(tmp_path)
 
 
@@ -82,7 +84,7 @@ def test_ambiguous_zip(tmp_path: Path) -> None:
 
 def test_tods_and_manual_holidays(tmp_path: Path) -> None:
     cfg = config(tmp_path)
-    cfg["tods"] = str(FIXTURES / "mock_tods_dc.zip")
+    cfg["tods"] = str(FIXTURES / "tods" / "mock_tods_dc.zip")
     (tmp_path / "holidays.txt").unlink()
     inv = runner.inventory(cfg, tmp_path, ["hours"])
     assert not inv.holidays
@@ -234,7 +236,7 @@ def test_python_paths_keep_symlinks(tmp_path: Path) -> None:
     p = settings / "input_paths.txt"
     p.write_text(
         p.read_text()
-        .replace("gtfs = ", f"gtfs = {FIXTURES / 'mock_gtfs_dc.zip'}", 1)
+        .replace("gtfs = ", f"gtfs = {FIXTURES / 'gtfs' / 'mock_gtfs_dc.zip'}", 1)
         .replace("python_exe = ", "python_exe = ../venv/bin/python", 1)
         .replace("gis_python_exe = ", f"gis_python_exe = {link}", 1)
     )
@@ -836,7 +838,7 @@ AMENITY_FIXTURE = FIXTURES / "stop_amenities"
 def stop_project(folder: Path, ridership: bool = True) -> dict[str, str]:
     """Settings for the basic feed, the fixture stop_amenities.txt and daily ridership by code."""
     runner.templates(folder)
-    edit(folder, "input_paths", "gtfs", str(FIXTURES / "gtfs_basic"))
+    edit(folder, "input_paths", "gtfs", str(FIXTURES / "gtfs" / "gtfs_basic"))
     edit(folder, "input_paths", "python_exe", sys.executable)
     edit(folder, "input_paths", "stop_amenities", str(AMENITY_FIXTURE / "stop_amenities.txt"))
     if ridership:
@@ -979,7 +981,7 @@ def test_stop_jobs_run_end_to_end_with_snapshot_standards(tmp_path: Path) -> Non
 
 def test_stop_survey_runs_on_a_gtfs_only_project(tmp_path: Path) -> None:
     runner.templates(tmp_path)
-    edit(tmp_path, "input_paths", "gtfs", str(FIXTURES / "gtfs_basic"))
+    edit(tmp_path, "input_paths", "gtfs", str(FIXTURES / "gtfs" / "gtfs_basic"))
     edit(tmp_path, "input_paths", "python_exe", sys.executable)
     (tmp_path / f"{runner.STANDARDS_FILE}.txt").unlink()
     assert runner.main(run_args(tmp_path, "--only", "stop_survey")) == 0

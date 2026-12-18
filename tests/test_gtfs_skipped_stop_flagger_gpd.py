@@ -1049,7 +1049,7 @@ def test_main_runs_within_route_check_without_shapes(
     drop_shape_id: bool,
 ) -> None:
     gtfs_dir = tmp_path / "gtfs"
-    shutil.copytree(Path(__file__).parent / "fixtures" / "gtfs_basic", gtfs_dir)
+    shutil.copytree(Path(__file__).parent / "fixtures" / "gtfs" / "gtfs_basic", gtfs_dir)
     (gtfs_dir / "shapes.txt").unlink()
     if drop_shape_id:
         trips = pd.read_csv(gtfs_dir / "trips.txt", dtype=str)

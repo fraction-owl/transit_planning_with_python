@@ -18,7 +18,7 @@ from unittest import mock
 import pandas as pd
 import pytest
 
-FIXTURE_ZIP = Path(__file__).parent / "fixtures" / "mock_gtfs_dc.zip"
+FIXTURE_ZIP = Path(__file__).parent / "fixtures" / "gtfs" / "mock_gtfs_dc.zip"
 GPD = "scripts.service_coverage.route_length_by_district_gpd"
 ARCPY = "scripts.service_coverage.route_length_by_district_arcpy"
 
