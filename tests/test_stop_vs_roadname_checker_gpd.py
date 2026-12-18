@@ -42,7 +42,7 @@ def _extract_dc_gtfs(tmp_path: Path) -> Path:
 def _extract_dc_roads(tmp_path: Path) -> Path:
     road_dir = tmp_path / "roads"
     road_dir.mkdir(exist_ok=True)
-    with zipfile.ZipFile(FIXTURES / "output_road_shps_dc.zip") as zf:
+    with zipfile.ZipFile(FIXTURES / "local_gis" / "output_road_shps_dc.zip") as zf:
         zf.extractall(road_dir)
     return road_dir / "dc_road_centerlines.shp"
 

@@ -19,7 +19,7 @@ import scripts.facilities_tools.bus_bay_cluster_mapper as target
 FIXTURES = Path(__file__).parent / "fixtures"
 # Five transit-center zones in Maryland State Plane feet (EPSG:2248) over the mock DC
 # feed; the same pair test_cluster_stops_from_zones_gpd.py checks.
-STOP_CLUSTERS_ZIP = FIXTURES / "stop_clusters_sample.zip"
+STOP_CLUSTERS_ZIP = FIXTURES / "local_gis" / "stop_clusters_sample.zip"
 MOCK_GTFS_DC_ZIP = FIXTURES / "gtfs" / "mock_gtfs_dc.zip"
 
 # Synthetic stops sit at metre offsets in UTM zone 18N, the zone local_crs picks for

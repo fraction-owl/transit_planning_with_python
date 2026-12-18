@@ -278,6 +278,20 @@ transit_planning_with_python/
 │   │   │   │   └── trips.txt
 │   │   │   ├── mock_gtfs_dc.zip
 │   │   │   └── mock_gtfs_dc_archive.zip
+│   │   ├── local_gis/
+│   │   │   ├── points_of_interest/
+│   │   │   │   ├── Bus_Stations.zip
+│   │   │   │   ├── Colleges_and_Universities.zip
+│   │   │   │   ├── Commuter_Rail_Stations.zip
+│   │   │   │   ├── Hospitals.zip
+│   │   │   │   ├── Libraries.zip
+│   │   │   │   ├── Metrorail_Stations.zip
+│   │   │   │   ├── Park_and_Rides.zip
+│   │   │   │   ├── Private_Shuttle_Stops.zip
+│   │   │   │   ├── School_Facilities.zip
+│   │   │   │   └── Urgent_Care_Facilities.zip
+│   │   │   ├── output_road_shps_dc.zip
+│   │   │   └── stop_clusters_sample.zip
 │   │   ├── ntd/
 │   │   │   ├── mock_ntd_dc.zip
 │   │   │   ├── ntd_monthly_config_example.txt
@@ -300,17 +314,6 @@ transit_planning_with_python/
 │   │   │   ├── express_routes.txt
 │   │   │   ├── non_revenue_routes.txt
 │   │   │   └── time_periods.txt
-│   │   ├── points_of_interest/
-│   │   │   ├── Bus_Stations.zip
-│   │   │   ├── Colleges_and_Universities.zip
-│   │   │   ├── Commuter_Rail_Stations.zip
-│   │   │   ├── Hospitals.zip
-│   │   │   ├── Libraries.zip
-│   │   │   ├── Metrorail_Stations.zip
-│   │   │   ├── Park_and_Rides.zip
-│   │   │   ├── Private_Shuttle_Stops.zip
-│   │   │   ├── School_Facilities.zip
-│   │   │   └── Urgent_Care_Facilities.zip
 │   │   ├── stop_amenities/
 │   │   │   ├── README.md
 │   │   │   ├── expected_legacy.csv
@@ -339,9 +342,7 @@ transit_planning_with_python/
 │   │   ├── capitalbikeshare_fixtures_24mo.zip
 │   │   ├── express_origin_stops.txt
 │   │   ├── mock_cbd_dc.zip
-│   │   ├── output_road_shps_dc.zip
 │   │   ├── private_shuttles_sample.csv
-│   │   ├── stop_clusters_sample.zip
 │   │   └── stop_ids.txt
 │   ├── test_apply_supplement.py
 │   ├── test_bay_assignment_optimizer.py
