@@ -196,7 +196,7 @@ GUIDE = {
 # in stop_improvement_standards.txt, such as average_weekday_boardings.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, spatial, coverage, changes, history
+# qa, scheduled, operations, ridership, spatial, coverage, changes, history, facilities
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.

@@ -15,8 +15,9 @@ matches "1257"); rows with a blank stop ID are dropped, and duplicate amenity
 records for one stop are collapsed (Y if any record says Y) before joining.
 The log reports how many stops in each file have no match in the other.
 Thousands separators in ridership ("1,250") are removed; other non-numeric
-values are logged and counted as zero. Set ``AMENITIES_PATH = None`` to use
-the ridership file alone.
+values are logged and shown as zero. Blank or non-numeric ridership never
+meets a threshold, even a threshold of zero. Set ``AMENITIES_PATH = None`` to
+use the ridership file alone.
 
 ``AMENITIES_PATH`` may also be the proposed GTFS stop_amenities.txt
 (experimental; google/transit issue #608), or set it to None and give
