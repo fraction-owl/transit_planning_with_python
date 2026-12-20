@@ -1,20 +1,58 @@
 """Screen two complete GTFS networks before a service change.
 
-Run from the repository root with pandas, numpy and openpyxl installed.
+Inputs
+------
+Current and proposed GTFS ZIPs or folders. For a partial proposal use
+gtfs_stop_diff.py directly with its after_routes scope.
 
-    python run_pre_service_change.py --before current.zip --after proposed.zip --out review
+Outputs
+-------
+A review linking the route and stop comparisons, weekday stop impacts and
+optional GIS outputs. Use a fresh output folder for each comparison.
 
-Folders also work. Use a fresh output folder for each comparison. For partial
-concept exports use gtfs_stop_diff.py directly with its after_routes scope.
+Typical usage
+-------------
+python run_pre_service_change.py --before current.zip --after proposed.zip --out review
 """
 
+from __future__ import annotations
+
 import argparse
+import csv
 import json
+import logging
+import math
 import subprocess
 import sys
+import zipfile
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 
+import pandas as pd
+
+from run_planning_tools import names, notebook_safe_argv, rows, table
+from scripts.stop_analysis.gtfs_route_diff import pick_representative_weekday_services
+
+# CONFIGURATION
+# === BEGIN CONFIG ===
+BEFORE_GTFS_PATH = None  # Current GTFS folder or ZIP
+AFTER_GTFS_PATH = None  # Proposed GTFS folder or ZIP
+OUTPUT_DIR = None  # New or empty folder
+PRIMARY_STOP_KEY = "stop_id"
+WEEKDAY = "wednesday"
+BUFFER_MILES = None  # Set to 0.25 for optional quarter-mile GIS screening.
+REVIEW_FILENAME = "review.md"
+IMPACTS_FILENAME = "stop_impacts.csv"
+REQUIRE_RUN_LOG = True
+# === END CONFIG ===
+
 TOOLS = Path(__file__).resolve().parent / "scripts" / "stop_analysis"
+
+
+class Unavailable(ValueError):
+    """A comparison would be misleading with these data."""
 
 
 def compare(kind: str, args: argparse.Namespace, *options: str) -> tuple[dict, Path]:
@@ -25,11 +63,11 @@ def compare(kind: str, args: argparse.Namespace, *options: str) -> tuple[dict, P
             sys.executable,
             str(TOOLS / f"gtfs_{kind}_diff.py"),
             "--before",
-            str(args.before.resolve()),
+            str(args.before),
             "--after",
-            str(args.after.resolve()),
+            str(args.after),
             "--out",
-            str(folder.resolve()),
+            str(folder),
             *options,
         ],
         check=True,
@@ -45,56 +83,402 @@ def compare(kind: str, args: argparse.Namespace, *options: str) -> tuple[dict, P
     return data, workbook.relative_to(args.out)
 
 
-def main() -> int:
-    """Run both checks and publish the review only when both succeed."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("before", "after", "out"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--primary-stop-key", choices=("stop_id", "stop_code"), default="stop_id")
+def weekday_service(path: Path, weekday: str) -> tuple[str, dict[str, Counter[str]]]:
+    """Count distinct scheduled passenger trips per stop_id and route on one typical day."""
+    files = names(path)
+
+    def calendar(name: str) -> pd.DataFrame | None:
+        if name not in files:
+            return None
+        with table(path, name) as reader:
+            return pd.DataFrame(list(reader), columns=pd.Index(reader.fieldnames or []))
+
+    day, services = pick_representative_weekday_services(
+        calendar("calendar.txt"), calendar("calendar_dates.txt"), weekday
+    )
+    trips = {
+        row["trip_id"]: row["route_id"]
+        for row in rows(path, "trips.txt", "trip_id route_id service_id")
+        if row["service_id"] in services
+    }
+    if not day or not trips:
+        raise Unavailable(f"{path.name} has no active {weekday.title()} trips.")
+    if "frequencies.txt" in files:
+        with table(path, "frequencies.txt", "trip_id") as reader:
+            if any(row["trip_id"].strip() in trips for row in reader):
+                raise Unavailable(
+                    f"{path.name} uses frequencies.txt on {day}. Trip templates are not expanded."
+                )
+
+    # A loop can call twice at the same stop. Keep each trip once, even if untimed.
+    visits: dict[str, set[str]] = defaultdict(set)
+    missing = set(trips)
+    for row in rows(path, "stop_times.txt", "trip_id stop_id"):
+        if row["trip_id"] not in trips:
+            continue
+        missing.discard(row["trip_id"])
+        if row.get("pickup_type") == row.get("drop_off_type") == "1":
+            continue
+        visits[row["stop_id"]].add(row["trip_id"])
+    if missing:
+        raise Unavailable(f"{path.name} has {len(missing)} active trips without stop times.")
+    if not visits:
+        raise Unavailable(f"{path.name} has no passenger stop calls on {day}.")
+    return day.isoformat(), {
+        stop: Counter(trips[tid] for tid in ids) for stop, ids in visits.items()
+    }
+
+
+def stop_impacts(
+    args: argparse.Namespace, stop_dir: Path, route_dir: Path
+) -> tuple[pd.DataFrame, str]:
+    """Join on the stop tool's validated comparison key and reconcile route rekeys."""
+    before_date, before = weekday_service(args.before, args.weekday)
+    after_date, after = weekday_service(args.after, args.weekday)
+    rekeys = {
+        row["route_id_before"]: row["route_id_after"]
+        for row in rows(route_dir, "routes_overview.csv", "route_id_before route_id_after")
+        if row["route_id_before"] and row["route_id_after"]
+    }
+
+    def inventory(side: str) -> dict[str, dict[str, str]]:
+        return {
+            row["comparison_key"]: row
+            for row in rows(stop_dir, f"{side}.csv", "comparison_key stop_id")
+        }
+
+    old, new = inventory("before"), inventory("after")
+    with table(stop_dir, "modified.csv", "comparison_key") as reader:
+        modified = {row["comparison_key"] for row in reader}
+    with table(stop_dir, "needs_review.csv", "comparison_key") as reader:
+        review = {row["comparison_key"] for row in reader}
+
+    records = []
+    for key in sorted(old.keys() | new.keys()):
+        left, right = old.get(key, {}), new.get(key, {})
+        previous = before.get(left.get("stop_id", ""), Counter())
+        proposed = after.get(right.get("stop_id", ""), Counter())
+        matched = {rekeys.get(r, r): count for r, count in previous.items()}
+        n, m = sum(previous.values()), sum(proposed.values())
+        status = "unchanged"
+        if not left or not right:
+            status = "added" if right else "removed"
+        elif key in modified:
+            status = "modified"
+
+        service = "unchanged"
+        if n != m:
+            if not n or not m:
+                service = "gained" if m else "lost"
+            else:
+                service = "increased" if m > n else "reduced"
+        elif matched != proposed:
+            service = "redistributed"
+
+        records.append(
+            {
+                args.primary_stop_key: key,
+                "stop_name": (right or left).get("stop_name", ""),
+                "inventory": status,
+                "needs_review": key in review,
+                "service": service,
+                "trips_before": n,
+                "trips_after": m,
+                "trip_delta": m - n,
+                "routes_lost": ", ".join(
+                    sorted(r for r in previous if rekeys.get(r, r) not in proposed)
+                ),
+                "routes_gained": ", ".join(sorted(proposed.keys() - matched.keys())),
+                "trips_by_route_before": json.dumps(previous, sort_keys=True, ensure_ascii=False),
+                "trips_by_route_after": json.dumps(proposed, sort_keys=True, ensure_ascii=False),
+                **{
+                    f"{column}_{side}": stop.get(column, "")
+                    for side, stop in (("before", left), ("after", right))
+                    for column in ("stop_id", "stop_lat", "stop_lon", "coordinate_status")
+                },
+            }
+        )
+    return pd.DataFrame(records), f"{before_date} and {after_date}"
+
+
+def service_review(args: argparse.Namespace, stop_book: Path, route_book: Path) -> str:
+    """Summarize distinct stops, keeping inventory and scheduled service separate."""
+    stops, dates = stop_impacts(args, args.out / stop_book.parent, args.out / route_book.parent)
+    changed = stops["service"].ne("unchanged")
+    impacts = stops[changed | stops["inventory"].ne("unchanged") | stops["needs_review"]]
+    impacts.to_csv(args.out / IMPACTS_FILENAME, index=False, encoding="utf-8-sig")
+    counts = stops["service"].value_counts()
+    retained_loss = stops["routes_lost"].ne("") & stops["trips_after"].gt(0)
+    spatial = "GIS skipped. Supply `--buffer-miles` for a coverage map and shapefiles."
+    if args.buffer_miles is not None:
+        try:
+            spatial = export_coverage(args, stops, impacts, dates)
+        except (ImportError, Unavailable) as exc:
+            spatial = f"**GIS skipped.** {exc}"
+            logging.warning(spatial)
+
+    return f"""Compared {dates}. **{changed.sum()} stops changed trip count or route mix.**
+
+- Lost all trips {counts.get("lost", 0)} · Gained service {counts.get("gained", 0)}
+- Fewer trips {counts.get("reduced", 0)} · More trips {counts.get("increased", 0)}
+- Same number of trips, different route mix {counts.get("redistributed", 0)}
+- Of the stops still served, {retained_loss.sum()} lost at least one route.
+
+[Inspect {len(impacts)} affected or flagged stops]({IMPACTS_FILENAME}) for trip counts by route.
+Each scheduled trip counts once per stop where boarding or alighting is allowed.
+Rider impacts require separate ridership data.
+
+{spatial}"""
+
+
+def export_coverage(
+    args: argparse.Namespace, stops: pd.DataFrame, impacts: pd.DataFrame, dates: str
+) -> str:
+    """Dissolve all served-stop buffers on each day before measuring net change."""
+    import geopandas as gpd
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Patch
+
+    layers = []
+    for side in ("before", "after"):
+        valid = stops[f"coordinate_status_{side}"].eq("valid")
+        served = stops[f"trips_{side}"].gt(0)
+        if (served & ~valid).any():
+            raise Unavailable(
+                f"{side.title()} has served stops with missing or invalid coordinates."
+            )
+        selected = stops[valid & (served | stops.index.isin(impacts.index))]
+        layers.append(
+            gpd.GeoDataFrame(
+                {
+                    "stop_key": selected[args.primary_stop_key],
+                    "stop_id": selected[f"stop_id_{side}"],
+                    "feed": side,
+                    "trips": selected[f"trips_{side}"],
+                    "inventory": selected["inventory"],
+                    "service": selected["service"],
+                },
+                geometry=gpd.points_from_xy(
+                    selected[f"stop_lon_{side}"], selected[f"stop_lat_{side}"]
+                ),
+                crs="EPSG:4326",
+            )
+        )
+
+    points = pd.concat(layers)
+    try:
+        crs = points.estimate_utm_crs()
+    except RuntimeError as exc:
+        raise Unavailable("Cannot estimate a local UTM projection.") from exc
+    points = points.to_crs(crs)
+    metres = args.buffer_miles * 1609.344
+    before, after = (
+        points.loc[points["feed"].eq(side) & points["trips"].gt(0)].buffer(metres).union_all()
+        for side in ("before", "after")
+    )
+    colors = {"Lost": "#C54B21", "Gained": "#007E74", "Retained": "#CAD5E0"}
+    zones = gpd.GeoDataFrame(
+        {"coverage": list(colors)},
+        geometry=[before - after, after - before, before & after],
+        crs=crs,
+    )
+    # Touching buffers may also intersect in points or lines. Export areas only.
+    zones = zones.explode(ignore_index=True)
+    zones = zones[zones.area > 0].copy()
+    zones["sq_miles"] = zones.area / 1609.344**2
+    totals = zones.groupby("coverage")["sq_miles"].sum()
+    folder = args.out / "gis"
+    folder.mkdir()
+    zones.to_file(folder / "coverage.shp", index=False, encoding="UTF-8")
+    changed = points[points.index.isin(impacts.index)]
+    stop_link = ""
+    if not changed.empty:
+        changed.to_file(folder / "stops.shp", index=False, encoding="UTF-8")
+        stop_link = " · [Affected stop locations](gis/stops.shp)"
+
+    figure = Figure(figsize=(8, 8), facecolor="white")
+    axis = figure.add_axes((0.04, 0.11, 0.92, 0.76))
+    zones.plot(ax=axis, color=zones["coverage"].map(colors), linewidth=0)
+    axis.set_axis_off()
+    figure.text(0.5, 0.94, "Change in stop coverage", ha="center", fontsize=20, weight="bold")
+    figure.text(
+        0.5,
+        0.90,
+        f"{args.weekday.title()}  ·  {dates}  ·  {args.buffer_miles:g}-mile radius",
+        ha="center",
+        color="#43566B",
+        fontsize=12,
+    )
+    labels = [f"{name}  {totals.get(name, 0):.3f} mi²" for name in colors]
+    figure.legend(
+        handles=[Patch(color=c) for c in colors.values()],
+        labels=labels,
+        ncols=3,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.035),
+        frameon=False,
+    )
+    figure.savefig(folder / "map.png", dpi=160)
+
+    return f"""### Coverage within {args.buffer_miles:g} miles of a served stop
+
+{" · ".join(labels)}
+
+[View map](gis/map.png) · [Coverage polygons](gis/coverage.shp){stop_link}
+
+Straight-line buffers in {crs.to_string()} include unchanged service and count overlaps once.
+Walking routes and barriers may change actual access."""
+
+
+def write_run_logs(args: argparse.Namespace) -> None:
+    """Record effective arguments with each runner output before publishing the review."""
+    source = Path(__file__).resolve()
+    block = (
+        source.read_text(encoding="utf-8")
+        .split("# === BEGIN CONFIG ===", 1)[1]
+        .split("# === END CONFIG ===", 1)[0]
+    )
+    audit = {"script": source, "timestamp": datetime.now().astimezone().isoformat(), **vars(args)}
+    log = f"# === BEGIN CONFIG ==={block}# === END CONFIG ===\n" + json.dumps(
+        audit, indent=2, default=str
+    )
+    for path in [
+        args.out / REVIEW_FILENAME,
+        *args.out.glob("*.csv"),
+        *args.out.glob("gis/*.shp"),
+        *args.out.glob("gis/*.png"),
+    ]:
+        try:
+            path.with_name(path.stem + "_runlog.txt").write_text(log, encoding="utf-8")
+        except OSError:
+            if REQUIRE_RUN_LOG:
+                raise
+            logging.warning("Could not write run log for %s", path)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Describe the full-network comparison and optional GIS screen."""
+    parser = argparse.ArgumentParser(
+        description="Compare complete GTFS networks. Partial proposals can create false losses.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--before", type=Path, default=BEFORE_GTFS_PATH, help="Current ZIP or folder"
+    )
+    parser.add_argument(
+        "--after", type=Path, default=AFTER_GTFS_PATH, help="Proposed ZIP or folder"
+    )
+    parser.add_argument("--out", type=Path, default=OUTPUT_DIR, help="New or empty output folder")
+    parser.add_argument(
+        "--primary-stop-key",
+        choices=("stop_id", "stop_code"),
+        default=PRIMARY_STOP_KEY,
+        help="Unique stop identifier in both feeds",
+    )
     parser.add_argument(
         "--weekday",
         choices=("monday", "tuesday", "wednesday", "thursday", "friday"),
-        default="wednesday",
+        default=WEEKDAY,
+        help="Representative weekday in each feed",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--buffer-miles",
+        type=float,
+        default=BUFFER_MILES,
+        help="Enable optional coverage map and shapefiles with this radius",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run both checks and publish the review only when both succeed."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    args = build_arg_parser().parse_args(notebook_safe_argv(argv))
+    if not all((args.before, args.after, args.out)):
+        logging.error("Set --before, --after and --out. See --help for details.")
+        return 2
+    if args.buffer_miles is not None and (
+        not math.isfinite(args.buffer_miles) or args.buffer_miles <= 0
+    ):
+        logging.error("--buffer-miles must be a positive, finite distance.")
+        return 2
+    args.before, args.after, args.out = (
+        Path(p).resolve() for p in (args.before, args.after, args.out)
+    )
+    if any(path == args.out or path in args.out.parents for path in (args.before, args.after)):
+        logging.error("Choose an output folder outside both feeds.")
+        return 2
     try:
+        if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+            logging.error("Choose an empty output folder to avoid mixing runs.")
+            return 2
         args.out.mkdir(parents=True, exist_ok=True)
-        if any(args.out.iterdir()):
-            parser.error("Choose an empty output folder to avoid mixing runs.")
         stops, stop_book = compare(
-            "stop", args, "--scope", "all_stops", "--route-context",
-            "--primary-stop-key", args.primary_stop_key,
+            "stop",
+            args,
+            "--scope",
+            "all_stops",
+            "--route-context",
+            "--primary-stop-key",
+            args.primary_stop_key,
         )
         routes, route_book = compare("route", args, "--weekday", args.weekday)
+        if any(stops[f"{side}_inventory_routes"] is None for side in ("before", "after")):
+            raise ValueError("Route context unavailable. Check the stop log for broken references.")
+        try:
+            findings = service_review(args, stop_book, route_book)
+            major_schedules = routes["schedule_major_count"]
+        except Unavailable as exc:
+            findings = (
+                f"**Skipped weekday stop impacts and GIS.** {exc} "
+                "Disregard schedule counts in the route workbook."
+            )
+            major_schedules = "unavailable"
+            logging.warning(findings)
+        warnings = "".join(f"\n\n- {warning}" for warning in stops["warnings"])
         report = f"""# Pre-service change review
 
-Before `{args.before.resolve()}` ({routes['before_date_range']})
-After `{args.after.resolve()}` ({routes['after_date_range']})
+- Before `{args.before}` ({routes["before_date_range"]})
+- After `{args.after}` ({routes["after_date_range"]})
+
+**Verify that both feeds cover the complete network.** Omitted routes can look like cuts.{warnings}
 
 ## Stop inventory by {args.primary_stop_key}
 
-- Removed {stops['removed_from_scope_count']}
-- Added {stops['added_to_scope_count']}
-- Modified {stops['modified_count']}
-- Review only {stops['review_only_count']}
+- Removed {stops["removed_from_scope_count"]} · Added {stops["added_to_scope_count"]}
+- Modified {stops["modified_count"]} · Review only {stops["review_only_count"]}
 
-[Inspect stop details]({stop_book.as_posix()}) for route context.
-A retained stop can still lose service. Inventory changes do not measure riders affected.
+[Inspect stop details]({stop_book.as_posix()}) for moves and {stops["candidate_id_pairs"]} nearby
+ID match candidates. Check these before interpreting a missing ID as a closure.
+
+## {args.weekday.title()} service at stops
+
+{findings}
 
 ## Routes and {args.weekday.title()} schedules
 
-- Eliminated {routes['eliminated_count']}
-- Added {routes['added_count']}
-- Rekeyed {routes['rekeyed_count']}
-- Major alignment changes {routes['alignment_major_count']}
-- Major schedule changes {routes['schedule_major_count']}
+- Eliminated {routes["eliminated_count"]} · Added {routes["added_count"]}
+- Rekeyed {routes["rekeyed_count"]}
+- Major alignment changes {routes["alignment_major_count"]}
+- Major schedule changes {major_schedules}
 
 [Inspect route details]({route_book.as_posix()}) for minor changes and other flags.
-Categories can overlap. Verify both feeds cover the full network before acting on losses.
+Categories can overlap. This screen does not assess ridership, equity or operating feasibility.
 """
-        (args.out / "review.md").write_text(report, encoding="utf-8")
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError) as exc:
-        parser.exit(1, f"Pre-check incomplete. See tool logs in {args.out}. {exc}\n")
+        write_run_logs(args)
+        review = args.out / REVIEW_FILENAME
+        review.write_text(report, encoding="utf-8")
+        logging.info("Review saved to %s", review)
+    except (
+        OSError,
+        subprocess.CalledProcessError,
+        ValueError,
+        KeyError,
+        csv.Error,
+        zipfile.BadZipFile,
+    ) as exc:
+        logging.error("Pre-check incomplete. See tool logs in %s. %s", args.out, exc)
+        return 1
     return 0
 
 

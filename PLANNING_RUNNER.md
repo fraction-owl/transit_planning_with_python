@@ -41,6 +41,35 @@ For a second project, use `--settings-dir planning_settings_summer --init`, edit
 
 After creating the settings folder, paste the entire contents of `run_planning_tools.py` into one Jupyter cell. Set `PROJECT_FOLDER` to the repository root if your notebook starts elsewhere. Keep the scripts and settings on disk. The cell ignores kernel flags, shows up to six warning lines per job, and leaves `run_folder`, `run_summary` and `exit_code` available. Set `ONLY_JOBS` to a comma-separated list to narrow the run.
 
+## Service change pre-check
+
+Use `run_pre_service_change.py` for **two complete networks**. A proposal containing only edited routes makes every omitted route look eliminated. For that case, use `scripts/stop_analysis/gtfs_stop_diff.py` with `--scope after_routes` and review its route pairings.
+
+Run from the repository root with pandas, NumPy and openpyxl installed. Try the bundled Mock DC change first.
+
+```shell
+python run_pre_service_change.py --before sample_data/gtfs/historical/dc_2024.zip --after sample_data/gtfs/historical/dc_2025.zip --out planning_runs/dc_change
+```
+
+Open `planning_runs/dc_change/review.md`. The example drops route 15 and adds route 40. On a representative Wednesday, 70 stops lose all trips, 176 gain service and 158 gain trips. The 2025 and 2026 feeds give a fare-only control with no stop service changes.
+
+For agency data, supply GTFS ZIPs or extracted folders and a new or empty output folder outside both feeds. This entry point takes its own arguments independently of the batch settings. In a notebook, run the following from the repository root.
+
+```python
+from run_pre_service_change import main
+
+main(["--before", "current.zip", "--after", "proposal.zip",
+      "--out", "planning_runs/proposal", "--weekday", "friday",
+      "--primary-stop-key", "stop_code", "--buffer-miles", "0.25"])
+```
+
+- **Inventory.** The stop workbook compares all stops by `stop_id` by default. Use `stop_code` if codes are stable and IDs change. The chosen key must be populated and unique in both feeds. Check nearby ID matches and relocations before treating a loss as a closure.
+- **Scheduled service.** The route workbook covers route changes across the feeds and schedule changes on a representative weekday. Choose Monday through Friday in lowercase. Each feed uses the middle date of the most common active service pattern for that weekday, including calendar exceptions.
+- **Stop impacts.** `stop_impacts.csv` lists each added, removed, modified or flagged stop and each stop with a change in trips by route. A loop counts once per trip per stop. Calls prohibiting both pickup and drop-off are excluded. The route comparison's matched ID changes are respected. `redistributed` means the same total with a different route mix. Times can shift without changing these counts. Ridership, Title VI and operating checks remain [follow-up work](https://github.com/fraction-owl/transit_planning_with_python/issues/478).
+- **Optional GIS.** Add `--buffer-miles 0.25` with the GeoPandas and Matplotlib stack in `requirements.txt` for `gis/map.png`, `gis/coverage.shp` and, when available, `gis/stops.shp`. Keep all shapefile companion files together. Each mapped stop has one point per feed where it has valid coordinates. All served stops contribute to the coverage calculation. Each network's buffers are dissolved in a common local UTM projection before comparison. Use this straight-line approximation for a local network. It cannot account for barriers or actual walking paths.
+
+If either weekday lacks usable trips, has missing stop times or uses frequency templates, the review flags the skipped analysis and keeps both workbooks. Missing GIS packages or invalid served-stop coordinates skip the map and layers. A failed comparison returns a nonzero exit code and leaves no new review. Read the tool logs and rerun in a fresh folder.
+
 ## Check a historical archive
 
 Set `gtfs_current` to the current feed or a folder with exactly one feed. The existing `gtfs` setting still works. Set `gtfs_historical` to a separate folder of prior ZIPs or extracted feeds to enable the history profile. The archive compares complete schedules, including internal routes. Set `archive_operating_days` to seven flags starting with Monday, for example `1111100` for weekday service.
