@@ -58,9 +58,22 @@ For agency data, supply GTFS ZIPs or extracted folders and a new or empty output
 ```python
 from run_pre_service_change import main
 
-main(["--before", "current.zip", "--after", "proposal.zip",
-      "--out", "planning_runs/proposal", "--weekday", "friday",
-      "--primary-stop-key", "stop_code", "--buffer-miles", "0.25"])
+main(
+    [
+        "--before",
+        "current.zip",
+        "--after",
+        "proposal.zip",
+        "--out",
+        "planning_runs/proposal",
+        "--weekday",
+        "friday",
+        "--primary-stop-key",
+        "stop_code",
+        "--buffer-miles",
+        "0.25",
+    ]
+)
 ```
 
 - **Inventory.** The stop workbook compares all stops by `stop_id` by default. Use `stop_code` if codes are stable and IDs change. The chosen key must be populated and unique in both feeds. Check nearby ID matches and relocations before treating a loss as a closure.

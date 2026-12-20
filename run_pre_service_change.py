@@ -343,7 +343,7 @@ def export_coverage(
             )
         selected = stops[valid & (served | stops.index.isin(impacts.index))]
         layers.append(
-            gpd.GeoDataFrame(
+            pd.DataFrame(
                 {
                     "stop_key": selected[args.primary_stop_key],
                     "stop_id": selected[f"stop_id_{side}"],
@@ -351,15 +351,16 @@ def export_coverage(
                     "trips": selected[f"trips_{side}"],
                     "inventory": selected["inventory"],
                     "service": selected["service"],
+                    "geometry": gpd.points_from_xy(
+                        selected[f"stop_lon_{side}"],
+                        selected[f"stop_lat_{side}"],
+                        crs="EPSG:4326",
+                    ),
                 },
-                geometry=gpd.points_from_xy(
-                    selected[f"stop_lon_{side}"], selected[f"stop_lat_{side}"]
-                ),
-                crs="EPSG:4326",
             )
         )
 
-    points = pd.concat(layers)
+    points = gpd.GeoDataFrame(pd.concat(layers))
     try:
         crs = points.estimate_utm_crs()
     except RuntimeError as exc:
@@ -372,19 +373,18 @@ def export_coverage(
     )
     colors = {"Lost": "#C54B21", "Gained": "#007E74", "Retained": "#CAD5E0"}
     zones = gpd.GeoDataFrame(
-        {"coverage": list(colors)},
-        geometry=[before - after, after - before, before & after],
-        crs=crs,
+        {"coverage": list(colors), "geometry": [before - after, after - before, before & after]}
     )
+    zones.set_crs(crs, inplace=True)
     # Touching buffers may also intersect in points or lines. Export areas only.
     zones = zones.explode(ignore_index=True)
-    zones = zones[zones.area > 0].copy()
+    zones = gpd.GeoDataFrame(zones[zones.area > 0].copy())
     zones["sq_miles"] = zones.area / 1609.344**2
     totals = zones.groupby("coverage")["sq_miles"].sum()
     folder = args.out / "gis"
     folder.mkdir()
     zones.to_file(folder / "coverage.shp", index=False, encoding="UTF-8")
-    changed = points[points.index.isin(impacts.index)]
+    changed = gpd.GeoDataFrame(points[points.index.isin(impacts.index)])
     stop_link = ""
     if not changed.empty:
         changed.to_file(folder / "stops.shp", index=False, encoding="UTF-8")
