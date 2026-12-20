@@ -317,9 +317,33 @@ JOBS = {
     ),
 }
 SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
+# Finite upper boundaries for the Census B19001 household income bands.
+INCOME_LIMITS = (
+    10000,
+    15000,
+    20000,
+    25000,
+    30000,
+    35000,
+    40000,
+    45000,
+    50000,
+    60000,
+    75000,
+    100000,
+    125000,
+    150000,
+    200000,
+)
 # Blank thresholds mean no agency rule. Keep suggested values in comments only.
-OPERATING_SETTINGS = {
-    "agency_settings": {"spare_ratio_pct": "", "layover_in_revenue_hours": "true"},
+OPTIONAL_PROFILE_SETTINGS = {
+    "agency_settings": {
+        "spare_ratio_pct": "",
+        "layover_in_revenue_hours": "true",
+        "low_income_cutoff": "",
+        "title_vi_service_area": "",
+        "title_vi_geography": "block_group",
+    },
     "service_standards": {
         "min_layover_minutes": "",
         "min_interline_minutes": "",
@@ -329,10 +353,14 @@ OPERATING_SETTINGS = {
         "recovery_basis": "running_time",
     },
 }
-OPERATING_GUIDE = {
+OPTIONAL_PROFILE_GUIDE = {
     "agency_settings": """# Optional examples. Omit spare_ratio_pct to report PVR alone.
 # spare_ratio_pct = 20
 # layover_in_revenue_hours = true
+# Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
+# low_income_cutoff = 50000
+# title_vi_service_area = ../data/adopted_area.gpkg
+# title_vi_geography = block_group
 """,
     "service_standards": """# Optional examples for the pre-service review. Set only adopted rules.
 # min_layover_minutes = 5
@@ -392,7 +420,7 @@ def templates(folder: Path, sample: bool = False) -> None:
             + (f'{k} = ""\n' if k.startswith(("clever_", "census_")) and not v else f"{k} = {v}\n")
             for k, v in settings.items()
         )
-        files[name] += OPERATING_GUIDE.get(name, "")
+        files[name] += OPTIONAL_PROFILE_GUIDE.get(name, "")
     for name in LISTS:
         files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
     files[OPERATING] = (
@@ -441,12 +469,14 @@ def current_feed(path: Path) -> Path:
     return candidates[0].resolve()
 
 
-def read_settings(folder: Path, sections: Sequence[str]) -> dict[str, str]:
+def read_settings(
+    folder: Path, sections: Sequence[str], *, allow_partial: bool = False
+) -> dict[str, str]:
     """Read the requested sections without resolving any batch input paths."""
     cfg: dict[str, str] = {}
     for section in sections:
         defaults = DEFAULTS[section]
-        optional = OPERATING_SETTINGS.get(section, {})
+        optional = OPTIONAL_PROFILE_SETTINGS.get(section, {})
         path = folder / f"{section}.txt"
         for line in lines(path):
             key, sep, value = line.partition("=")
@@ -459,7 +489,9 @@ def read_settings(folder: Path, sections: Sequence[str]) -> dict[str, str]:
         for key in OPTIONAL_SETTINGS & defaults.keys():
             cfg.setdefault(key, defaults[key])
         missing = defaults.keys() - cfg.keys()
-        if missing:
+        if missing and allow_partial:
+            cfg.update({key: defaults[key] for key in missing})
+        elif missing:
             raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
     if "agency_settings" in sections:
         if cfg["stop_key"] not in {"stop_code", "stop_id"}:
@@ -1468,7 +1500,12 @@ def inspect_stop_inputs(
 
 
 def schedule_tables(
-    path: Path, inv: Inventory, destination: Path, extra_tables: Sequence[str] = ()
+    path: Path,
+    inv: Inventory,
+    destination: Path,
+    extra_tables: Sequence[str] = (),
+    *,
+    passenger_calls_only: bool = False,
 ) -> None:
     """Stage the filtered schedule tables without modifying the feed."""
     files = names(path)
@@ -1489,6 +1526,16 @@ def schedule_tables(
                     writer = csv.DictWriter(stream, fieldnames=list(reader.fieldnames or []))
                     writer.writeheader()
                     for row in reader:
+                        if (
+                            passenger_calls_only
+                            and name == "stop_times.txt"
+                            and (
+                                row.get("pickup_type", "").strip()
+                                == row.get("drop_off_type", "").strip()
+                                == "1"
+                            )
+                        ):
+                            continue
                         if row.get("route_id") in inv.excluded:
                             continue
                         if row.get("trip_id") in inv.omit_trips:

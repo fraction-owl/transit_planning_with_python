@@ -378,3 +378,179 @@ def test_unusable_coordinates_preserve_service_results(tmp_path: Path) -> None:
     assert "GIS skipped" in (out / "review.md").read_text(encoding="utf-8")
     assert not (out / "gis").exists()
     assert read_impacts(out)["02"]["service"] == "lost"
+
+
+def test_network_estimates_use_original_areas_and_unrounded_counts() -> None:
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+
+    from pre_service_demographics import count_fields, estimate
+
+    blocks = gpd.GeoDataFrame(
+        {
+            "POP_TOT": [101, 50],
+            "MINOR_CNT": [80, 10],
+            "HH_TOT": [40, 20],
+            "sub_10k": [3, 1],
+            "10k_15k": [2, 1],
+            "HH_LOWINC": [25, 12],
+            "EMP_TOT": [0, 12],
+            "area_ac_og": [1, 1],
+        },
+        geometry=[box(0, 0, 10, 10), box(10, 0, 20, 10)],
+        crs=32618,
+    )
+    areas = {
+        "before": gpd.GeoSeries([box(0, 0, 5, 10)], crs=32618),
+        "after": gpd.GeoSeries([box(10, 0, 20, 10)], crs=32618),
+    }
+    result, notes = estimate(blocks, areas, count_fields(blocks, 15000))
+    totals = result.set_index("metric")
+    assert not notes
+    assert totals.loc["population", "before"] == pytest.approx(50.5)
+    assert totals.loc["population", "net_change"] == pytest.approx(-0.5)
+    assert totals.loc["population", "percent_change"] == pytest.approx(-50 / 50.5)
+    assert totals.loc["minority_population", "net_change"] == pytest.approx(-30)
+    assert totals.loc["households", "net_change"] == 0
+    assert totals.loc["low_income_households", "before"] == pytest.approx(2.5)
+    assert totals.loc["jobs", "net_change"] == 12
+    assert pd.isna(totals.loc["jobs", "percent_change"])
+    assert "Zero baseline" in str(totals.loc["jobs", "note"])
+
+    blocks.loc[0, "MINOR_CNT"] = 150
+    blocks["hh_source"] = ["H9", "HOUSING20"]
+    blocks.loc[1, "EMP_TOT"] = -3
+    result, notes = estimate(blocks, areas, count_fields(blocks, 20000))
+    totals = result.set_index("metric")
+    assert "15k_20k" in str(totals.loc["low_income_households", "note"])
+    assert "H9" in str(totals.loc["households", "note"])
+    assert "exceed" in str(totals.loc["minority_population", "note"])
+    assert pd.isna(totals.loc["jobs", "after"])
+    assert totals.loc["population", "after"] == 50
+
+
+def test_systemwide_census_and_title_vi_comparison(tmp_path: Path) -> None:
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+
+    folder = tmp_path / "profile"
+    templates(folder)
+    source = tmp_path / "joined.gpkg"
+    gpd.GeoDataFrame(
+        {
+            "GEOID20": ["110010001001001", "110010002001001"],
+            "total_pop": [100, 100],
+            "minority": [80, 10],
+            "total_hh": [40, 40],
+            "sub_10k": [2, 3],
+            "10k_15k": [1, 1],
+            "low_income": [30, 32],
+            "tot_empl": [100, 60],
+        },
+        geometry=[box(-77.1, 37.95, -77.0, 38.05), box(-77.0, 37.95, -76.9, 38.05)],
+        crs=4326,
+    ).to_file(source)
+    paths = folder / "input_paths.txt"
+    paths.write_text(paths.read_text().replace("demographics = ", "demographics = ../joined.gpkg"))
+    with (folder / "agency_settings.txt").open("a") as f:
+        f.write("low_income_cutoff = 15000\n")
+    (folder / "non_revenue_routes.txt").write_text("T\n")
+    stops = (
+        "A,001,West,38,-77.03\nB,002,East,38,-76.97\nC,003,Weekend,38,-77.05\n"
+        "D,004,Pass only,38,-76.94\nE,005,Same location,38,-77.03\nF,006,Test,38,-77.08"
+    )
+    trips = "R,W,t,0\nT,W,z,0"
+    calls = (
+        "t,08:00:00,08:00:00,A,1,,\nt,08:01:00,08:01:00,E,2,,\n"
+        "t,08:05:00,08:05:00,B,3,,\nt,08:06:00,08:06:00,D,4,1,1\n"
+        "z,09:00:00,09:00:00,F,1,,\nz,09:20:00,09:20:00,B,2,,"
+    )
+    routes = "R,1,Main,3\nT,9,Test,3"
+    before = feed(tmp_path / "before", stops, trips, calls, routes)
+    after = feed(
+        tmp_path / "after",
+        stops,
+        trips + "\nX,S,s,1",
+        calls + "\ns,11:00:00,11:00:00,A,1,,\ns,11:10:00,11:10:00,C,2,,",
+        routes + "\nX,2,Sunday,3",
+    )
+    out = tmp_path / "review"
+    assert (
+        main(
+            [
+                "--before",
+                str(before),
+                "--after",
+                str(after),
+                "--out",
+                str(out),
+                "--settings-dir",
+                str(folder),
+            ]
+        )
+        == 0
+    )
+    table = pd.read_csv(out / "demographics.csv").set_index("metric")
+    assert len(table) == 5
+    assert table.loc["population", "percent_change"] == pytest.approx(50, abs=0.2)
+    assert table.loc["low_income_households", "source_fields"] == "sub_10k, 10k_15k"
+    assert float(str(table.loc["low_income_households", "net_change"])) > 0
+    # The only new service runs Sunday. D and F are not passenger stops.
+    tags = pd.read_csv(out / "title_vi_stops.csv", dtype={"comparison_key": str}).set_index(
+        "comparison_key"
+    )
+    assert set(tags.index) == {"001", "002", "003", "005"}
+    assert tags.loc["003", "classification_after"] == "minority area"
+    assert tags.loc["003", "impacted_minority"]
+    assert not tags.loc["002", "impacted"]
+    rt = pd.read_csv(out / "title_vi_routes.csv").set_index("route_id")
+    assert set(rt.index) == {"R", "X"}
+    assert rt.loc["X", "impacted_minority"]
+    thresholds = [
+        pd.read_csv(out / "title_vi" / side / "minority_routes.csv")[
+            "service_area_share_minority"
+        ].iloc[0]
+        for side in ("before", "after")
+    ]
+    assert thresholds[0] == thresholds[1]
+    assert "Households under $15,000" in (out / "review.md").read_text()
+    assert "source_fingerprint" in (out / "demographics_runlog.txt").read_text()
+    assert (out / "title_vi_routes_runlog.txt").exists()
+
+
+def test_reject_partial_income_band() -> None:
+    from run_pre_service_change import build_arg_parser
+
+    with pytest.raises(SystemExit):
+        build_arg_parser().parse_args(["--low-income-cutoff", "52000"])
+
+
+def test_missing_p9_keeps_available_measures(tmp_path: Path) -> None:
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+
+    from run_pre_service_change import build_arg_parser, demographic_review
+
+    layer = tmp_path / "blocks.gpkg"
+    gpd.GeoDataFrame(
+        {"GEOID20": ["110010001001001"], "total_pop": [100], "low_income": [15]},
+        geometry=[box(-77.2, 37.9, -76.8, 38.2)],
+        crs=4326,
+    ).to_file(layer)
+    folder = tmp_path / "profile"
+    templates(folder)
+    (folder / "input_paths.txt").write_text("demographics = ../blocks.gpkg\n")
+    args = build_arg_parser().parse_args([])
+    args.before = simple(tmp_path / "old", "02")
+    args.after = simple(tmp_path / "new", "02")
+    args.settings_dir = folder
+    args.settings = operating_settings(folder)
+    args.out = tmp_path
+    summary = demographic_review(args, args, tmp_path, tmp_path)
+    assert "Skipped Title VI screening" in summary
+    totals = pd.read_csv(tmp_path / "demographics.csv").set_index("metric")
+    assert totals.loc["population", "percent_change"] == pytest.approx(0)
+    assert totals.loc["low_income_households", "source_fields"] == "low_income"
+    assert pd.isna(totals.loc["minority_population", "before"])
+    assert pd.isna(totals.loc["jobs", "after"])
+    assert not (tmp_path / "title_vi_routes.csv").exists()

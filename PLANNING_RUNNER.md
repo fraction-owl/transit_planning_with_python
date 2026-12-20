@@ -78,14 +78,54 @@ main(
 
 - **Inventory.** The stop workbook compares all stops by `stop_id` by default. Use `stop_code` if codes are stable and IDs change. The chosen key must be populated and unique in both feeds. Check nearby ID matches and relocations before treating a loss as a closure.
 - **Scheduled service.** The route workbook covers route changes across the feeds and schedule changes on a representative weekday. Choose Monday through Friday in lowercase. Each feed uses the middle date of the most common active service pattern for that weekday, including calendar exceptions.
-- **Stop impacts.** `stop_impacts.csv` lists each added, removed, modified or flagged stop and each stop with a change in trips by route. A loop counts once per trip per stop. Calls prohibiting both pickup and drop-off are excluded. The route comparison's matched ID changes are respected. `redistributed` means the same total with a different route mix. Times can shift without changing these counts. Ridership, Title VI and bus stop conflict checks remain [follow-up work](https://github.com/fraction-owl/transit_planning_with_python/issues/478).
+- **Stop impacts.** `stop_impacts.csv` lists each added, removed, modified or flagged stop and each stop with a change in trips by route. A loop counts once per trip per stop. Calls prohibiting both pickup and drop-off are excluded. The route comparison's matched ID changes are respected. `redistributed` means the same total with a different route mix. Times can shift without changing these counts. Ridership and bus stop conflict checks remain [follow-up work](https://github.com/fraction-owl/transit_planning_with_python/issues/478).
 - **Optional GIS.** Add `--buffer-miles 0.25` with the GeoPandas and Matplotlib stack in `requirements.txt` for `gis/map.png`, `gis/coverage.shp` and, when available, `gis/stops.shp`. Keep all shapefile companion files together. Each mapped stop has one point per feed where it has valid coordinates. All served stops contribute to the coverage calculation. Each network's buffers are dissolved in a common local UTM projection before comparison. Use this straight-line approximation for a local network. It cannot account for barriers or actual walking paths.
 
 If either weekday lacks usable trips, has missing stop times or uses frequency templates, the review flags the skipped analysis and keeps both workbooks. Missing GIS packages or invalid served-stop coordinates skip the map and layers. A failed comparison returns a nonzero exit code and leaves no new review. Read the tool logs and rerun in a fresh folder.
 
+### Systemwide demographics and Title VI
+
+Install the GeoPandas stack in the Python environment running the pre-check. Supply a single joined Census block layer for both feeds, either on the command line or through [the existing coverage paths](#prepare-census-data-for-coverage) in `input_paths.txt`. With raw Census inputs, the runner prepares `census/joined.shp` once using the GeoPandas join and checks the selected counties. Read `census/console.log` for warnings. A command-line layer overrides profile data paths.
+
+```shell
+python run_pre_service_change.py --before current.zip --after proposal.zip --out planning_runs/proposal --settings-dir planning_settings --demographics data/joined.shp
+```
+
+Open `review.md` or `demographics.csv`. The five rows report estimated total population, minority population, households, low-income households and jobs. Net change equals after minus before. Percent change divides that difference by the unrounded before estimate and multiplies by 100. A zero baseline leaves the percentage blank. Missing or invalid measures have an explanation and blank values.
+
+**Service definition.** This table covers stops with boarding or alighting on **any active service date** in each feed, including weekends and exceptions. The weekday stop report and optional map still use the selected weekday. Configure internal route exclusions in the profile. The runner dissolves overlapping stop buffers, measures each block's covered fraction in the same projected CRS and applies it to each count. A resident within reach of several routes counts once. The radius comes from `--buffer-miles`, then `coverage_miles`, then 0.25 miles. These estimates assume uniform distribution within blocks and do not measure walking access, frequency or actual riders.
+
+**Census inputs.** Use a polygon shapefile, single-shapefile ZIP or single-layer GeoPackage. Include the full service area in both scenarios. Check the reported fraction of each buffer covered by the layer. Partial coverage limits estimates to the overlap. Use consistent data vintages.
+
+| Measure | GeoPandas join | ArcPy join | Source |
+| --- | --- | --- | --- |
+| Population | `total_pop` | `POP_TOT` | Census population |
+| Minority population | `minority` | `MINOR_CNT` | P9 total minus non-Hispanic White alone |
+| Households | `total_hh` | `HH_TOT` | Block-level H9 occupied units |
+| Low-income households | `low_income` | `HH_LOWINC` | ACS B19001 |
+| Jobs | `tot_empl` | `EMP_TOT` | LODES workplace jobs |
+
+The GeoPandas join records `hh_source` on new layers. When any intersecting block uses `HOUSING20`, the runner withholds the household estimate because vacant units are included. Check older layers for that fallback. Income bands can also use housing units as allocation weights. Check the join's geographic scope and allocation warnings before citing results.
+
+**Optional agency settings.** Uncomment only adopted values in `agency_settings.txt`. The following example counts households earning strictly less than $50,000 and uses an agency polygon as a fixed benchmark.
+
+```text
+low_income_cutoff = 50000
+title_vi_service_area = ../data/adopted_area.gpkg
+title_vi_geography = block_group
+```
+
+Omit the cutoff to use the source's precomputed low-income count. The repository join uses under $60,000. To change it, use `low_income_cutoff` or override it for a run with `--low-income-cutoff`. Allowed B19001 boundaries in dollars are 10000, 15000, 20000, 25000, 30000, 35000, 40000, 45000, 50000, 60000, 75000, 100000, 125000, 150000 and 200000. All lower block-allocated bands must be present, starting with `sub_10k`, `10k_15k` and so on. Rebuild older layers for the upper bands. The runner never prorates a partial income band.
+
+**Title VI monitoring.** Include `GEOID20` or `FIPS` and the population and P9 minority counts. The [existing classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) compares each block group, tract or block (`block_group`, `tract` or `block`) with the minority share of the same reference area in both runs. Supply an adopted polygon relative to the settings folder, or the runner uses the before network's dissolved buffer. The reference area only sets the classification benchmark.
+
+Routes qualify when at least one-third of trip-weighted revenue miles cross areas above the benchmark. The classifier counts each scheduled trip once across active service IDs. Stops use the classifier's surrounding-area test. The review skips classification for frequency templates. Read `title_vi/before` and `title_vi/after` for source tables, methods, maps and logs.
+
+Filter `title_vi_routes.csv` or `title_vi_stops.csv` on `impacted_minority` to find changed features that qualified in either feed. Route changes follow the route workbook, including rekeys. Stops use the selected stop key, inventory changes, weekday service changes and changes to the set of routes across all service days. A blank classification means no active service on that side. The paired tables mark features outside Census coverage as unclassified. These are screening groups for monitoring. A formal equity analysis also needs the agency's policies, affected users and impact tests.
+
 ### Optional agency rules and operating checks
 
-Create a profile with `python run_planning_tools.py --init` or use an existing one. The pre-check reads `agency_settings.txt`, `service_standards.txt` and the two non-revenue route lists. The feeds still come from the command line. Use `--primary-stop-key` to override the profile's `stop_key`.
+Create a profile with `python run_planning_tools.py --init` or use an existing one. The pre-check reads `agency_settings.txt`, `service_standards.txt`, the two non-revenue route lists and optional Census inputs. The feeds still come from the command line. Use `--primary-stop-key` to override the profile's `stop_key`.
 
 ```shell
 python run_pre_service_change.py --before current.zip --after proposal.zip --out planning_runs/review --settings-dir planning_settings

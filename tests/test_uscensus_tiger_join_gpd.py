@@ -838,14 +838,19 @@ def test_build_joined_table_with_income_files(tmp_path: Path) -> None:
             "B19001_009E",
             "B19001_010E",
             "B19001_011E",
+            "B19001_012E",
+            "B19001_013E",
+            "B19001_014E",
+            "B19001_015E",
+            "B19001_016E",
         ]
     )
     _write_plain_csv(
         income_path,
         _census_csv(
             f"GEO_ID,NAME,{bands}",
-            "Geography,Area Name," + ",".join(["label"] * 11),
-            f"{_TRACT_GEO_ID},Test Tract,100,10,10,10,10,10,10,10,10,10,10",
+            "Geography,Area Name," + ",".join(["label"] * 16),
+            f"{_TRACT_GEO_ID},Test Tract,130,10,10,10,10,10,10,10,10,10,10,1,2,3,4,5",
         ),
     )
     df = mod.build_joined_table(
@@ -856,6 +861,9 @@ def test_build_joined_table_with_income_files(tmp_path: Path) -> None:
     )
     assert "low_income" in df.columns
     assert "perc_low_income" in df.columns
+    assert df["low_income"].sum() == pytest.approx(100)
+    assert df["60k_75k"].sum() == pytest.approx(1)
+    assert df["150k_200k"].sum() == pytest.approx(5)
 
 
 def test_build_joined_table_duplicate_topic_files_do_not_explode(tmp_path: Path) -> None:
@@ -1313,6 +1321,7 @@ def test_attach_demographics_uses_h9_households_over_housing_units(
             blocks, tract_attrs, None, block_households=households
         ).sort_values("GEOID20")
     assert result["total_hh"].tolist() == [30.0, 90.0, 10.0]
+    assert result["hh_source"].tolist() == ["H9", "H9", "HOUSING20"]
     assert result["low_income"].tolist() == pytest.approx([6.0, 18.0, 2.0])
     assert "1 of 3 block(s) have no H9 household count" in caplog.text
 

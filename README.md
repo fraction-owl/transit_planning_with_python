@@ -16,7 +16,7 @@ The existing planning batch runner already brings together scheduled service, op
 
 Individual scripts remain available for targeted analyses without running a comprehensive system assessment.
 
-For a [service change pre-check](PLANNING_RUNNER.md#service-change-pre-check), compare two complete GTFS feeds with `run_pre_service_change.py`. Start with the stop and route review. Add a buffer distance for a map and shapefiles of coverage gained, lost and retained. Add [an agency profile](PLANNING_RUNNER.md#optional-agency-rules-and-operating-checks) for daily peak vehicle requirements, scheduled hours and layover checks.
+For a [service change pre-check](PLANNING_RUNNER.md#service-change-pre-check), compare two complete GTFS feeds with `run_pre_service_change.py`. Start with the stop and route review. Add a buffer distance for a map and shapefiles of coverage gained, lost and retained. Add [an agency profile](PLANNING_RUNNER.md#optional-agency-rules-and-operating-checks) for daily peak vehicle requirements, scheduled hours and layover checks. Supply [Census inputs](PLANNING_RUNNER.md#systemwide-demographics-and-title-vi) to compare systemwide demographics and flag affected minority routes and minority-area stops.
 
 ## Open data standards and portability
 

@@ -250,6 +250,11 @@ HOUSEHOLD_UNIVERSE_COUNTS: frozenset[str] = frozenset(
         "40k_45k",
         "45k_50k",
         "50k_60k",
+        "60k_75k",
+        "75k_100k",
+        "100k_125k",
+        "125k_150k",
+        "150k_200k",
         "low_income",
         # B08201 household size by vehicles available
         "all_hhs",
@@ -957,6 +962,13 @@ def _build_tract_df(inp: _TractInputs) -> pd.DataFrame:
                 "B19001_009E": "40k_45k",
                 "B19001_010E": "45k_50k",
                 "B19001_011E": "50k_60k",
+                # Retain all finite bands for agency-specific thresholds. The
+                # existing low_income field still counts households below $60k.
+                "B19001_012E": "60k_75k",
+                "B19001_013E": "75k_100k",
+                "B19001_014E": "100k_125k",
+                "B19001_015E": "125k_150k",
+                "B19001_016E": "150k_200k",
             },
         )
         dfs.append(_derive_income(income))
@@ -1784,6 +1796,7 @@ def attach_demographics_to_blocks(
                 hh_col,
             )
         merged["total_hh"] = households.fillna(housing_units)
+        merged["hh_source"] = np.where(households.isna(), "HOUSING20", "H9")
     else:
         logging.warning(
             "No block-level H9 table was supplied, so total_hh is TIGER %s: ALL housing "
@@ -1793,6 +1806,7 @@ def attach_demographics_to_blocks(
             hh_col,
         )
         merged["total_hh"] = housing_units
+        merged["hh_source"] = "HOUSING20"
 
     if block_jobs is not None and not block_jobs.empty:
         merged = merged.merge(

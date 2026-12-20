@@ -8,7 +8,7 @@ gtfs_stop_diff.py directly with its after_routes scope.
 Outputs
 -------
 A review linking the route and stop comparisons, weekday stop impacts and
-optional GIS and operating reports. Use a fresh output folder for each comparison.
+optional GIS, demographic, Title VI and operating reports. Use a fresh output folder.
 
 Typical usage
 -------------
@@ -49,6 +49,8 @@ PRIMARY_STOP_KEY = "stop_id"
 WEEKDAY = "wednesday"
 BUFFER_MILES = None  # Set to 0.25 for optional quarter-mile GIS screening.
 SETTINGS_DIR = None  # Optional folder created by run_planning_tools.py --init
+DEMOGRAPHICS = None  # Optional joined Census block layer
+LOW_INCOME_CUTOFF = None  # Upper edge of an ACS B19001 band, in dollars
 REVIEW_FILENAME = "review.md"
 IMPACTS_FILENAME = "stop_impacts.csv"
 REQUIRE_RUN_LOG = True
@@ -63,7 +65,7 @@ class Unavailable(ValueError):
 
 def operating_settings(folder: Path) -> dict[str, str]:
     """Read the two profile files, without requiring batch inputs or a current feed."""
-    cfg = planning.read_settings(folder, list(planning.OPERATING_SETTINGS))
+    cfg = planning.read_settings(folder, list(planning.OPTIONAL_PROFILE_SETTINGS))
     if cfg["layover_in_revenue_hours"] not in {"true", "false"}:
         raise ValueError("layover_in_revenue_hours must be true or false.")
     if cfg["recovery_basis"] not in {"running_time", "cycle_time"}:
@@ -596,6 +598,66 @@ Recovery uses `{basis}`. A blank layover means the location change is unresolved
 """
 
 
+def demographic_review(
+    args: argparse.Namespace, original: argparse.Namespace, stop_dir: Path, route_dir: Path
+) -> str:
+    """Use one Census source and one distance for both passenger networks."""
+    cfg = getattr(args, "settings", {})
+    folder = args.settings_dir
+    try:
+        paths = {}
+        if args.demographics:
+            paths["demographics"] = str(Path(args.demographics).expanduser().resolve())
+        elif folder and (folder / "input_paths.txt").is_file():
+            inputs = planning.read_settings(folder, ["input_paths"], allow_partial=True)
+            for key in ("demographics", "census_csv", "census_shp"):
+                if inputs[key]:
+                    paths[key] = str((folder / Path(inputs[key]).expanduser()).resolve())
+        if not paths:
+            return (
+                "\nDemographics and Title VI skipped. Supply a joined Census layer "
+                "with `--demographics`.\n"
+            )
+        radius = args.buffer_miles or float(cfg.get("coverage_miles", "0.25"))
+        if not math.isfinite(radius) or radius <= 0:
+            raise ValueError("coverage_miles must be a positive finite distance.")
+        cutoff = (
+            args.low_income_cutoff
+            if args.low_income_cutoff is not None
+            else cfg.get("low_income_cutoff")
+        )
+        if cutoff is not None and cutoff != "":
+            if not str(cutoff).isdigit() or int(cutoff) not in planning.INCOME_LIMITS:
+                raise ValueError(f"low_income_cutoff must be one of {planning.INCOME_LIMITS}.")
+            cutoff = int(cutoff)
+        area = cfg.get("title_vi_service_area")
+        original.coverage = {
+            **paths,
+            "radius_miles": radius,
+            "low_income_cutoff": cutoff or None,
+            "reference": (folder / Path(area).expanduser()).resolve() if area else None,
+            "geography": cfg.get("title_vi_geography", "block_group"),
+        }
+        import pre_service_demographics as demographics
+
+        try:
+            return demographics.review(args, original.coverage, stop_dir, route_dir)
+        except demographics.GEOSException as exc:
+            raise ValueError(f"Check Census and service area geometry. {exc}") from exc
+    except (
+        ImportError,
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        csv.Error,
+        zipfile.BadZipFile,
+        subprocess.CalledProcessError,
+    ) as exc:
+        logging.warning("Demographics and Title VI skipped. %s", exc)
+        return f"\n**Skipped demographics and Title VI.** {exc}\n"
+
+
 def write_run_logs(args: argparse.Namespace) -> None:
     """Record effective arguments with each runner output before publishing the review."""
     source = Path(__file__).resolve()
@@ -613,6 +675,8 @@ def write_run_logs(args: argparse.Namespace) -> None:
         *args.out.glob("*.csv"),
         *args.out.glob("gis/*.shp"),
         *args.out.glob("gis/*.png"),
+        *args.out.glob("census/*.shp"),
+        *args.out.glob("title_vi/*.gpkg"),
     ]:
         try:
             path.with_name(path.stem + "_runlog.txt").write_text(log, encoding="utf-8")
@@ -654,6 +718,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable optional coverage map and shapefiles with this radius",
     )
     parser.add_argument(
+        "--demographics",
+        type=Path,
+        default=DEMOGRAPHICS,
+        help="Joined Census block SHP, ZIP or GeoPackage. Overrides profile Census paths.",
+    )
+    parser.add_argument(
+        "--low-income-cutoff",
+        type=int,
+        default=LOW_INCOME_CUTOFF,
+        choices=planning.INCOME_LIMITS,
+        help="Count households strictly below this ACS B19001 income boundary in dollars",
+    )
+    parser.add_argument(
         "--settings-dir",
         type=Path,
         default=SETTINGS_DIR,
@@ -687,6 +764,9 @@ def passenger_review(args: argparse.Namespace, original: argparse.Namespace) -> 
         major_schedules = "unavailable"
         logging.warning(findings)
     warnings = "".join(f"\n\n- {warning}" for warning in stops["warnings"])
+    demographics = demographic_review(
+        args, original, args.out / stop_book.parent, args.out / route_book.parent
+    )
     return f"""# Pre-service change review
 
 - Before `{original.before}` ({routes["before_date_range"]})
@@ -714,7 +794,8 @@ ID match candidates. Check these before interpreting a missing ID as a closure.
 - Major schedule changes {major_schedules}
 
 [Inspect route details]({route_book.as_posix()}) for minor changes and other flags.
-Categories can overlap. This screen does not assess ridership, equity or operating feasibility.
+Categories can overlap. This screen does not measure ridership or establish operating feasibility.
+{demographics}
 """
 
 
