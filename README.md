@@ -16,6 +16,8 @@ The existing planning batch runner already brings together scheduled service, op
 
 Individual scripts remain available for targeted analyses without running a comprehensive system assessment.
 
+For a [service change pre-check](PLANNING_RUNNER.md#service-change-pre-check), compare two complete GTFS feeds with `run_pre_service_change.py`. Start with the stop and route review. Add a buffer distance for a map and shapefiles of coverage gained, lost and retained.
+
 ## Open data standards and portability
 
 The project's analytical tools are built around common, documented data structures wherever possible.
