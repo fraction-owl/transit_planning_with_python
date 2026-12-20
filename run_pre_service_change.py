@@ -8,7 +8,7 @@ gtfs_stop_diff.py directly with its after_routes scope.
 Outputs
 -------
 A review linking the route and stop comparisons, weekday stop impacts and
-optional GIS outputs. Use a fresh output folder for each comparison.
+optional GIS and operating reports. Use a fresh output folder for each comparison.
 
 Typical usage
 -------------
@@ -28,11 +28,16 @@ import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import datetime
+from decimal import Decimal
+from itertools import pairwise
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
+import run_planning_tools as planning
 from run_planning_tools import names, notebook_safe_argv, rows, table
+from scripts.gtfs_exports import scheduled_service_hours as hours
 from scripts.stop_analysis.gtfs_route_diff import pick_representative_weekday_services
 
 # CONFIGURATION
@@ -43,6 +48,7 @@ OUTPUT_DIR = None  # New or empty folder
 PRIMARY_STOP_KEY = "stop_id"
 WEEKDAY = "wednesday"
 BUFFER_MILES = None  # Set to 0.25 for optional quarter-mile GIS screening.
+SETTINGS_DIR = None  # Optional folder created by run_planning_tools.py --init
 REVIEW_FILENAME = "review.md"
 IMPACTS_FILENAME = "stop_impacts.csv"
 REQUIRE_RUN_LOG = True
@@ -53,6 +59,94 @@ TOOLS = Path(__file__).resolve().parent / "scripts" / "stop_analysis"
 
 class Unavailable(ValueError):
     """A comparison would be misleading with these data."""
+
+
+def operating_settings(folder: Path) -> dict[str, str]:
+    """Read the two profile files, without requiring batch inputs or a current feed."""
+    cfg = planning.read_settings(folder, list(planning.OPERATING_SETTINGS))
+    if cfg["layover_in_revenue_hours"] not in {"true", "false"}:
+        raise ValueError("layover_in_revenue_hours must be true or false.")
+    if cfg["recovery_basis"] not in {"running_time", "cycle_time"}:
+        raise ValueError("recovery_basis must be running_time or cycle_time.")
+    limits = ("min_recovery_pct", "target_recovery_pct", "max_recovery_pct")
+    for key in ("spare_ratio_pct", "min_layover_minutes", "min_interline_minutes", *limits):
+        if cfg[key]:
+            try:
+                value = float(cfg[key])
+            except ValueError:
+                value = math.nan
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key} must be a finite nonnegative number.")
+    ordered = [float(cfg[key]) for key in limits if cfg[key]]
+    if ordered != sorted(ordered):
+        raise ValueError("Expected min_recovery_pct <= target_recovery_pct <= max_recovery_pct.")
+    return cfg
+
+
+def passenger_inputs(args: argparse.Namespace, folder: Path) -> argparse.Namespace:
+    """Stage passenger comparisons and keep the resolved route IDs for operations."""
+    args.settings = operating_settings(args.settings_dir)
+    args.primary_stop_key = args.primary_stop_key or args.settings["stop_key"]
+    args.route_lists = {}
+    key = args.settings["route_key"]
+    feeds = {
+        side: planning.inspect_feed(getattr(args, side), args.primary_stop_key)
+        for side in ("before", "after")
+    }
+    lists = {}
+    for name in ("non_revenue_routes", planning.OPERATING):
+        source = args.settings_dir / f"{name}.txt"
+        entries = planning.lines(source) if source.exists() else []
+        resolved: dict[str, set[str]] = {side: set() for side in feeds}
+        for line in entries:
+            entry = line.split("#", 1)[0].strip()
+            found = False
+            for side, feed in feeds.items():
+                matches = planning.route_matches(entry, feed.routes, key)
+                if key == "auto" and len(matches) > 1:
+                    raise ValueError(f"{source.name}: ambiguous route {entry!r} in {side}.")
+                resolved[side].update(matches)
+                found |= bool(matches)
+            if not found:
+                raise ValueError(f"{source.name}: route {entry!r} matches neither feed.")
+        lists[name] = resolved
+
+    passenger = argparse.Namespace(**vars(args))
+    for side, feed in feeds.items():
+        excluded = lists["non_revenue_routes"][side]
+        operating = lists[planning.OPERATING][side]
+        if operating - excluded:
+            raise ValueError(
+                f"{planning.OPERATING}.txt must be a subset of non_revenue_routes.txt."
+            )
+        args.route_lists[side] = {"excluded": sorted(excluded), "operating": sorted(operating)}
+        if not excluded:
+            continue
+        if not feed.routes.keys() - excluded:
+            raise ValueError(f"Route filters remove every route in {side}.")
+        path = getattr(args, side)
+        inv = planning.Inventory(feed, excluded=sorted(excluded))
+        inv.omit_trips = {
+            row["trip_id"]
+            for row in rows(path, "trips.txt", "route_id trip_id")
+            if row["route_id"] in excluded
+        }
+        destination = folder / f"{side}.zip"
+        planning.schedule_tables(
+            path,
+            inv,
+            destination,
+            (
+                "agency.txt",
+                "shapes.txt",
+                "feed_info.txt",
+                "fare_rules.txt",
+                "fare_attributes.txt",
+                "frequencies.txt",
+            ),
+        )
+        setattr(passenger, side, destination)
+    return passenger
 
 
 def compare(kind: str, args: argparse.Namespace, *options: str) -> tuple[dict, Path]:
@@ -330,6 +424,178 @@ Straight-line buffers in {crs.to_string()} include unchanged service and count o
 Walking routes and barriers may change actual access."""
 
 
+def check_turn(earlier: dict, later: dict, places: dict, cfg: dict[str, str]) -> dict:
+    """Evaluate one passenger turn, leaving different-location gaps unclassified."""
+    interline = earlier["route_id"] != later["route_id"]
+    gap = later["start"] - earlier["end"]
+    runtime = earlier["end"] - earlier["start"]
+    row = dict(
+        block_id=earlier["block_id"],
+        trip_id=earlier["trip_id"],
+        next_trip_id=later["trip_id"],
+        route_id=earlier["route_id"],
+        next_route_id=later["route_id"],
+        interline=interline,
+        running_minutes=runtime / 60,
+        gap_minutes=gap / 60,
+        layover_minutes=None,
+        recovery_pct=None,
+        minutes_check="",
+        recovery_check="",
+        target_check="",
+    )
+    if (
+        not earlier["last_stop"]
+        or not later["first_stop"]
+        or not hours.same_place(earlier["last_stop"], later["first_stop"], places)
+    ):
+        return row
+    minutes = gap / 60
+    denominator = runtime + gap if cfg["recovery_basis"] == "cycle_time" else runtime
+    pct = 100 * gap / denominator
+    row.update(layover_minutes=minutes, recovery_pct=pct)
+    minimum = cfg["min_interline_minutes" if interline else "min_layover_minutes"]
+    if minimum:
+        row["minutes_check"] = "below" if minutes < float(minimum) else "met"
+    low, high = cfg["min_recovery_pct"], cfg["max_recovery_pct"]
+    if low and pct < float(low):
+        row["recovery_check"] = "below"
+    elif high and pct > float(high):
+        row["recovery_check"] = "above"
+    elif low or high:
+        row["recovery_check"] = "within"
+    if cfg["target_recovery_pct"]:
+        row["target_check"] = "below" if pct < float(cfg["target_recovery_pct"]) else "met"
+    return row
+
+
+def operating_day(
+    movements: pd.DataFrame, places: dict, routes: dict[str, list[str]], cfg: dict[str, str]
+) -> tuple[dict, list[dict]]:
+    """Count simultaneous GTFS block spans and screen turns for one active service set."""
+    internal = movements["route_id"].isin(routes["operating"])
+    discarded = movements["route_id"].isin(routes["excluded"]) & ~internal
+    kept = movements.loc[~discarded].copy()
+    if kept.empty:
+        raise Unavailable("No passenger or designated operating work.")
+    if kept["block_id"].str.strip().eq("").any():
+        raise Unavailable("Missing block IDs.")
+    if kept["block_id"].isin(movements.loc[discarded, "block_id"]).any():
+        raise Unavailable("A discarded trip shares a retained block.")
+    if (kept["end"] <= kept["start"]).any():
+        raise Unavailable("Nonpositive trip duration.")
+    if routes["operating"]:
+        kept["service_set"] = "active"
+        hours.classify_operating_work(kept, routes["operating"])
+
+    changes: Counter[int] = Counter()
+    turns = []
+    for _, block in kept.sort_values(["start", "end"]).groupby("block_id"):
+        legs = block.to_dict("records")
+        changes[legs[0]["start"]] += 1
+        changes[legs[-1]["end"]] -= 1
+        for earlier, later in pairwise(legs):
+            if earlier["end"] > later["start"]:
+                raise Unavailable(f"Overlapping trips on block {earlier['block_id']}.")
+            if earlier["category"] == "revenue":
+                turns.append(check_turn(earlier, later, places, cfg))
+
+    # Sum starts and ends at the same second together. Touching blocks do not overlap.
+    out = peak = 0
+    for second in sorted(changes):
+        out += changes[second]
+        peak = max(peak, out)
+    durations = (kept["end"] - kept["start"]) / 3600
+    revenue = kept["category"].eq("revenue")
+    passenger = durations[revenue].sum()
+    layover = sum(t["layover_minutes"] or 0 for t in turns) / 60
+    unresolved = sum(t["gap_minutes"] for t in turns if t["layover_minutes"] is None) / 60
+    include_layover = cfg["layover_in_revenue_hours"] == "true"
+    result = dict(
+        pvr=peak,
+        passenger_trip_hours=passenger,
+        operating_non_revenue_hours=durations[~revenue].sum(),
+        scheduled_trip_hours=durations.sum(),
+        layover_hours=layover,
+        unresolved_gap_hours=unresolved,
+        vehicle_revenue_hours=passenger + (layover if include_layover else 0),
+    )
+    if cfg["spare_ratio_pct"]:
+        spares = math.ceil(peak * Decimal(cfg["spare_ratio_pct"]) / 100)
+        result.update(spares=spares, estimated_fleet=peak + spares)
+    return result, turns
+
+
+def operating_review(args: argparse.Namespace) -> str:
+    """Calculate each schedule pattern once and map it to all its GTFS service dates."""
+    days, turns, notes = [], [], []
+    ratio = args.settings["spare_ratio_pct"]
+    for side in ("before", "after"):
+        routes = args.route_lists[side]
+        notes.append(
+            f"- {side.title()} passenger exclusions include "
+            f"{', '.join(routes['excluded']) or 'no routes'}. "
+            f"Operations retain {', '.join(routes['operating']) or 'none of these routes'}."
+        )
+        try:
+            schedule = hours.load_schedule(getattr(args, side), None)
+        except (KeyError, ValueError) as exc:
+            notes.append(f"- **Skipped {side} operations.** {exc}")
+            continue
+        active = defaultdict(list)
+        for service in sorted(set(schedule.movements["service_id"])):
+            for date in schedule.active_dates.get(service, set()):
+                active[date].append(service)
+        if not active:
+            notes.append(f"- **Skipped {side} operations.** No active service dates.")
+        cache = {}
+        for date, services in sorted(active.items()):
+            pattern = tuple(services)
+            if pattern not in cache:
+                label = {"feed": side, "service_ids": "|".join(services)}
+                movements = schedule.movements[schedule.movements["service_id"].isin(services)]
+                try:
+                    totals, gaps = operating_day(
+                        movements, schedule.stop_places, routes, args.settings
+                    )
+                    turns.extend({**label, **gap} for gap in gaps)
+                    cache[pattern] = {**label, "skipped_reason": "", **totals}
+                except ValueError as exc:
+                    cache[pattern] = {**label, "skipped_reason": str(exc)}
+                    notes.append(f"- **Skipped {side} services {label['service_ids']}.** {exc}")
+            days.append({"date": date.isoformat(), "day": date.strftime("%A"), **cache[pattern]})
+        valid = [entry for entry in cache.values() if not entry["skipped_reason"]]
+        if valid:
+            peak = max(valid, key=lambda entry: entry["pvr"])
+            fleet = (
+                f" With {ratio}% spares the estimated fleet is {peak['estimated_fleet']}."
+                if ratio
+                else ""
+            )
+            notes.append(
+                f"- {side.title()} maximum PVR across screened dates is {peak['pvr']}.{fleet}"
+            )
+    if days:
+        pd.DataFrame(days).to_csv(
+            args.out / "operating_days.csv", index=False, encoding="utf-8-sig"
+        )
+        notes.append("- [Operating totals by service date](operating_days.csv)")
+    if turns:
+        pd.DataFrame(turns).to_csv(args.out / "layovers.csv", index=False, encoding="utf-8-sig")
+        notes.append("- [Passenger turns by service pattern](layovers.csv)")
+    basis = args.settings["recovery_basis"]
+    details = "\n".join(notes)
+    return f"""
+## Operations
+
+PVR counts blocks from first departure to last arrival, including gaps. Spares are separate.
+GTFS may omit garage movements and releases. Check blocking before using the estimates.
+Recovery uses `{basis}`. A blank layover means the location change is unresolved.
+
+{details}
+"""
+
+
 def write_run_logs(args: argparse.Namespace) -> None:
     """Record effective arguments with each runner output before publishing the review."""
     source = Path(__file__).resolve()
@@ -372,8 +638,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--primary-stop-key",
         choices=("stop_id", "stop_code"),
-        default=PRIMARY_STOP_KEY,
-        help="Unique stop identifier in both feeds",
+        default=None,
+        help="Override profile stop_key (otherwise stop_id without a profile)",
     )
     parser.add_argument(
         "--weekday",
@@ -387,59 +653,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=BUFFER_MILES,
         help="Enable optional coverage map and shapefiles with this radius",
     )
+    parser.add_argument(
+        "--settings-dir",
+        type=Path,
+        default=SETTINGS_DIR,
+        help="Read agency rules and non-revenue lists and include operating checks",
+    )
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run both checks and publish the review only when both succeed."""
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
-    args = build_arg_parser().parse_args(notebook_safe_argv(argv))
-    if not all((args.before, args.after, args.out)):
-        logging.error("Set --before, --after and --out. See --help for details.")
-        return 2
-    if args.buffer_miles is not None and (
-        not math.isfinite(args.buffer_miles) or args.buffer_miles <= 0
-    ):
-        logging.error("--buffer-miles must be a positive, finite distance.")
-        return 2
-    args.before, args.after, args.out = (
-        Path(p).resolve() for p in (args.before, args.after, args.out)
+def passenger_review(args: argparse.Namespace, original: argparse.Namespace) -> str:
+    """Compare both passenger schedules and cite the original feed paths."""
+    stops, stop_book = compare(
+        "stop",
+        args,
+        "--scope",
+        "all_stops",
+        "--route-context",
+        "--primary-stop-key",
+        args.primary_stop_key,
     )
-    if any(path == args.out or path in args.out.parents for path in (args.before, args.after)):
-        logging.error("Choose an output folder outside both feeds.")
-        return 2
+    routes, route_book = compare("route", args, "--weekday", args.weekday)
+    if any(stops[f"{side}_inventory_routes"] is None for side in ("before", "after")):
+        raise ValueError("Route context unavailable. Check the stop log for broken references.")
     try:
-        if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
-            logging.error("Choose an empty output folder to avoid mixing runs.")
-            return 2
-        args.out.mkdir(parents=True, exist_ok=True)
-        stops, stop_book = compare(
-            "stop",
-            args,
-            "--scope",
-            "all_stops",
-            "--route-context",
-            "--primary-stop-key",
-            args.primary_stop_key,
+        findings = service_review(args, stop_book, route_book)
+        major_schedules = routes["schedule_major_count"]
+    except Unavailable as exc:
+        findings = (
+            f"**Skipped weekday stop impacts and GIS.** {exc} "
+            "Disregard schedule counts in the route workbook."
         )
-        routes, route_book = compare("route", args, "--weekday", args.weekday)
-        if any(stops[f"{side}_inventory_routes"] is None for side in ("before", "after")):
-            raise ValueError("Route context unavailable. Check the stop log for broken references.")
-        try:
-            findings = service_review(args, stop_book, route_book)
-            major_schedules = routes["schedule_major_count"]
-        except Unavailable as exc:
-            findings = (
-                f"**Skipped weekday stop impacts and GIS.** {exc} "
-                "Disregard schedule counts in the route workbook."
-            )
-            major_schedules = "unavailable"
-            logging.warning(findings)
-        warnings = "".join(f"\n\n- {warning}" for warning in stops["warnings"])
-        report = f"""# Pre-service change review
+        major_schedules = "unavailable"
+        logging.warning(findings)
+    warnings = "".join(f"\n\n- {warning}" for warning in stops["warnings"])
+    return f"""# Pre-service change review
 
-- Before `{args.before}` ({routes["before_date_range"]})
-- After `{args.after}` ({routes["after_date_range"]})
+- Before `{original.before}` ({routes["before_date_range"]})
+- After `{original.after}` ({routes["after_date_range"]})
 
 **Verify that both feeds cover the complete network.** Omitted routes can look like cuts.{warnings}
 
@@ -465,6 +716,41 @@ ID match candidates. Check these before interpreting a missing ID as a closure.
 [Inspect route details]({route_book.as_posix()}) for minor changes and other flags.
 Categories can overlap. This screen does not assess ridership, equity or operating feasibility.
 """
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run both checks and publish the review only when both succeed."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+    args = build_arg_parser().parse_args(notebook_safe_argv(argv))
+    if not all((args.before, args.after, args.out)):
+        logging.error("Set --before, --after and --out. See --help for details.")
+        return 2
+    if args.buffer_miles is not None and (
+        not math.isfinite(args.buffer_miles) or args.buffer_miles <= 0
+    ):
+        logging.error("--buffer-miles must be a positive, finite distance.")
+        return 2
+    args.before, args.after, args.out = (
+        Path(p).resolve() for p in (args.before, args.after, args.out)
+    )
+    if any(path == args.out or path in args.out.parents for path in (args.before, args.after)):
+        logging.error("Choose an output folder outside both feeds.")
+        return 2
+    try:
+        if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):
+            logging.error("Choose an empty output folder to avoid mixing runs.")
+            return 2
+        args.out.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="passenger-") as temporary:
+            if args.settings_dir:
+                args.settings_dir = Path(args.settings_dir).resolve()
+                passenger = passenger_inputs(args, Path(temporary))
+            else:
+                args.primary_stop_key = args.primary_stop_key or PRIMARY_STOP_KEY
+                passenger = args
+            report = passenger_review(passenger, args)
+        if args.settings_dir:
+            report += operating_review(args)
         write_run_logs(args)
         review = args.out / REVIEW_FILENAME
         review.write_text(report, encoding="utf-8")

@@ -277,7 +277,7 @@ JOBS = {
         "scheduled",
         "gtfs_exports/scheduled_service_hours",
         "pandas openpyxl",
-        "tods holidays exclusions period tods_flag",
+        "tods holidays exclusions period tods_flag layover_policy",
     ),
     "tides_qaqc": Job(
         "operations", "operations_tools/tides_qaqc", "", "period exclusions tides_routes"
@@ -317,6 +317,34 @@ JOBS = {
     ),
 }
 SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
+# Blank thresholds mean no agency rule. Keep suggested values in comments only.
+OPERATING_SETTINGS = {
+    "agency_settings": {"spare_ratio_pct": "", "layover_in_revenue_hours": "true"},
+    "service_standards": {
+        "min_layover_minutes": "",
+        "min_interline_minutes": "",
+        "min_recovery_pct": "",
+        "target_recovery_pct": "",
+        "max_recovery_pct": "",
+        "recovery_basis": "running_time",
+    },
+}
+OPERATING_GUIDE = {
+    "agency_settings": """# Optional examples. Omit spare_ratio_pct to report PVR alone.
+# spare_ratio_pct = 20
+# layover_in_revenue_hours = true
+""",
+    "service_standards": """# Optional examples for the pre-service review. Set only adopted rules.
+# min_layover_minutes = 5
+# min_interline_minutes = 3
+# min_recovery_pct = 10
+# target_recovery_pct = 15
+# max_recovery_pct = 20
+# recovery_basis = running_time
+# Use cycle_time to include the layover in the denominator.
+""",
+}
+
 # Settings files written before a key existed fall back to its default.
 OPTIONAL_SETTINGS = {
     "census_csv",
@@ -364,10 +392,11 @@ def templates(folder: Path, sample: bool = False) -> None:
             + (f'{k} = ""\n' if k.startswith(("clever_", "census_")) and not v else f"{k} = {v}\n")
             for k, v in settings.items()
         )
+        files[name] += OPERATING_GUIDE.get(name, "")
     for name in LISTS:
         files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
     files[OPERATING] = (
-        "# Optional subset of non_revenue_routes.txt for the hours report.\n"
+        "# Subset of non_revenue_routes.txt for hours and pre-service PVR.\n"
         "# List only isolated internal operating blocks, one route per line.\n"
     )
     files["holidays"] = "# Optional additional Holiday dates, one YYYY-MM-DD per line.\n"
@@ -412,22 +441,37 @@ def current_feed(path: Path) -> Path:
     return candidates[0].resolve()
 
 
-def settings_from(folder: Path) -> dict[str, str]:
-    """Read the four key/value files and check the settings every job shares."""
+def read_settings(folder: Path, sections: Sequence[str]) -> dict[str, str]:
+    """Read the requested sections without resolving any batch input paths."""
     cfg: dict[str, str] = {}
-    for section, defaults in DEFAULTS.items():
+    for section in sections:
+        defaults = DEFAULTS[section]
+        optional = OPERATING_SETTINGS.get(section, {})
         path = folder / f"{section}.txt"
         for line in lines(path):
             key, sep, value = line.partition("=")
             key = key.strip().lower()
-            if not sep or key not in defaults or key in cfg:
+            if not sep or (key not in defaults and key not in optional) or key in cfg:
                 raise ValueError(f"{path.name}: duplicate or unknown setting {key!r}")
             cfg[key] = value.strip().strip('"')
+        for key, fallback in optional.items():
+            cfg.setdefault(key, fallback)
         for key in OPTIONAL_SETTINGS & defaults.keys():
             cfg.setdefault(key, defaults[key])
         missing = defaults.keys() - cfg.keys()
         if missing:
             raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
+    if "agency_settings" in sections:
+        if cfg["stop_key"] not in {"stop_code", "stop_id"}:
+            raise ValueError("stop_key must be one of ['stop_code', 'stop_id']")
+        if cfg["route_key"] not in ROUTE_KEYS:
+            raise ValueError(f"route_key must be one of {sorted(ROUTE_KEYS)}")
+    return cfg
+
+
+def settings_from(folder: Path) -> dict[str, str]:
+    """Read the four key/value files and check the settings every job shares."""
+    cfg = read_settings(folder, list(DEFAULTS))
     for key in DEFAULTS["input_paths"]:
         if cfg[key]:
             path = folder / Path(cfg[key]).expanduser()
@@ -442,14 +486,8 @@ def settings_from(folder: Path) -> dict[str, str]:
         cfg["gtfs_current"] = resolved
     if not cfg["gtfs"]:
         raise ValueError("Set gtfs_current or gtfs in input_paths.txt to a GTFS directory or ZIP.")
-    options = {
-        "stop_key": {"stop_code", "stop_id"},
-        "route_key": set(ROUTE_KEYS),
-        "exclude_events": {"true", "false"},
-    }
-    for key, allowed in options.items():
-        if cfg[key] not in allowed:
-            raise ValueError(f"{key} must be one of {sorted(allowed)}")
+    if cfg["exclude_events"] not in {"true", "false"}:
+        raise ValueError("exclude_events must be one of ['false', 'true']")
     return cfg
 
 
@@ -597,6 +635,7 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         "otp_target": lambda: positive("otp_target_pct", 100),
         "coverage_miles": lambda: positive("coverage_miles"),
         "tods_flag": lambda: choice("tods_movements_complete", {"true", "false"}),
+        "layover_policy": lambda: choice("layover_in_revenue_hours", {"true", "false"}),
         "stop_scope": lambda: choice("stop_scope", {"all_stops", "after_routes"}),
     }
     problems = {}
@@ -1428,7 +1467,9 @@ def inspect_stop_inputs(
         inv.notes["stop_ridership"] = f"{metric} by {key} from {ridership.name}."
 
 
-def schedule_tables(path: Path, inv: Inventory, destination: Path) -> None:
+def schedule_tables(
+    path: Path, inv: Inventory, destination: Path, extra_tables: Sequence[str] = ()
+) -> None:
     """Stage the filtered schedule tables without modifying the feed."""
     files = names(path)
     with zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -1439,6 +1480,7 @@ def schedule_tables(path: Path, inv: Inventory, destination: Path) -> None:
             "trips.txt",
             "stops.txt",
             "stop_times.txt",
+            *extra_tables,
         ):
             if name not in files:
                 continue
@@ -1554,6 +1596,7 @@ def arguments(
             use_federal_holidays=False,
             holiday_dates=[d.replace("-", "") for d in inv.holidays],
             tods_movements_complete=cfg["tods_movements_complete"] == "true",
+            layover_in_revenue_hours=cfg["layover_in_revenue_hours"] == "true",
         )
         if inv.operating_trips:
             opts["operating_routes"] = inv.routes[OPERATING]

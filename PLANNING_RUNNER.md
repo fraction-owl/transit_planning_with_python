@@ -53,7 +53,7 @@ python run_pre_service_change.py --before sample_data/gtfs/historical/dc_2024.zi
 
 Open `planning_runs/dc_change/review.md`. The example drops route 15 and adds route 40. On a representative Wednesday, 70 stops lose all trips, 176 gain service and 158 gain trips. The 2025 and 2026 feeds give a fare-only control with no stop service changes.
 
-For agency data, supply GTFS ZIPs or extracted folders and a new or empty output folder outside both feeds. This entry point takes its own arguments independently of the batch settings. In a notebook, run the following from the repository root.
+For agency data, supply GTFS ZIPs or extracted folders and a new or empty output folder outside both feeds. The pre-check reads agency settings only when given `--settings-dir`. In a notebook, run the following from the repository root.
 
 ```python
 from run_pre_service_change import main
@@ -65,10 +65,36 @@ main(["--before", "current.zip", "--after", "proposal.zip",
 
 - **Inventory.** The stop workbook compares all stops by `stop_id` by default. Use `stop_code` if codes are stable and IDs change. The chosen key must be populated and unique in both feeds. Check nearby ID matches and relocations before treating a loss as a closure.
 - **Scheduled service.** The route workbook covers route changes across the feeds and schedule changes on a representative weekday. Choose Monday through Friday in lowercase. Each feed uses the middle date of the most common active service pattern for that weekday, including calendar exceptions.
-- **Stop impacts.** `stop_impacts.csv` lists each added, removed, modified or flagged stop and each stop with a change in trips by route. A loop counts once per trip per stop. Calls prohibiting both pickup and drop-off are excluded. The route comparison's matched ID changes are respected. `redistributed` means the same total with a different route mix. Times can shift without changing these counts. Ridership, Title VI and operating checks remain [follow-up work](https://github.com/fraction-owl/transit_planning_with_python/issues/478).
+- **Stop impacts.** `stop_impacts.csv` lists each added, removed, modified or flagged stop and each stop with a change in trips by route. A loop counts once per trip per stop. Calls prohibiting both pickup and drop-off are excluded. The route comparison's matched ID changes are respected. `redistributed` means the same total with a different route mix. Times can shift without changing these counts. Ridership, Title VI and bus stop conflict checks remain [follow-up work](https://github.com/fraction-owl/transit_planning_with_python/issues/478).
 - **Optional GIS.** Add `--buffer-miles 0.25` with the GeoPandas and Matplotlib stack in `requirements.txt` for `gis/map.png`, `gis/coverage.shp` and, when available, `gis/stops.shp`. Keep all shapefile companion files together. Each mapped stop has one point per feed where it has valid coordinates. All served stops contribute to the coverage calculation. Each network's buffers are dissolved in a common local UTM projection before comparison. Use this straight-line approximation for a local network. It cannot account for barriers or actual walking paths.
 
 If either weekday lacks usable trips, has missing stop times or uses frequency templates, the review flags the skipped analysis and keeps both workbooks. Missing GIS packages or invalid served-stop coordinates skip the map and layers. A failed comparison returns a nonzero exit code and leaves no new review. Read the tool logs and rerun in a fresh folder.
+
+### Optional agency rules and operating checks
+
+Create a profile with `python run_planning_tools.py --init` or use an existing one. The pre-check reads `agency_settings.txt`, `service_standards.txt` and the two non-revenue route lists. The feeds still come from the command line. Use `--primary-stop-key` to override the profile's `stop_key`.
+
+```shell
+python run_pre_service_change.py --before current.zip --after proposal.zip --out planning_runs/review --settings-dir planning_settings
+```
+
+List all internal routes in `non_revenue_routes.txt`. The runner removes their trips from the passenger comparisons and coverage while keeping the full physical stop inventory. Repeat only actual operating work in `operating_non_revenue_routes.txt` to count it in peak vehicle requirement (PVR) and scheduled trip hours. Test routes belong only on the first list. A route may exist in just one feed. The runner uses the profile's `route_key` and records resolved IDs and effective rules in the run logs.
+
+The commented examples in [agency_settings.txt](planning_settings_example/agency_settings.txt) and [service_standards.txt](planning_settings_example/service_standards.txt) are optional. Existing profiles work unchanged. Copy the lines you need into older profiles and remove the leading `#` to enable them.
+
+| File | Setting | How the runner uses it |
+| --- | --- | --- |
+| `agency_settings.txt` | `spare_ratio_pct` | Leave unset for raw PVR alone. With a value, spares equal PVR times the percent divided by 100, rounded up. Estimated fleet equals PVR plus spares. Zero explicitly requests no spares. |
+| `agency_settings.txt` | `layover_in_revenue_hours` | Defaults to `true`. Set to `false` to omit same-place layover from vehicle revenue hours in both the pre-check and the batch hours report. |
+| `service_standards.txt` | `min_layover_minutes`, `min_interline_minutes` | Separate minimums for same-route and route-changing turns. Each applies only when supplied. |
+| `service_standards.txt` | `recovery_basis` | `running_time` (default) divides the layover by the preceding trip duration. `cycle_time` divides by that duration plus layover. Multiply by 100 to get percent. |
+| `service_standards.txt` | `min_recovery_pct`, `target_recovery_pct`, `max_recovery_pct` | Set any combination in increasing or equal order. The target has its own comparison. Unset rules leave checks blank. |
+
+Open `operating_days.csv` for each active service date, including weekends and calendar exceptions. PVR counts simultaneous block spans from first departure to last arrival. A block ending as another starts counts once. Scheduled trip hours include designated internal trips. Vehicle revenue hours exclude those trips. Blocks can include long gaps, and GTFS may omit garage movements. Use the standalone PVR and hours reports with TODS for detailed movement analysis.
+
+Open `layovers.csv` for consecutive passenger trips on the same block. Each combination of active service IDs is evaluated once per feed. Join on `feed` and `service_ids` to identify the dates. Only a common stop ID or identical coordinates establish a layover. Other gaps remain unresolved. These checks screen the vehicle schedule and cannot establish operator break compliance.
+
+The review explains skipped checks. Frequency templates prevent operating estimates for the affected feed. Missing blocks, overlapping trips, shared internal blocks and discontinuous internal work prevent estimates for the affected service pattern. Passenger results remain available.
 
 ## Check a historical archive
 

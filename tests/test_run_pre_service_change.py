@@ -8,9 +8,17 @@ import sys
 import zipfile
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
-from run_pre_service_change import Unavailable, main, weekday_service
+from run_planning_tools import templates
+from run_pre_service_change import (
+    Unavailable,
+    main,
+    operating_day,
+    operating_settings,
+    weekday_service,
+)
 
 RUNNER = Path(__file__).resolve().parents[1] / "run_pre_service_change.py"
 
@@ -38,6 +46,147 @@ def simple(path: Path, last: str, lat: str = "38.1") -> Path:
         "R,W,T,0",
         f"T,08:00:00,08:00:00,01,1,,\nT,08:10:00,08:10:00,{last},2,,",
     )
+
+
+@pytest.mark.parametrize(
+    ("section", "line", "problem"),
+    [
+        ("agency_settings", "spare_ratio_pct = -5", "spare_ratio_pct"),
+        ("agency_settings", "layover_in_revenue_hours = yes", "layover_in_revenue_hours"),
+        ("service_standards", "min_layover_minutes = nan", "min_layover_minutes"),
+        ("service_standards", "recovery_basis = span", "recovery_basis"),
+        ("service_standards", "min_recovery_pct = 20\nmax_recovery_pct = 10", "min_recovery"),
+        ("service_standards", "min_recovery_pct = 1\nmin_recovery_pct = 1", "duplicate"),
+    ],
+)
+def test_invalid_operating_settings(tmp_path: Path, section: str, line: str, problem: str) -> None:
+    templates(tmp_path)
+    with (tmp_path / f"{section}.txt").open("a") as f:
+        f.write(line + "\n")
+    with pytest.raises(ValueError, match=problem):
+        operating_settings(tmp_path)
+
+
+def test_turn_checks_and_spares_are_optional(tmp_path: Path) -> None:
+    templates(tmp_path)
+    cfg = operating_settings(tmp_path)
+    routes = {"excluded": [], "operating": []}
+    trips = pd.DataFrame(
+        [
+            ("A", "X", "1", 0, 1200, "a", "b"),
+            ("A", "Y", "2", 1500, 2100, "b", "a"),
+            ("A", "Z", "2", 2220, 2640, "a", "b"),
+            ("A", "U", "2", 2700, 3000, "c", "d"),
+            ("B", "V", "2", 3000, 3600, "d", "e"),
+        ],
+        columns=pd.Index("block_id trip_id route_id start end first_stop last_stop".split()),
+    ).assign(category="revenue")
+    counts, turns = operating_day(trips, {}, routes, cfg)
+    assert counts["pvr"] == 1 and "estimated_fleet" not in counts
+    assert counts["vehicle_revenue_hours"] == pytest.approx((3120 + 420) / 3600)
+    assert counts["unresolved_gap_hours"] == pytest.approx(1 / 60)
+    assert turns[0]["layover_minutes"] == 5 and turns[0]["recovery_pct"] == 25
+    assert not any(turns[0][k] for k in ("minutes_check", "recovery_check", "target_check"))
+    cfg.update(
+        spare_ratio_pct="0",
+        recovery_basis="cycle_time",
+        min_layover_minutes="5",
+        min_interline_minutes="3",
+        min_recovery_pct="17",
+        max_recovery_pct="20",
+        target_recovery_pct="18",
+        layover_in_revenue_hours="false",
+    )
+    counts, turns = operating_day(trips, {}, routes, cfg)
+    assert counts["spares"] == 0 and counts["estimated_fleet"] == 1
+    assert counts["vehicle_revenue_hours"] == pytest.approx(3120 / 3600)
+    assert turns[0]["recovery_pct"] == 20 and turns[0]["recovery_check"] == "within"
+    assert turns[0]["minutes_check"] == turns[0]["target_check"] == "met"
+    assert turns[1]["minutes_check"] == turns[1]["recovery_check"] == "below"
+    assert turns[2]["layover_minutes"] is None and turns[2]["recovery_check"] == ""
+    with pytest.raises(Unavailable, match="discarded trip"):
+        operating_day(trips, {}, {"excluded": ["1"], "operating": []}, cfg)
+    with pytest.raises(ValueError, match="shared operating"):
+        operating_day(trips, {}, {"excluded": ["1"], "operating": ["1"]}, cfg)
+    trips.loc[1, "start"] = 1199
+    with pytest.raises(Unavailable, match="Overlapping"):
+        operating_day(trips, {}, routes, cfg)
+
+
+def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None:
+    folder = tmp_path / "settings"
+    templates(folder)
+    (folder / "non_revenue_routes.txt").write_text("Test\nStandby\n")
+    (folder / "operating_non_revenue_routes.txt").write_text("Standby\n")
+    with (folder / "agency_settings.txt").open("a") as f:
+        f.write("spare_ratio_pct = 20\n")
+    before = simple(tmp_path / "before", "02")
+    after = simple(tmp_path / "after", "02")
+    for path in (before, after):
+        (path / "trips.txt").write_text(
+            "route_id,service_id,trip_id,direction_id,block_id\nR,W,T,0,01\nR,W,U,1,01"
+        )
+        with (path / "stop_times.txt").open("a") as f:
+            f.write("\nU,08:11:00,08:11:00,02,1,,\nU,08:21:00,08:21:00,01,2,,")
+    for route in ("Test", "Standby"):
+        with (after / "routes.txt").open("a") as f:
+            f.write(f"\n{route},{route},Internal,3")
+        with (after / "trips.txt").open("a") as f:
+            f.write(f"\n{route},W,{route},0,{route}")
+        with (after / "stop_times.txt").open("a") as f:
+            f.write(f"\n{route},08:00:00,08:00:00,01,1,,\n{route},09:00:00,09:00:00,02,2,,")
+    out = tmp_path / "out"
+    args = [
+        "--before",
+        str(before),
+        "--after",
+        str(after),
+        "--out",
+        str(out),
+        "--settings-dir",
+        str(folder),
+    ]
+    assert main(args) == 0
+    assert not read_impacts(out, "stop_code")
+    assert "Eliminated 0 · Added 0" in (out / "review.md").read_text()
+    days = pd.read_csv(out / "operating_days.csv")
+    assert days["pvr"].tolist() == [1, 2]
+    assert days["estimated_fleet"].tolist() == [2, 3]
+    assert days["operating_non_revenue_hours"].tolist() == [0, 1]
+    assert days["scheduled_trip_hours"].tolist() == pytest.approx([1 / 3, 4 / 3])
+    assert pd.read_csv(out / "layovers.csv")["layover_minutes"].tolist() == [1, 1]
+    log = (out / "operating_days_runlog.txt").read_text()
+    assert '"spare_ratio_pct": "20"' in log and "Standby" in log
+    assert "Standby" in (after / "trips.txt").read_text()
+
+
+def test_unblocked_feed_keeps_passenger_results(tmp_path: Path) -> None:
+    folder = tmp_path / "settings"
+    templates(folder)
+    before, after = simple(tmp_path / "before", "02"), simple(tmp_path / "after", "03")
+    out = tmp_path / "out"
+    assert (
+        main(
+            [
+                "--before",
+                str(before),
+                "--after",
+                str(after),
+                "--out",
+                str(out),
+                "--settings-dir",
+                str(folder),
+                "--primary-stop-key",
+                "stop_id",
+            ]
+        )
+        == 0
+    )
+    assert read_impacts(out)["02"]["service"] == "lost"
+    days = pd.read_csv(out / "operating_days.csv")
+    assert days["skipped_reason"].eq("Missing block IDs.").all()
+    assert "pvr" not in days and not (out / "layovers.csv").exists()
+    assert "Skipped before services" in (out / "review.md").read_text()
 
 
 def read_impacts(output: Path, key: str = "stop_id") -> dict:

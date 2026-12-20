@@ -5,3 +5,6 @@ timezone = America/New_York
 projected_epsg = 2248
 stop_key = stop_code
 route_key = auto
+# Optional examples. Omit spare_ratio_pct to report PVR alone.
+# spare_ratio_pct = 20
+# layover_in_revenue_hours = true
