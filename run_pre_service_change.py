@@ -8,7 +8,8 @@ gtfs_stop_diff.py directly with its after_routes scope.
 Outputs
 -------
 A review linking the route and stop comparisons, weekday stop impacts and
-optional GIS, demographic, Title VI and operating reports. Use a fresh output folder.
+optional route alignments, stop coverage, demographics, Title VI and operations.
+Use a fresh output folder.
 
 Typical usage
 -------------
@@ -59,6 +60,9 @@ OUTPUT_DIR = None  # New or empty folder
 PRIMARY_STOP_KEY = "stop_id"
 WEEKDAY = "wednesday"
 BUFFER_MILES = None  # Set to 0.25 for optional quarter-mile GIS screening.
+LINEAR_DIFF = None  # True, False or None to follow BUFFER_MILES
+ROUTE_SHAPES = None  # Optional agency route lines for a check against the proposal
+SHP_ROUTE_FIELD = ""  # Blank for one shapefile per route named by route
 SETTINGS_DIR = None  # Optional folder created by run_planning_tools.py --init
 DEMOGRAPHICS = None  # Optional joined Census block layer
 LOW_INCOME_CUTOFF = None  # Upper edge of an ACS B19001 band, in dollars
@@ -205,6 +209,88 @@ def compare(kind: str, args: argparse.Namespace, *options: str) -> tuple[dict, P
         raise FileNotFoundError(workbook)
     data = json.loads(summary.read_text(encoding="utf-8-sig"))
     return data, workbook.relative_to(args.out)
+
+
+def alignment_review(args: argparse.Namespace, *, reference: bool = False) -> str:
+    """Run an independent line comparison on the same passenger feeds as the stop reports."""
+    if reference:
+        folder = args.out / "reference"
+        title = "Proposed routes and agency lines"
+        tool = "gtfs_shp_linear_diff_gpd.py"
+        options = [
+            "--gtfs",
+            args.after,
+            "--route-shapes",
+            args.route_shapes,
+            "--shp-route-field",
+            args.shp_route_field,
+            "--service-day",
+            args.weekday,
+        ]
+        summary, routes = "gtfs_shp_summary.json", "gtfs_shp_route_comparison.csv"
+    else:
+        folder = args.out / "alignments"
+        title = "Route alignment changes"
+        tool = "gtfs_linear_diff_gpd.py"
+        options = ["--before", args.before, "--after", args.after]
+        summary, routes = "linear_diff_summary.json", "routes_linear_changes.csv"
+    folder.mkdir()
+    report = [f"## {title}"]
+    # Keep GEOS errors and optional dependencies isolated from the tabular review.
+    with (folder / "console.log").open("w", encoding="utf-8") as log:
+        result = subprocess.run(
+            [sys.executable, TOOLS / tool, *options, "--output-dir", folder],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    if result.returncode or not (folder / summary).is_file() or not (folder / routes).is_file():
+        logging.warning("%s skipped. See %s/console.log.", title, folder)
+        return (
+            f"## {title}\n\n**Skipped.** Check the [analysis log]({folder.name}/console.log) "
+            "for input or GIS errors. Disregard any partial layers."
+        )
+    stats = json.loads((folder / summary).read_text(encoding="utf-8"))
+    if reference:
+        report.append(
+            f"Pattern selection used {stats['service_date']} ({stats['pattern_rule']}). "
+            f"{stats['match_count']} matched · {stats['mismatch_count']} differed · "
+            f"{stats['missing_from_shp_count']} missing from agency lines · "
+            f"{stats['missing_from_gtfs_count']} missing from the proposal · "
+            f"{stats['no_gtfs_geometry_count']} without usable GTFS geometry."
+        )
+    else:
+        changes = list(rows(folder, routes, "route_label change_kind"))
+        report.append(
+            f"Realigned {stats['realigned_count']} · Added {stats['added_count']} · "
+            f"Removed {stats['eliminated_count']}. Across all passenger trip patterns, "
+            f"{stats['new_len_mi']:,.2f} route miles gained, {stats['retained_len_mi']:,.2f} "
+            f"retained and {stats['eliminated_len_mi']:,.2f} lost. Shared streets count once "
+            "per route here. The network layers combine routes."
+        )
+        report.append(
+            f"Lines within {stats['buffer_tolerance_feet']:g} feet count as matching. "
+            f"The analysis drops overlay fragments under {stats['min_segment_length_feet']:g} "
+            f"feet and flags realignments at {stats['linear_change_min_feet']:g} feet "
+            "of combined gains and losses."
+        )
+        for kind, label in (("realigned", "Realigned routes"), ("no_geometry", "Missing geometry")):
+            names = [row["route_label"] for row in changes if row["change_kind"] == kind]
+            if names:
+                suffix = f" and {len(names) - 20} more" if len(names) > 20 else ""
+                report.append(f"**{label}** · {', '.join(names[:20])}{suffix}")
+        if stats["chord_fallback_route_count"]:
+            report.append(
+                f"**Estimated paths** · {stats['chord_fallback_route_count']} route records "
+                "across both feeds used straight lines between stops."
+            )
+        if stats["no_geometry_count"]:
+            report.append("Missing geometry can understate mileage or create apparent gaps.")
+    report.append(f"[Route results]({folder.name}/{routes}) · [Summary]({folder.name}/{summary})")
+    layers = [f"[{p.stem}]({folder.name}/{p.name})" for p in sorted(folder.glob("*.shp"))]
+    if layers:
+        report.append(" · ".join(layers))
+    return "\n\n".join(report)
 
 
 def service_calendars(
@@ -1300,7 +1386,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--buffer-miles",
         type=float,
         default=BUFFER_MILES,
-        help="Enable optional coverage map and shapefiles with this radius",
+        help="Map stop coverage at this radius and compare route lines unless disabled",
+    )
+    parser.add_argument(
+        "--linear-diff",
+        action=argparse.BooleanOptionalAction,
+        default=LINEAR_DIFF,
+        help="Compare route lines across both GTFS feeds. Enabled with --buffer-miles by default.",
+    )
+    parser.add_argument(
+        "--route-shapes",
+        type=Path,
+        default=ROUTE_SHAPES,
+        help="Also check proposed GTFS against agency route lines (.shp, directory or ZIP)",
+    )
+    parser.add_argument(
+        "--shp-route-field",
+        default=SHP_ROUTE_FIELD,
+        help="Field matching route_short_name. Omit for files named by route.",
     )
     parser.add_argument(
         "--demographics",
@@ -1350,6 +1453,12 @@ def passenger_review(args: argparse.Namespace, original: argparse.Namespace) -> 
         major_schedules = "unavailable"
         logging.warning(findings)
     warnings = "".join(f"\n\n- {warning}" for warning in stops["warnings"])
+    alignments = []
+    if args.linear_diff:
+        alignments.append(alignment_review(args))
+    if args.route_shapes:
+        alignments.append(alignment_review(args, reference=True))
+    line_report = "".join(f"\n{section}\n" for section in alignments)
     demographics = demographic_review(
         args, original, args.out / stop_book.parent, args.out / route_book.parent, eligible
     )
@@ -1376,12 +1485,12 @@ ID match candidates. Check these before interpreting a missing ID as a closure.
 
 - Eliminated {routes["eliminated_count"]} · Added {routes["added_count"]}
 - Rekeyed {routes["rekeyed_count"]}
-- Major alignment changes {routes["alignment_major_count"]}
+- Major alignment changes by stop set {routes["alignment_major_count"]}
 - Major schedule changes {major_schedules}
 
 [Inspect route details]({route_book.as_posix()}) for minor changes and other flags.
 Categories can overlap. This screen does not measure ridership or establish operating feasibility.
-{demographics}
+{line_report}{demographics}
 """
 
 
@@ -1392,6 +1501,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not all((args.before, args.after, args.out)):
         logging.error("Set --before, --after and --out. See --help for details.")
         return 2
+    if args.linear_diff is None:
+        args.linear_diff = args.buffer_miles is not None
+    if args.route_shapes:
+        args.route_shapes = Path(args.route_shapes).expanduser().resolve()
+    elif args.shp_route_field:
+        logging.error("--shp-route-field requires --route-shapes.")
+        return 2
     if args.buffer_miles is not None and (
         not math.isfinite(args.buffer_miles) or args.buffer_miles <= 0
     ):
@@ -1400,8 +1516,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.before, args.after, args.out = (
         Path(p).resolve() for p in (args.before, args.after, args.out)
     )
-    if any(path == args.out or path in args.out.parents for path in (args.before, args.after)):
-        logging.error("Choose an output folder outside both feeds.")
+    sources = (args.before, args.after, args.route_shapes)
+    if any(path == args.out or path in args.out.parents for path in sources if path):
+        logging.error("Choose an output folder outside the input feeds and reference layers.")
         return 2
     try:
         if args.out.exists() and (not args.out.is_dir() or any(args.out.iterdir())):

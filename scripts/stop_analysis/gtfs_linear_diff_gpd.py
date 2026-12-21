@@ -74,6 +74,7 @@ from typing import IO, Any, List, Literal, Optional, Sequence
 
 import geopandas as gpd
 import pandas as pd
+import shapely
 from shapely.geometry import GeometryCollection, LineString, MultiLineString
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import linemerge, unary_union
@@ -688,6 +689,23 @@ def filter_short_lines(lines: Sequence[LineString], min_length_m: float) -> list
     return [line for line in lines if line.length >= min_length_m]
 
 
+def _alignment_buffer(geometry: BaseGeometry, distance: float) -> BaseGeometry:
+    """Buffer fragmented linework without noding all overlapping rings at once."""
+    # Shared shapes can split a full network into hundreds of thousands of
+    # segments. Dissolve each batch before the final union to bound peak memory.
+    batch = 256
+    if not isinstance(geometry, MultiLineString) or len(geometry.geoms) <= batch:
+        return geometry.buffer(distance)
+    parts = shapely.get_parts(geometry)
+    # Match the 16 segments per quarter circle of BaseGeometry.buffer.
+    return shapely.union_all(
+        [
+            shapely.union_all(shapely.buffer(parts[i : i + batch], distance, quad_segs=16))
+            for i in range(0, len(parts), batch)
+        ]
+    )
+
+
 def diff_alignments(
     before_geom: BaseGeometry,
     after_geom: BaseGeometry,
@@ -710,8 +728,8 @@ def diff_alignments(
     Returns:
         ``{"new": [...], "retained": [...], "eliminated": [...]}``.
     """
-    before_buffer = before_geom.buffer(buffer_m)
-    after_buffer = after_geom.buffer(buffer_m)
+    before_buffer = _alignment_buffer(before_geom, buffer_m)
+    after_buffer = _alignment_buffer(after_geom, buffer_m)
     return {
         "new": filter_short_lines(
             extract_lines(after_geom.difference(before_buffer)), min_segment_m
@@ -1242,10 +1260,15 @@ def run(cfg: Config) -> Summary:
         route_stop_sets(after["trips"], after["stop_times"]),
         cfg.rekey_min_jaccard,
     )
+    # A listed route can lack trips. Include it in the inventory and report the
+    # missing geometry separately so the matched and unmatched counts reconcile.
+    paired_count = len(corr.matched) + len(corr.rekeyed)
+    before_count = paired_count + len(corr.eliminated)
+    after_count = paired_count + len(corr.added)
     logging.info(
         "Routes: before=%d after=%d | matched=%d rekeyed=%d eliminated=%d added=%d",
-        len(geoms_before),
-        len(geoms_after),
+        before_count,
+        after_count,
         len(corr.matched),
         len(corr.rekeyed),
         len(corr.eliminated),
@@ -1350,8 +1373,8 @@ def run(cfg: Config) -> Summary:
     logging.info("Wrote: %s", route_log_path)
 
     summary = Summary(
-        before_route_count=len(geoms_before),
-        after_route_count=len(geoms_after),
+        before_route_count=before_count,
+        after_route_count=after_count,
         matched_count=len(corr.matched),
         rekeyed_count=len(corr.rekeyed),
         added_count=len(corr.added),

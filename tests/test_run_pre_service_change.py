@@ -620,3 +620,84 @@ def test_missing_p9_keeps_available_measures(tmp_path: Path) -> None:
     assert pd.isna(totals.loc["minority_population", "before"])
     assert pd.isna(totals.loc["jobs", "after"])
     assert not (tmp_path / "title_vi_routes.csv").exists()
+
+
+def test_route_line_and_agency_comparisons(tmp_path: Path) -> None:
+    """Shape-only reroutes are visible even when the scheduled stops stay the same."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import LineString
+
+    before, after = simple(tmp_path / "old", "02"), simple(tmp_path / "new", "02")
+    for folder, lon in [(before, "-77.0"), (after, "-77.03")]:
+        (folder / "trips.txt").write_text(
+            "route_id,service_id,trip_id,direction_id,shape_id,trip_headsign\nR,W,T,0,A,End"
+        )
+        (folder / "shapes.txt").write_text(
+            "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n"
+            f"A,38,-77,1\nA,38.05,{lon},2\nA,38.10,-77,3"
+        )
+    reference = tmp_path / "routes.shp"
+    gpd.GeoDataFrame(
+        {"LINE": ["1"]}, geometry=[LineString([(-77, 38), (-77.03, 38.05), (-77, 38.1)])], crs=4326
+    ).to_file(reference)
+    out = tmp_path / "results"
+    assert (
+        main(
+            [
+                "--before",
+                str(before),
+                "--after",
+                str(after),
+                "--out",
+                str(out),
+                "--linear-diff",
+                "--route-shapes",
+                str(reference),
+                "--shp-route-field",
+                "LINE",
+            ]
+        )
+        == 0
+    )
+    report = (out / "review.md").read_text(encoding="utf-8")
+    assert "0 stops changed" in report
+    assert "Realigned 1" in report
+    assert "1 matched" in report
+    assert not (out / "gis").exists()
+    assert (out / "alignments/linear_segments_new.shp").exists()
+    assert (out / "alignments/linear_network_eliminated.shp").exists()
+    assert (out / "reference/gtfs_shp_route_comparison.csv").exists()
+    assert all((out / link).is_file() for link in re.findall(r"\]\(([^)]+)\)", report))
+
+
+def test_alignment_fallback_and_reference_failure_are_independent(tmp_path: Path) -> None:
+    pytest.importorskip("geopandas")
+    current = simple(tmp_path / "current", "02")
+    with (current / "routes.txt").open("a") as routes:
+        routes.write("\nU,9,No trips,3")
+    out = tmp_path / "out"
+    assert (
+        main(
+            [
+                "--before",
+                str(current),
+                "--after",
+                str(current),
+                "--out",
+                str(out),
+                "--linear-diff",
+                "--route-shapes",
+                str(tmp_path / "absent.shp"),
+            ]
+        )
+        == 0
+    )
+    report = (out / "review.md").read_text(encoding="utf-8")
+    assert "straight lines between stops" in report
+    assert "Missing geometry** · 9" in report
+    stats = json.loads((out / "alignments/linear_diff_summary.json").read_text())
+    assert stats["before_route_count"] == stats["after_route_count"] == stats["matched_count"] == 2
+    assert "reference/console.log" in report
+    assert "linear_segments_new.shp" not in report
+    assert (out / "alignments/linear_segments_retained.shp").exists()
+    assert (out / "stop_impacts.csv").exists()
