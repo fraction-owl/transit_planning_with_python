@@ -6,6 +6,7 @@ projected_epsg = 2248
 stop_key = stop_code
 route_key = auto
 # Optional examples. Omit spare_ratio_pct to report PVR alone.
+# fiscal_year_start_month = 7
 # spare_ratio_pct = 20
 # layover_in_revenue_hours = true
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.

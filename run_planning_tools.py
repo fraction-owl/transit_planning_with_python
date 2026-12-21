@@ -338,6 +338,7 @@ INCOME_LIMITS = (
 # Blank thresholds mean no agency rule. Keep suggested values in comments only.
 OPTIONAL_PROFILE_SETTINGS = {
     "agency_settings": {
+        "fiscal_year_start_month": "",
         "spare_ratio_pct": "",
         "layover_in_revenue_hours": "true",
         "low_income_cutoff": "",
@@ -345,6 +346,7 @@ OPTIONAL_PROFILE_SETTINGS = {
         "title_vi_geography": "block_group",
     },
     "service_standards": {
+        "min_daily_trips": "",
         "min_layover_minutes": "",
         "min_interline_minutes": "",
         "min_recovery_pct": "",
@@ -355,6 +357,7 @@ OPTIONAL_PROFILE_SETTINGS = {
 }
 OPTIONAL_PROFILE_GUIDE = {
     "agency_settings": """# Optional examples. Omit spare_ratio_pct to report PVR alone.
+# fiscal_year_start_month = 7
 # spare_ratio_pct = 20
 # layover_in_revenue_hours = true
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
@@ -363,6 +366,8 @@ OPTIONAL_PROFILE_GUIDE = {
 # title_vi_geography = block_group
 """,
     "service_standards": """# Optional examples for the pre-service review. Set only adopted rules.
+# Minimum passenger trips per stop on the selected weekday. Blank disables the check.
+min_daily_trips =
 # min_layover_minutes = 5
 # min_interline_minutes = 3
 # min_recovery_pct = 10

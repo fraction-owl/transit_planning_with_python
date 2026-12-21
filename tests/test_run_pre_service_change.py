@@ -6,7 +6,9 @@ import re
 import subprocess
 import sys
 import zipfile
+from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -14,6 +16,7 @@ import pytest
 from run_planning_tools import templates
 from run_pre_service_change import (
     Unavailable,
+    fiscal_year,
     main,
     operating_day,
     operating_settings,
@@ -51,6 +54,8 @@ def simple(path: Path, last: str, lat: str = "38.1") -> Path:
 @pytest.mark.parametrize(
     ("section", "line", "problem"),
     [
+        ("agency_settings", "fiscal_year_start_month = 0", "fiscal_year_start_month"),
+        ("agency_settings", "fiscal_year_start_month = 13", "fiscal_year_start_month"),
         ("agency_settings", "spare_ratio_pct = -5", "spare_ratio_pct"),
         ("agency_settings", "layover_in_revenue_hours = yes", "layover_in_revenue_hours"),
         ("service_standards", "min_layover_minutes = nan", "min_layover_minutes"),
@@ -65,6 +70,27 @@ def test_invalid_operating_settings(tmp_path: Path, section: str, line: str, pro
         f.write(line + "\n")
     with pytest.raises(ValueError, match=problem):
         operating_settings(tmp_path)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "nan"])
+def test_validate_daily_minimum(tmp_path: Path, value: str) -> None:
+    templates(tmp_path)
+    rules = tmp_path / "service_standards.txt"
+    rules.write_text(rules.read_text().replace("min_daily_trips =", f"min_daily_trips = {value}"))
+    with pytest.raises(ValueError, match="positive integer"):
+        operating_settings(tmp_path)
+
+
+def test_optional_rules_and_fiscal_year_rollover(tmp_path: Path) -> None:
+    templates(tmp_path)
+    cfg = operating_settings(tmp_path)
+    assert cfg["min_daily_trips"] == cfg["fiscal_year_start_month"] == ""
+    rules = tmp_path / "service_standards.txt"
+    rules.write_text(rules.read_text().replace("min_daily_trips =", ""))
+    assert operating_settings(tmp_path)["min_daily_trips"] == ""
+    assert fiscal_year(date(2026, 6, 30), 7) == 2026
+    assert fiscal_year(date(2026, 7, 1), 7) == 2027
+    assert fiscal_year(date(2026, 12, 31), 1) == 2026
 
 
 def test_turn_checks_and_spares_are_optional(tmp_path: Path) -> None:
@@ -119,7 +145,7 @@ def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None
     (folder / "non_revenue_routes.txt").write_text("Test\nStandby\n")
     (folder / "operating_non_revenue_routes.txt").write_text("Standby\n")
     with (folder / "agency_settings.txt").open("a") as f:
-        f.write("spare_ratio_pct = 20\n")
+        f.write("spare_ratio_pct = 20\nfiscal_year_start_month = 7\n")
     before = simple(tmp_path / "before", "02")
     after = simple(tmp_path / "after", "02")
     for path in (before, after):
@@ -150,7 +176,9 @@ def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None
     assert not read_impacts(out, "stop_code")
     assert "Eliminated 0 · Added 0" in (out / "review.md").read_text()
     days = pd.read_csv(out / "operating_days.csv")
+    assert days["fiscal_year"].tolist() == [2026, 2026]
     assert days["pvr"].tolist() == [1, 2]
+    assert not (out / "daily_trips.csv").exists()
     assert days["estimated_fleet"].tolist() == [2, 3]
     assert days["operating_non_revenue_hours"].tolist() == [0, 1]
     assert days["scheduled_trip_hours"].tolist() == pytest.approx([1 / 3, 4 / 3])
@@ -384,7 +412,8 @@ def test_network_estimates_use_original_areas_and_unrounded_counts() -> None:
     gpd = pytest.importorskip("geopandas")
     from shapely.geometry import box
 
-    from pre_service_demographics import count_fields, estimate
+    from run_pre_service_change import compare_totals, count_fields
+    from scripts.service_coverage import gtfs_service_demographics_gpd as coverage
 
     blocks = gpd.GeoDataFrame(
         {
@@ -400,11 +429,25 @@ def test_network_estimates_use_original_areas_and_unrounded_counts() -> None:
         geometry=[box(0, 0, 10, 10), box(10, 0, 20, 10)],
         crs=32618,
     )
-    areas = {
-        "before": gpd.GeoSeries([box(0, 0, 5, 10)], crs=32618),
-        "after": gpd.GeoSeries([box(10, 0, 20, 10)], crs=32618),
-    }
-    result, notes = estimate(blocks, areas, count_fields(blocks, 15000))
+    areas = [
+        gpd.GeoDataFrame(geometry=[box(0, 0, 5, 10)], crs=32618),
+        gpd.GeoDataFrame(geometry=[box(10, 0, 20, 10)], crs=32618),
+    ]
+
+    def compare(cutoff: int) -> tuple[pd.DataFrame, list[str]]:
+        fields = count_fields(blocks, cutoff)
+        requested = [col for group in fields.values() for col in group if col in blocks]
+        # Fix the service areas so each expected fraction can be checked by hand.
+        with patch.object(coverage, "build_service_area_polygon", side_effect=areas):
+            results = {
+                side: coverage.analyze_network(
+                    gpd.GeoDataFrame(geometry=[], crs=32618), blocks, requested, allow_partial=True
+                )
+                for side in ("before", "after")
+            }
+        return compare_totals(blocks, results, fields)
+
+    result, notes = compare(15000)
     totals = result.set_index("metric")
     assert not notes
     assert totals.loc["population", "before"] == pytest.approx(50.5)
@@ -420,8 +463,12 @@ def test_network_estimates_use_original_areas_and_unrounded_counts() -> None:
     blocks.loc[0, "MINOR_CNT"] = 150
     blocks["hh_source"] = ["H9", "HOUSING20"]
     blocks.loc[1, "EMP_TOT"] = -3
-    result, notes = estimate(blocks, areas, count_fields(blocks, 20000))
+    result, notes = compare(20000)
     totals = result.set_index("metric")
+    # The command-line mode still stops on invalid counts by default.
+    with patch.object(coverage, "build_service_area_polygon", return_value=areas[1]):
+        with pytest.raises(coverage.AllocationInputError, match="negative"):
+            coverage.analyze_network(gpd.GeoDataFrame(geometry=[], crs=32618), blocks, ["EMP_TOT"])
     assert "15k_20k" in str(totals.loc["low_income_households", "note"])
     assert "H9" in str(totals.loc["households", "note"])
     assert "exceed" in str(totals.loc["minority_population", "note"])
@@ -429,9 +476,12 @@ def test_network_estimates_use_original_areas_and_unrounded_counts() -> None:
     assert totals.loc["population", "after"] == 50
 
 
-def test_systemwide_census_and_title_vi_comparison(tmp_path: Path) -> None:
+@pytest.mark.parametrize("minimum", ["", "1", "2"])
+def test_systemwide_census_and_title_vi_comparison(tmp_path: Path, minimum: str) -> None:
     gpd = pytest.importorskip("geopandas")
     from shapely.geometry import box
+
+    from scripts.service_coverage import gtfs_service_demographics_gpd as coverage
 
     folder = tmp_path / "profile"
     templates(folder)
@@ -475,21 +525,37 @@ def test_systemwide_census_and_title_vi_comparison(tmp_path: Path) -> None:
         routes + "\nX,2,Sunday,3",
     )
     out = tmp_path / "review"
-    assert (
-        main(
-            [
-                "--before",
-                str(before),
-                "--after",
-                str(after),
-                "--out",
-                str(out),
-                "--settings-dir",
-                str(folder),
-            ]
+    rules = folder / "service_standards.txt"
+    rules.write_text(rules.read_text().replace("min_daily_trips =", f"min_daily_trips = {minimum}"))
+    with patch.object(coverage, "analyze_network", wraps=coverage.analyze_network) as analyze:
+        assert (
+            main(
+                [
+                    "--before",
+                    str(before),
+                    "--after",
+                    str(after),
+                    "--out",
+                    str(out),
+                    "--settings-dir",
+                    str(folder),
+                ]
+            )
+            == 0
         )
-        == 0
-    )
+    assert analyze.call_count == (4 if minimum else 2)
+    assert [len(call.args[0]) for call in analyze.call_args_list[:2]] == [3, 4]
+    daily = out / "daily_trips.csv"
+    filtered = out / "demographics_min_daily_trips.csv"
+    if minimum:
+        checks = pd.read_csv(daily)
+        assert checks["meets_after"].sum() == (3 if minimum == "1" else 0)
+        assert not checks.loc[checks["stop_name"] == "Weekend", "meets_after"].any()
+        subset = pd.read_csv(filtered).set_index("metric")
+        assert subset.loc["population", "net_change"] == 0
+        assert (subset.loc["population", "before"] == 0) == (minimum == "2")
+    else:
+        assert not daily.exists() and not filtered.exists()
     table = pd.read_csv(out / "demographics.csv").set_index("metric")
     assert len(table) == 5
     assert table.loc["population", "percent_change"] == pytest.approx(50, abs=0.2)

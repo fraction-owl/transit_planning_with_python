@@ -25,20 +25,31 @@ import math
 import subprocess
 import sys
 import zipfile
+from calendar import month_name
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
 import run_planning_tools as planning
-from run_planning_tools import names, notebook_safe_argv, rows, table
+from run_planning_tools import notebook_safe_argv, rows, table
 from scripts.gtfs_exports import scheduled_service_hours as hours
-from scripts.stop_analysis.gtfs_route_diff import pick_representative_weekday_services
+from scripts.stop_analysis.gtfs_route_diff import (
+    expand_service_active_dates,
+    pick_representative_weekday_services,
+)
+
+if TYPE_CHECKING:
+    import geopandas as gpd
+
+    from scripts.service_coverage.gtfs_service_demographics_gpd import NetworkResult
 
 # CONFIGURATION
 # === BEGIN CONFIG ===
@@ -59,6 +70,18 @@ REQUIRE_RUN_LOG = True
 TOOLS = Path(__file__).resolve().parent / "scripts" / "stop_analysis"
 
 
+# Prefer counts over percentages. The second spelling is the ArcPy join's DBF field.
+FIELDS = {
+    "population": ("total_pop", "POP_TOT"),
+    "minority_population": ("minority", "MINOR_CNT"),
+    "households": ("total_hh", "HH_TOT"),
+    "low_income_households": ("low_income", "HH_LOWINC"),
+    "jobs": ("tot_empl", "EMP_TOT"),
+}
+SIDES = ("before", "after")
+PARENT_COUNTS = {"minority_population": "population", "low_income_households": "households"}
+
+
 class Unavailable(ValueError):
     """A comparison would be misleading with these data."""
 
@@ -66,6 +89,12 @@ class Unavailable(ValueError):
 def operating_settings(folder: Path) -> dict[str, str]:
     """Read the two profile files, without requiring batch inputs or a current feed."""
     cfg = planning.read_settings(folder, list(planning.OPTIONAL_PROFILE_SETTINGS))
+    month = cfg["fiscal_year_start_month"]
+    if month and (not month.isdecimal() or not 1 <= int(month) <= 12):
+        raise ValueError("fiscal_year_start_month must be an integer from 1 through 12.")
+    minimum = cfg["min_daily_trips"]
+    if minimum and (not minimum.isdecimal() or int(minimum) < 1):
+        raise ValueError("min_daily_trips must be a positive integer or blank.")
     if cfg["layover_in_revenue_hours"] not in {"true", "false"}:
         raise ValueError("layover_in_revenue_hours must be true or false.")
     if cfg["recovery_basis"] not in {"running_time", "cycle_time"}:
@@ -92,8 +121,7 @@ def passenger_inputs(args: argparse.Namespace, folder: Path) -> argparse.Namespa
     args.route_lists = {}
     key = args.settings["route_key"]
     feeds = {
-        side: planning.inspect_feed(getattr(args, side), args.primary_stop_key)
-        for side in ("before", "after")
+        side: planning.inspect_feed(getattr(args, side), args.primary_stop_key) for side in SIDES
     }
     lists = {}
     for name in ("non_revenue_routes", planning.OPERATING):
@@ -179,19 +207,24 @@ def compare(kind: str, args: argparse.Namespace, *options: str) -> tuple[dict, P
     return data, workbook.relative_to(args.out)
 
 
-def weekday_service(path: Path, weekday: str) -> tuple[str, dict[str, Counter[str]]]:
-    """Count distinct scheduled passenger trips per stop_id and route on one typical day."""
-    files = names(path)
+def service_calendars(
+    path: Path, files: set[str]
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    """Read either or both GTFS calendar tables, preserving string service IDs."""
 
-    def calendar(name: str) -> pd.DataFrame | None:
+    def read(name: str) -> pd.DataFrame | None:
         if name not in files:
             return None
         with table(path, name) as reader:
             return pd.DataFrame(list(reader), columns=pd.Index(reader.fieldnames or []))
 
-    day, services = pick_representative_weekday_services(
-        calendar("calendar.txt"), calendar("calendar_dates.txt"), weekday
-    )
+    return read("calendar.txt"), read("calendar_dates.txt")
+
+
+def weekday_service(path: Path, weekday: str) -> tuple[str, dict[str, Counter[str]]]:
+    """Count distinct scheduled passenger trips per stop_id and route on one typical day."""
+    files = planning.names(path)
+    day, services = pick_representative_weekday_services(*service_calendars(path, files), weekday)
     trips = {
         row["trip_id"]: row["route_id"]
         for row in rows(path, "trips.txt", "trip_id route_id service_id")
@@ -297,9 +330,28 @@ def stop_impacts(
     return pd.DataFrame(records), f"{before_date} and {after_date}"
 
 
-def service_review(args: argparse.Namespace, stop_book: Path, route_book: Path) -> str:
+def service_review(
+    args: argparse.Namespace, stop_book: Path, route_book: Path
+) -> tuple[str, dict[str, set[str]] | None]:
     """Summarize distinct stops, keeping inventory and scheduled service separate."""
     stops, dates = stop_impacts(args, args.out / stop_book.parent, args.out / route_book.parent)
+    minimum = getattr(args, "settings", {}).get("min_daily_trips")
+    eligible = None
+    standard = ""
+    if minimum:
+        eligible = {}
+        checks = stops[[args.primary_stop_key, "stop_name", "trips_before", "trips_after"]].copy()
+        checks["min_daily_trips"] = int(minimum)
+        for side in SIDES:
+            meets = stops[f"trips_{side}"].ge(int(minimum))
+            checks[f"meets_{side}"] = meets
+            eligible[side] = set(stops.loc[meets, f"stop_id_{side}"])
+        checks.to_csv(args.out / "daily_trips.csv", index=False, encoding="utf-8-sig")
+        standard = (
+            f"\n\n[Daily trip minimum](daily_trips.csv) · {len(eligible['before'])} stops before "
+            f"and {len(eligible['after'])} after meet the minimum of {minimum} passenger "
+            f"trips on the selected {args.weekday.title()}."
+        )
     changed = stops["service"].ne("unchanged")
     impacts = stops[changed | stops["inventory"].ne("unchanged") | stops["needs_review"]]
     impacts.to_csv(args.out / IMPACTS_FILENAME, index=False, encoding="utf-8-sig")
@@ -313,7 +365,8 @@ def service_review(args: argparse.Namespace, stop_book: Path, route_book: Path) 
             spatial = f"**GIS skipped.** {exc}"
             logging.warning(spatial)
 
-    return f"""Compared {dates}. **{changed.sum()} stops changed trip count or route mix.**
+    return (
+        f"""Compared {dates}. **{changed.sum()} stops changed trip count or route mix.**
 
 - Lost all trips {counts.get("lost", 0)} · Gained service {counts.get("gained", 0)}
 - Fewer trips {counts.get("reduced", 0)} · More trips {counts.get("increased", 0)}
@@ -322,9 +375,11 @@ def service_review(args: argparse.Namespace, stop_book: Path, route_book: Path) 
 
 [Inspect {len(impacts)} affected or flagged stops]({IMPACTS_FILENAME}) for trip counts by route.
 Each scheduled trip counts once per stop where boarding or alighting is allowed.
-Rider impacts require separate ridership data.
+Rider impacts require separate ridership data.{standard}
 
-{spatial}"""
+{spatial}""",
+        eligible,
+    )
 
 
 def export_coverage(
@@ -336,7 +391,7 @@ def export_coverage(
     from matplotlib.patches import Patch
 
     layers = []
-    for side in ("before", "after"):
+    for side in SIDES:
         valid = stops[f"coordinate_status_{side}"].eq("valid")
         served = stops[f"trips_{side}"].gt(0)
         if (served & ~valid).any():
@@ -371,7 +426,7 @@ def export_coverage(
     metres = args.buffer_miles * 1609.344
     before, after = (
         points.loc[points["feed"].eq(side) & points["trips"].gt(0)].buffer(metres).union_all()
-        for side in ("before", "after")
+        for side in SIDES
     )
     colors = {"Lost": "#C54B21", "Gained": "#007E74", "Retained": "#CAD5E0"}
     zones = gpd.GeoDataFrame(
@@ -528,11 +583,21 @@ def operating_day(
     return result, turns
 
 
+def fiscal_year(service_date: date, start_month: int) -> int:
+    """Label a service date by the calendar year in which its fiscal year ends."""
+    return service_date.year + int(1 < start_month <= service_date.month)
+
+
 def operating_review(args: argparse.Namespace) -> str:
     """Calculate each schedule pattern once and map it to all its GTFS service dates."""
     days, turns, notes = [], [], []
     ratio = args.settings["spare_ratio_pct"]
-    for side in ("before", "after"):
+    month = args.settings["fiscal_year_start_month"]
+    if month:
+        notes.append(
+            f"- Fiscal years begin on {month_name[int(month)]} 1 and are labeled by ending year."
+        )
+    for side in SIDES:
         routes = args.route_lists[side]
         notes.append(
             f"- {side.title()} passenger exclusions include "
@@ -546,12 +611,12 @@ def operating_review(args: argparse.Namespace) -> str:
             continue
         active = defaultdict(list)
         for service in sorted(set(schedule.movements["service_id"])):
-            for date in schedule.active_dates.get(service, set()):
-                active[date].append(service)
+            for service_date in schedule.active_dates.get(service, set()):
+                active[service_date].append(service)
         if not active:
             notes.append(f"- **Skipped {side} operations.** No active service dates.")
         cache = {}
-        for date, services in sorted(active.items()):
+        for service_date, services in sorted(active.items()):
             pattern = tuple(services)
             if pattern not in cache:
                 label = {"feed": side, "service_ids": "|".join(services)}
@@ -565,7 +630,14 @@ def operating_review(args: argparse.Namespace) -> str:
                 except ValueError as exc:
                     cache[pattern] = {**label, "skipped_reason": str(exc)}
                     notes.append(f"- **Skipped {side} services {label['service_ids']}.** {exc}")
-            days.append({"date": date.isoformat(), "day": date.strftime("%A"), **cache[pattern]})
+            record = {
+                "date": service_date.isoformat(),
+                "day": service_date.strftime("%A"),
+                **cache[pattern],
+            }
+            if month:
+                record["fiscal_year"] = fiscal_year(service_date, int(month))
+            days.append(record)
         valid = [entry for entry in cache.values() if not entry["skipped_reason"]]
         if valid:
             peak = max(valid, key=lambda entry: entry["pvr"])
@@ -598,8 +670,521 @@ Recovery uses `{basis}`. A blank layover means the location change is unresolved
 """
 
 
+@dataclass
+class Network:
+    """All active passenger stops and the corresponding classifier input."""
+
+    path: Path
+    points: gpd.GeoDataFrame
+    routes: dict[str, set[str]]
+    services: list[str]
+    frequencies: bool
+
+
+def passenger_network(path: Path, staging: Path) -> Network:
+    """Include weekend and exception-only service, excluding pass-through calls."""
+    import geopandas as gpd
+
+    files = planning.names(path)
+    active = expand_service_active_dates(*service_calendars(path, files))
+    trips = {
+        row["trip_id"]: (row["route_id"], row["service_id"])
+        for row in planning.rows(path, "trips.txt", "trip_id route_id service_id")
+        if active.get(row["service_id"])
+    }
+    routes: dict[str, set[str]] = defaultdict(set)
+    missing, passenger = set(trips), set()
+    restricted = False
+    for call in planning.rows(path, "stop_times.txt", "trip_id stop_id"):
+        trip = call["trip_id"]
+        if trip not in trips:
+            continue
+        missing.discard(trip)
+        if call.get("pickup_type") == call.get("drop_off_type") == "1":
+            restricted = True
+            continue
+        passenger.add(trip)
+        routes[call["stop_id"]].add(trips[trip][0])
+    if missing or not routes:
+        raise ValueError(f"Check active trips and missing stop times in {path.name}.")
+    locations = {
+        row["stop_id"]: (float(row["stop_lon"]), float(row["stop_lat"]))
+        for row in planning.rows(path, "stops.txt", "stop_id stop_lat stop_lon")
+        if row["stop_id"] in routes
+    }
+    if routes.keys() - locations.keys() or any(
+        not (-180 <= x <= 180 and -90 <= y <= 90) for x, y in locations.values()
+    ):
+        raise ValueError(f"Missing or invalid served stop coordinates in {path.name}.")
+    x, y = zip(*locations.values())
+    points = gpd.GeoDataFrame(
+        {"stop_id": list(locations)}, geometry=gpd.points_from_xy(x, y), crs=4326
+    )
+    frequencies = False
+    if "frequencies.txt" in files:
+        with planning.table(path, "frequencies.txt", "trip_id") as rows:
+            frequencies = any(r["trip_id"].strip() in passenger for r in rows)
+    if restricted:
+        inv = planning.Inventory(planning.Feed(), omit_trips=set(trips) - passenger)
+        planning.schedule_tables(path, inv, staging, ("shapes.txt",), passenger_calls_only=True)
+        path = staging
+    services = sorted({trips[t][1] for t in passenger})
+    return Network(path, points, routes, services, frequencies)
+
+
+def census_layer(args: argparse.Namespace, settings: dict) -> Path:
+    """Prepare a raw input pair once, with the batch runner's county safeguards."""
+    if not planning.raw_census(settings):
+        return Path(settings["demographics"])
+    folder = args.settings_dir
+    config = {
+        "demographics": "",
+        "census_csv": "",
+        "census_shp": "",
+        "gis_backend": "gpd",
+        "allow_unfiltered_census": "false",
+        **settings,
+    }
+    if (folder / "run_settings.txt").is_file():
+        run_settings = planning.read_settings(folder, ["run_settings"], allow_partial=True)
+        config["allow_unfiltered_census"] = run_settings["allow_unfiltered_census"]
+    inv = planning.Inventory(planning.Feed())
+    planning.check_demographics(config, folder, inv)
+    out = args.out / "census"
+    out.mkdir()
+    command = planning.census_command(planning.REPO_DIR, config, sys.executable, out, inv)
+    with (out / "console.log").open("w", encoding="utf-8") as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+    if result.returncode:
+        raise ValueError("Census preparation failed. See census/console.log.")
+    layer = out / "joined.shp"
+    settings["counties"] = planning.verified_counties(layer, sys.executable, config, inv)
+    return layer
+
+
+def count_fields(blocks: pd.DataFrame, cutoff: int | None) -> dict[str, list[str]]:
+    """Resolve additive fields, requiring every band below an explicit cutoff."""
+    columns = {col.lower(): col for col in blocks.columns}
+    fields = {
+        key: [next((columns[c.lower()] for c in names if c.lower() in columns), names[0])]
+        for key, names in FIELDS.items()
+    }
+    if cutoff is not None:
+        limits = planning.INCOME_LIMITS
+        bands = ["sub_10k"] + [f"{a // 1000}k_{b // 1000}k" for a, b in zip(limits, limits[1:])]
+        fields["low_income_households"] = [
+            columns.get(name, name) for name in bands[: limits.index(cutoff) + 1]
+        ]
+    return fields
+
+
+def compare_totals(
+    blocks: gpd.GeoDataFrame,
+    results: dict[str, NetworkResult | None],
+    fields: dict[str, list[str]],
+) -> tuple[pd.DataFrame, list[str]]:
+    """Compare unrounded base-script totals, withholding invalid measures on both sides."""
+    layer_shares = {}
+    errors = {}
+    notes = []
+    used = pd.Index([])
+    for side, result in results.items():
+        if result is None:
+            # An explicit minimum can leave a feed with no qualifying stops.
+            layer_shares[f"layer_coverage_pct_{side}"] = None
+            notes.append(f"No stops meet the minimum in the {side} feed.")
+            continue
+        clipped = result.clipped
+        used = used.union(clipped.index)
+        errors.update(result.field_errors)
+        covered = clipped.geometry.area.sum()
+        if covered <= 0:
+            raise ValueError(f"No Census polygons intersect the {side} network. Check the layer.")
+        share = covered / result.service_area.area.sum()
+        layer_shares[f"layer_coverage_pct_{side}"] = min(share, 1.0) * 100
+        if share < 0.9999:
+            notes.append(
+                f"**Partial coverage.** The Census layer covers {share:.2%} of the "
+                f"{side} buffer. Estimates include only the overlap."
+            )
+        if share > 1.0001 or covered > clipped.geometry.union_all().area * 1.0001:
+            raise ValueError("Overlapping Census polygons. Check the input layer.")
+    intersecting = blocks.loc[used]
+    housing_proxy = "hh_source" in intersecting and intersecting["hh_source"].eq("HOUSING20").any()
+    if housing_proxy:
+        notes.append(
+            "Some blocks use all housing units for allocation. Supply block-level H9 "
+            "for household totals. Income bands may use housing-unit weights."
+        )
+    counts_by_metric: dict[str, pd.Series] = {}
+    estimates = []
+    for metric, names in fields.items():
+        row: dict[str, Any] = {
+            "metric": metric,
+            "source_fields": ", ".join(names),
+            "before": None,
+            "after": None,
+            "net_change": None,
+            "percent_change": None,
+            **layer_shares,
+            "note": "",
+        }
+        estimates.append(row)
+        missing = [name for name in names if name not in blocks]
+        if missing:
+            row["note"] = "Missing " + ", ".join(missing)
+            continue
+        invalid = [errors[name] for name in names if name in errors]
+        if invalid:
+            row["note"] = " ".join(invalid)
+            continue
+        # Compare subgroup and parent counts on the original intersecting blocks.
+        counts = intersecting[names].astype(float).sum(axis=1)
+        base = counts_by_metric.get(PARENT_COUNTS.get(metric, ""))
+        if base is not None and (counts > base + 0.5).any():
+            row["note"] = (
+                f"Counts exceed {PARENT_COUNTS[metric]}. Check geography and data vintages."
+            )
+            continue
+        counts_by_metric[metric] = counts
+        if metric == "households" and housing_proxy:
+            row["note"] = "Housing units include vacancies. Supply block-level H9."
+            continue
+        before, after = (
+            sum(float(result.totals[f"synthetic_{name}"]) for name in names)
+            if result is not None
+            else 0.0
+            for result in (results["before"], results["after"])
+        )
+        net = after - before
+        row.update(before=before, after=after, net_change=net)
+        if before:
+            row["percent_change"] = 100 * net / before
+        else:
+            row["note"] = "Zero baseline. Percent change is undefined."
+    return pd.DataFrame(estimates), notes
+
+
+def report_table(
+    estimates: pd.DataFrame,
+    radius: float,
+    cutoff: int | None,
+    filename: str,
+    minimum: str | None,
+    weekday: str,
+) -> str:
+    """Show estimates at display precision only. Never divide rounded results."""
+    income = (
+        f"Households under ${cutoff:,}" if cutoff else "Low-income households (source definition)"
+    )
+    labels = ["Population", "Minority population", "Households", income, "Jobs"]
+    scope = (
+        f"Stops with at least {minimum} passenger trips on the selected {weekday.title()}."
+        if minimum
+        else "All active passenger service, including weekends."
+    )
+    lines = [
+        "## Coverage at the daily trip minimum"
+        if minimum
+        else "## Systemwide demographic coverage",
+        "",
+        f"{scope} Within {radius:g} miles of any qualifying stop, each block contributes "
+        "in proportion to its covered area. Overlaps count once.",
+        "",
+        "| Measure | Before | After | Net change | Percent change |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    notes = []
+    for label, row in zip(labels, estimates.to_dict("records")):
+        values = []
+        for value, fmt in zip(
+            (row["before"], row["after"], row["net_change"], row["percent_change"]),
+            (",.1f", ",.1f", "+,.1f", "+.2f"),
+        ):
+            values.append("—" if pd.isna(value) else format(value, fmt))
+        if pd.notna(row["percent_change"]):
+            values[-1] += "%"
+        lines.append("| " + " | ".join([label, *values]) + " |")
+        if row["note"]:
+            notes.append(f"- {label} — {row['note']}")
+    return "\n".join(["", *lines, "", f"[Download estimates]({filename})", "", *notes]).rstrip()
+
+
+def paired_tags(
+    args: argparse.Namespace,
+    stop_dir: Path,
+    route_dir: Path,
+    networks: dict[str, Network],
+    tags: dict[str, dict[str, pd.DataFrame]],
+) -> str:
+    """Join classifications by each feed's original ID, respecting comparison keys and rekeys."""
+    from scripts.service_coverage import title_vi_minority_classifier_gpd as title
+
+    routes = pd.read_csv(route_dir / "routes_overview.csv", dtype=str, keep_default_na=False)
+    rekeys = {
+        old: new
+        for old, new in zip(routes["route_id_before"], routes["route_id_after"])
+        if old and new
+    }
+    stops = pd.DataFrame()
+    for side in SIDES:
+        inventory = pd.read_csv(stop_dir / f"{side}.csv", dtype=str, keep_default_na=False)
+        stops = stops.join(
+            inventory.set_index("comparison_key")[["stop_id", "stop_name"]].add_suffix(f"_{side}"),
+            how="outer",
+        )
+    stops = stops.fillna("")
+    stops.index.name = "comparison_key"
+    stops["service"] = "unavailable"
+    stops["inventory"] = "unchanged"
+    daily = args.out / "stop_impacts.csv"
+    if daily.exists():
+        impacts = pd.read_csv(daily, dtype=str, keep_default_na=False).set_index(
+            args.primary_stop_key
+        )
+        stops["service"] = "unchanged"
+        stops.update(impacts[["service", "inventory"]])
+    else:
+        modified = pd.read_csv(stop_dir / "modified.csv", dtype=str, keep_default_na=False)
+        stops.loc[stops.index.isin(modified["comparison_key"]), "inventory"] = "modified"
+    before = networks["before"].routes
+    after = networks["after"].routes
+    stops["network_routes_changed"] = [
+        {rekeys.get(r, r) for r in before.get(old, set())} != after.get(new, set())
+        for old, new in zip(stops["stop_id_before"], stops["stop_id_after"])
+    ]
+    stops["impacted"] = (
+        stops["network_routes_changed"]
+        | ~stops["service"].isin(["unavailable", "unchanged"])
+        | ~stops["inventory"].isin(["", "unchanged"])
+    )
+    routes["impacted"] = routes["headline_change"].ne("unchanged")
+    notes = []
+    for name, frame, key, positive, outside, description in (
+        (
+            "routes",
+            routes,
+            "route_id",
+            title.CLASS_MINORITY,
+            "share_miles_outside_census",
+            "minority routes",
+        ),
+        (
+            "stops",
+            stops.reset_index(),
+            "stop_id",
+            title.CLASS_MINORITY_AREA,
+            "share_circle_outside_census",
+            "minority-area stops",
+        ),
+    ):
+        for side in SIDES:
+            details = tags[side][name].set_index(key)
+            ids = frame[f"{key}_{side}"]
+            uncertain = ids.map(details[outside]).gt(0)
+            frame[f"classification_{side}"] = ids.map(details["classification"]).mask(
+                uncertain, title.CLASS_UNCLASSIFIED
+            )
+            frame[f"outside_census_{side}"] = ids.map(details[outside])
+        old, new = frame["classification_before"], frame["classification_after"]
+        frame = frame[old.notna() | new.notna()].copy()
+        qualified = old.eq(positive) | new.eq(positive)
+        unknown = old.eq(title.CLASS_UNCLASSIFIED) | new.eq(title.CLASS_UNCLASSIFIED)
+        frame["impacted_minority"] = (
+            (frame["impacted"] & qualified)
+            .astype("boolean")
+            .mask(frame["impacted"] & unknown & ~qualified)
+        )
+        filename = f"title_vi_{name}.csv"
+        frame.to_csv(args.out / filename, index=False, encoding="utf-8-sig")
+        notes.append(
+            f"- [Review {name}]({filename}) · {old.eq(positive).sum()} {description} before, "
+            f"{new.eq(positive).sum()} after. {frame['impacted_minority'].sum()} changed "
+            "and qualified in at least one feed."
+        )
+    return "\n".join(notes)
+
+
+def classify(
+    args: argparse.Namespace,
+    settings: dict,
+    layer: Path,
+    blocks: gpd.GeoDataFrame,
+    fields: dict[str, list[str]],
+    networks: dict[str, Network],
+    baseline: gpd.GeoSeries,
+    stop_dir: Path,
+    route_dir: Path,
+) -> str:
+    """Hold the service-area benchmark fixed for the two monitoring screens."""
+    from scripts.service_coverage import gtfs_service_demographics_gpd as coverage
+    from scripts.service_coverage import title_vi_minority_classifier_gpd as title
+
+    if any(network.frequencies for network in networks.values()):
+        raise ValueError("Expand frequency templates before weighting route miles by trips.")
+    geo = next((c for c in ("GEOID20", "FIPS") if c in blocks), None)
+    if not geo:
+        raise ValueError("The block layer needs GEOID20 or FIPS for Title VI.")
+    pop, minority = fields["population"][0], fields["minority_population"][0]
+    if pop not in blocks or minority not in blocks:
+        raise ValueError("Supply both total population and the P9 minority count.")
+    counts = coverage.validated_counts(blocks, pop, what="Title VI")
+    people = coverage.validated_counts(blocks, minority, what="Title VI")
+    if (people > counts + 0.5).any():
+        raise ValueError("A minority count exceeds its block population.")
+    root = args.out / "title_vi"
+    root.mkdir()
+    reference = settings["reference"]
+    if reference is None:
+        reference = root / "before_coverage.gpkg"
+        baseline.to_file(reference, driver="GPKG", index=False)
+    results = {}
+    for side, feed in networks.items():
+        results[side] = title.run(
+            gtfs_path=feed.path,
+            census_blocks_path=layer,
+            output_dir=root / side,
+            block_id_field=geo,
+            population_field=pop,
+            minority_field=minority,
+            geography_level=settings["geography"],
+            service_area_method="polygon",
+            service_area_path=reference,
+            buffer_miles=settings["radius_miles"],
+            service_ids=feed.services,
+            projected_crs=baseline.crs.to_string(),
+        )
+    share = results["before"]["routes"]["service_area_share_minority"].iloc[0]
+    source = "agency polygon" if settings["reference"] else "before network buffer"
+    return (
+        f"Both feeds use the {source} ({share:.2%} minority residents). "
+        "A route qualifies when at least one-third of trip-weighted revenue miles "
+        "fall in predominantly minority areas. Stops are tagged by their surrounding area. "
+        "These are monitoring flags. "
+        "They do not establish disparate impact or disproportionate burden.\n\n"
+        + paired_tags(args, stop_dir, route_dir, networks, results)
+        + "\n\nBlank tags indicate no active service. The comparison marks features "
+        "extending outside the Census layer as unclassified."
+    )
+
+
+def compare_coverage(
+    args: argparse.Namespace,
+    settings: dict,
+    stop_dir: Path,
+    route_dir: Path,
+    eligible: dict[str, set[str]] | None,
+) -> str:
+    """Use the base demographics analysis for each feed with a common source and CRS."""
+    import geopandas as gpd
+    from shapely.errors import GEOSException
+
+    from scripts.service_coverage import gtfs_service_demographics_gpd as coverage
+    from scripts.service_coverage import title_vi_minority_classifier_gpd as title
+
+    layer = census_layer(args, settings)
+    settings["source_fingerprint"] = title.file_fingerprint(layer)
+    with TemporaryDirectory(prefix="title-vi-") as temp:
+        networks = {
+            side: passenger_network(getattr(args, side), Path(temp) / f"{side}.zip")
+            for side in SIDES
+        }
+        crs = gpd.GeoSeries(
+            pd.concat([n.points.geometry for n in networks.values()])
+        ).estimate_utm_crs()
+        settings["projection"] = crs.to_string()
+        settings["active_services"] = {k: n.services for k, n in networks.items()}
+        radius = settings["radius_miles"]
+        blocks = title.read_polygon_layer(layer, "demographics").to_crs(crs)
+        for col in ("GEOID20", "FIPS"):
+            if col in blocks:
+                if title.normalize_geoids(blocks[col]).duplicated().any():
+                    raise ValueError(f"Duplicate {col} counts would inflate coverage estimates.")
+                break
+        cutoff = settings["low_income_cutoff"]
+        fields = count_fields(blocks, cutoff)
+        blocks = coverage.prepare_source_areas(blocks)
+        requested = [name for group in fields.values() for name in group if name in blocks]
+
+        def analyze(
+            selected: dict[str, set[str]] | None = None,
+        ) -> dict[str, NetworkResult | None]:
+            results: dict[str, NetworkResult | None] = {}
+            for side, feed in networks.items():
+                stops = feed.points
+                if selected is not None:
+                    stops = stops[stops["stop_id"].isin(selected[side])]
+                result = coverage.analyze_network(
+                    stops.to_crs(crs),
+                    blocks,
+                    requested,
+                    method="stop_buffer",
+                    buffer_distance_mi=radius,
+                    large_buffer_distance_mi=radius,
+                    stop_ids_large_buffer=[],
+                    allow_partial=True,
+                )
+                if result is None and not stops.empty:
+                    raise ValueError(f"Could not build the {side} service area.")
+                results[side] = result
+            return results
+
+        def export(results: dict[str, NetworkResult | None], minimum: str | None = None) -> str:
+            estimates, notes = compare_totals(blocks, results, fields)
+            filename = "demographics_min_daily_trips.csv" if minimum else "demographics.csv"
+            estimates["low_income_cutoff"] = cutoff
+            if minimum:
+                estimates["min_daily_trips"] = minimum
+                estimates["weekday"] = args.weekday
+            estimates.to_csv(args.out / filename, index=False, encoding="utf-8-sig")
+            report = report_table(estimates, radius, cutoff, filename, minimum, args.weekday)
+            return "\n\n".join([report, *notes])
+
+        full = analyze()
+        summary = export(full)
+        baseline = full["before"]
+        if baseline is None:
+            raise ValueError("No active passenger stops in the before network.")
+        notes = []
+        if (
+            "hh_source" not in blocks
+            and "HOUSING20" in blocks
+            and "total_hh" in blocks
+            and blocks["HOUSING20"].eq(blocks["total_hh"]).all()
+        ):
+            notes.append(
+                "**Check household inputs.** Household counts equal all housing units. "
+                "Verify occupied units with block-level H9 before citing them."
+            )
+        if eligible is not None:
+            try:
+                notes.append(export(analyze(eligible), args.settings["min_daily_trips"]))
+            except (ValueError, GEOSException) as exc:
+                notes.append(f"**Skipped coverage at the daily trip minimum.** {exc}")
+        try:
+            screen = classify(
+                args,
+                settings,
+                layer,
+                blocks,
+                fields,
+                networks,
+                baseline.service_area.geometry,
+                stop_dir,
+                route_dir,
+            )
+        except (OSError, ValueError, KeyError, RuntimeError, GEOSException) as exc:
+            logging.warning("Title VI screening skipped. %s", exc)
+            screen = f"**Skipped Title VI screening.** {exc}"
+        return "\n\n".join([summary, *notes, "## Title VI monitoring", screen])
+
+
 def demographic_review(
-    args: argparse.Namespace, original: argparse.Namespace, stop_dir: Path, route_dir: Path
+    args: argparse.Namespace,
+    original: argparse.Namespace,
+    stop_dir: Path,
+    route_dir: Path,
+    eligible: dict[str, set[str]] | None = None,
 ) -> str:
     """Use one Census source and one distance for both passenger networks."""
     cfg = getattr(args, "settings", {})
@@ -638,11 +1223,11 @@ def demographic_review(
             "reference": (folder / Path(area).expanduser()).resolve() if area else None,
             "geography": cfg.get("title_vi_geography", "block_group"),
         }
-        import pre_service_demographics as demographics
+        from shapely.errors import GEOSException
 
         try:
-            return demographics.review(args, original.coverage, stop_dir, route_dir)
-        except demographics.GEOSException as exc:
+            return compare_coverage(args, original.coverage, stop_dir, route_dir, eligible)
+        except GEOSException as exc:
             raise ValueError(f"Check Census and service area geometry. {exc}") from exc
     except (
         ImportError,
@@ -751,12 +1336,13 @@ def passenger_review(args: argparse.Namespace, original: argparse.Namespace) -> 
         args.primary_stop_key,
     )
     routes, route_book = compare("route", args, "--weekday", args.weekday)
-    if any(stops[f"{side}_inventory_routes"] is None for side in ("before", "after")):
+    if any(stops[f"{side}_inventory_routes"] is None for side in SIDES):
         raise ValueError("Route context unavailable. Check the stop log for broken references.")
     try:
-        findings = service_review(args, stop_book, route_book)
+        findings, eligible = service_review(args, stop_book, route_book)
         major_schedules = routes["schedule_major_count"]
     except Unavailable as exc:
+        eligible = None
         findings = (
             f"**Skipped weekday stop impacts and GIS.** {exc} "
             "Disregard schedule counts in the route workbook."
@@ -765,7 +1351,7 @@ def passenger_review(args: argparse.Namespace, original: argparse.Namespace) -> 
         logging.warning(findings)
     warnings = "".join(f"\n\n- {warning}" for warning in stops["warnings"])
     demographics = demographic_review(
-        args, original, args.out / stop_book.parent, args.out / route_book.parent
+        args, original, args.out / stop_book.parent, args.out / route_book.parent, eligible
     )
     return f"""# Pre-service change review
 

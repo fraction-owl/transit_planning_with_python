@@ -93,7 +93,13 @@ python run_pre_service_change.py --before current.zip --after proposal.zip --out
 
 Open `review.md` or `demographics.csv`. The five rows report estimated total population, minority population, households, low-income households and jobs. Net change equals after minus before. Percent change divides that difference by the unrounded before estimate and multiplies by 100. A zero baseline leaves the percentage blank. Missing or invalid measures have an explanation and blank values.
 
-**Service definition.** This table covers stops with boarding or alighting on **any active service date** in each feed, including weekends and exceptions. The weekday stop report and optional map still use the selected weekday. Configure internal route exclusions in the profile. The runner dissolves overlapping stop buffers, measures each block's covered fraction in the same projected CRS and applies it to each count. A resident within reach of several routes counts once. The radius comes from `--buffer-miles`, then `coverage_miles`, then 0.25 miles. These estimates assume uniform distribution within blocks and do not measure walking access, frequency or actual riders.
+**Service definition.** This table covers stops with boarding or alighting on **any active service date** in each feed, including weekends and exceptions. The weekday stop report and optional map still use the selected weekday. Configure internal route exclusions in the profile. The runner calls the [base demographics script](scripts/service_coverage/gtfs_service_demographics_gpd.py) once per network through its `analyze_network` function. Both calls use the same projected Census layer. The function dissolves overlapping buffers and weights each block by its covered fraction. The runner compares the results before the standalone script rounds them for Excel. A resident within reach of several routes counts once. The radius comes from `--buffer-miles`, then `coverage_miles`, then 0.25 miles. These estimates assume uniform distribution within blocks and do not measure walking access, frequency or actual riders.
+
+**Optional daily minimum.** Leave `min_daily_trips =` blank in `service_standards.txt` to keep only the systemwide comparison. Enter a positive integer to check each stop on each feed's representative `--weekday` (Wednesday by default). A trip counts once per stop where boarding or alighting is allowed, across all passenger routes and directions. The runner never pools different days.
+
+- `daily_trips.csv` lists all stops, trip counts and whether each stop meets the minimum before and after. This check works without Census inputs.
+- With Census inputs, `demographics_min_daily_trips.csv` repeats the same comparison using only qualifying stops. If no stops qualify, known measures are zero. If the weekday cannot be evaluated, the review explains why and omits the daily check.
+- The original systemwide table, Title VI reference and tags, weekday map, PVR and service hours keep their original scope.
 
 **Census inputs.** Use a polygon shapefile, single-shapefile ZIP or single-layer GeoPackage. Include the full service area in both scenarios. Check the reported fraction of each buffer covered by the layer. Partial coverage limits estimates to the overlap. Use consistent data vintages.
 
@@ -133,12 +139,14 @@ python run_pre_service_change.py --before current.zip --after proposal.zip --out
 
 List all internal routes in `non_revenue_routes.txt`. The runner removes their trips from the passenger comparisons and coverage while keeping the full physical stop inventory. Repeat only actual operating work in `operating_non_revenue_routes.txt` to count it in peak vehicle requirement (PVR) and scheduled trip hours. Test routes belong only on the first list. A route may exist in just one feed. The runner uses the profile's `route_key` and records resolved IDs and effective rules in the run logs.
 
-The commented examples in [agency_settings.txt](planning_settings_example/agency_settings.txt) and [service_standards.txt](planning_settings_example/service_standards.txt) are optional. Existing profiles work unchanged. Copy the lines you need into older profiles and remove the leading `#` to enable them.
+The new rules in [agency_settings.txt](planning_settings_example/agency_settings.txt) and [service_standards.txt](planning_settings_example/service_standards.txt) are optional. Existing profiles work unchanged. Copy the lines you need into older profiles. Remove the leading `#` from a commented example to enable it.
 
 | File | Setting | How the runner uses it |
 | --- | --- | --- |
+| `agency_settings.txt` | `fiscal_year_start_month` | Omit to keep calendar dates only. Set 1–12 to add `fiscal_year` to `operating_days.csv`, labeled by ending year. With 7, July 1, 2026 through June 30, 2027 fall in FY2027. Dates, hours and PVR stay unchanged. |
 | `agency_settings.txt` | `spare_ratio_pct` | Leave unset for raw PVR alone. With a value, spares equal PVR times the percent divided by 100, rounded up. Estimated fleet equals PVR plus spares. Zero explicitly requests no spares. |
 | `agency_settings.txt` | `layover_in_revenue_hours` | Defaults to `true`. Set to `false` to omit same-place layover from vehicle revenue hours in both the pre-check and the batch hours report. |
+| `service_standards.txt` | `min_daily_trips` | Blank by default. A positive integer enables the [per-stop minimum and additional coverage comparison](#systemwide-demographics-and-title-vi). |
 | `service_standards.txt` | `min_layover_minutes`, `min_interline_minutes` | Separate minimums for same-route and route-changing turns. Each applies only when supplied. |
 | `service_standards.txt` | `recovery_basis` | `running_time` (default) divides the layover by the preceding trip duration. `cycle_time` divides by that duration plus layover. Multiply by 100 to get percent. |
 | `service_standards.txt` | `min_recovery_pct`, `target_recovery_pct`, `max_recovery_pct` | Set any combination in increasing or equal order. The target has its own comparison. Unset rules leave checks blank. |
