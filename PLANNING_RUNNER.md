@@ -83,6 +83,16 @@ main(
 
 If either weekday lacks usable trips, has missing stop times or uses frequency templates, the review flags the skipped analysis and keeps both workbooks. Missing GIS packages or invalid served-stop coordinates skip the map and layers. A failed comparison returns a nonzero exit code and leaves no new review. Read the tool logs and rerun in a fresh folder.
 
+### Route alignments and agency shapefiles
+
+Add `--linear-diff` for a comparison of passenger route lines without stop buffers. The runner also includes this check with `--buffer-miles` unless you pass `--no-linear-diff`. The line and stop checks answer different questions. A bus can be rerouted between two unchanged stops.
+
+- Open `alignments/routes_linear_changes.csv` for the route detail. The [linear comparison](scripts/stop_analysis/gtfs_linear_diff_gpd.py) uses all passenger trip patterns in each feed. Lines within 80 feet match by default. It drops overlay fragments under 150 feet and flags realignments at 500 feet of combined new and eliminated linework. The stop-set and weekday schedule checks keep their own rules.
+- `linear_segments_*.shp` and the mileage summary count shared streets for each route. Use `linear_network_*.shp` to see where the combined network gains or loses streets. Empty classes have no file. Keep the companion files together. Check `geom_src` for paths estimated from straight lines between stops and review routes with missing geometry.
+- If you have an agency line layer, add `--route-shapes routes.shp --shp-route-field ROUTE` to compare it with the **proposed** passenger GTFS. The field should match `route_short_name`. For one shapefile per route named by route, supply the directory or ZIP and omit the field. Include projection files. Supply a reference with the same passenger scope. The [reference comparison](scripts/stop_analysis/gtfs_shp_linear_diff_gpd.py) picks the most frequent pattern per direction using the selected weekday, with an all-trips fallback for routes absent that day. Check the date and selected patterns in `reference/` before interpreting differences.
+
+Both line checks use the GeoPandas stack. Each is independent. If one fails, `review.md` links its console log and keeps the other results.
+
 ### Systemwide demographics and Title VI
 
 Install the GeoPandas stack in the Python environment running the pre-check. Supply a single joined Census block layer for both feeds, either on the command line or through [the existing coverage paths](#prepare-census-data-for-coverage) in `input_paths.txt`. With raw Census inputs, the runner prepares `census/joined.shp` once using the GeoPandas join and checks the selected counties. Read `census/console.log` for warnings. A command-line layer overrides profile data paths.
@@ -156,6 +166,23 @@ Open `operating_days.csv` for each active service date, including weekends and c
 Open `layovers.csv` for consecutive passenger trips on the same block. Each combination of active service IDs is evaluated once per feed. Join on `feed` and `service_ids` to identify the dates. Only a common stop ID or identical coordinates establish a layover. Other gaps remain unresolved. These checks screen the vehicle schedule and cannot establish operator break compliance.
 
 The review explains skipped checks. Frequency templates prevent operating estimates for the affected feed. Missing blocks, overlapping trips, shared internal blocks and discontinuous internal work prevent estimates for the affected service pattern. Passenger results remain available.
+
+## Service change post-check
+
+Use `run_post_service_change.py` for observed stop ridership. Supply one `--period LABEL STOPS WORKBOOK` per period in chronological order. Labels must be unique and contain only letters, digits, underscores or hyphens, starting with a letter or digit. Use comparable workbooks with the same units, day types, duration and route scope. The runner sums the supplied counts without adjusting for reporting days.
+
+```shell
+python run_post_service_change.py --period spring old.zip spring.xlsx --period summer new.zip summer.xlsx --out planning_runs/observed
+```
+
+Use a new or empty output folder and install the GeoPandas and Excel dependencies. Each stops input can be the applicable GTFS ZIP, a feed directory, `stops.txt` or a point layer. The workbook columns default to `STOP_ID`, `ROUTE_NAME`, `XBOARDINGS` and `XALIGHTINGS`. Match workbook IDs to GTFS `stop_code` by default, to `stop_key` from `--settings-dir`, or explicitly via `--primary-stop-key stop_id`. The profile supplies the GTFS key only. Point layers use the joiner's `StopId` and `StopNum` fields. Route labels are matched as trimmed text. Check changed identifiers before drawing conclusions.
+
+- Open `review.md` for matched boardings and the number of comparable stops. Each pair can have different matched stops. These estimates cover observed stops and cannot establish causation or changes in unique riders.
+- Check `periods/<label>/` for reconciliation, unmatched rows and count issues. The [stop ridership joiner](scripts/ridership_tools/stops_ridership_joiner_gpd.py) prepares each workbook once. Its cell policies still apply. By default a blank count cell on an observed row counts as zero and malformed values stop the run. A missing observation or inventory match at either endpoint leaves the change blank.
+- `overall/` compares the first and last periods. With three or more inputs, `pairs/01/`, `pairs/02/` and so on compare each consecutive pair. Tables show boardings, alightings and combined activity, with net and percent changes. Percentages require a positive baseline. The CSV retains unlocated rows. Maps use the latest usable location. Moves over 75 feet between successive available locations are flagged by default. Use `--move-threshold-ft` to adjust the distance.
+- Use `--no-split-by-route` to omit route-stop tables or `--no-gpkg` to omit maps. The standalone joiner still accepts `PERIOD_INPUTS` for its original first-to-last report.
+
+The current post-check covers ridership workbooks. [Delivery checks](https://github.com/fraction-owl/transit_planning_with_python/issues/473) and [observed operating performance](https://github.com/fraction-owl/transit_planning_with_python/issues/474) remain separate follow-ups.
 
 ## Check a historical archive
 
