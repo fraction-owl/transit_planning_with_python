@@ -185,3 +185,58 @@ def test_clock_second_matching_is_exact(
         assert audit.end_delta_seconds.iloc[0] == "-8"
         assert audit.start_delta_seconds.iloc[0] == "0"
         assert audit.method.iloc[0] == "id_schedule_conflict"
+
+
+def test_split_daytime_exports(tmp_path: Path, feed: Path) -> None:
+    raw = tmp_path / "raw"
+    runs = raw / "runtime" / "week1"
+    events = raw / "stop_events" / "nested"
+    runs.mkdir(parents=True)
+    events.mkdir(parents=True)
+    runtime().iloc[[1]].to_csv(runs / "trips.csv", index=False)
+    runtime().to_csv(raw / "unrelated.csv", index=False)
+    (events / "visits.csv").write_text(
+        "Date,Trip,Route,Direction,Vehicle,Timepoint Order,Timepoint ID,Actual Time,"
+        "Arrival Time,Departure Time,Scheduled Passing Time\n"
+        "1/5/2026,200,B,S,02,1,X,9:11 AM,,bad,09:10\n"
+        "1/5/2026,200,B,S,02,2,Y,1/5/2026 09:21,,,09:20:00\n",
+        encoding="utf-8",
+    )
+    dest = tmp_path / "out"
+    assert (
+        conversion.main(
+            [
+                "--folder",
+                str(raw),
+                "--gtfs",
+                str(feed),
+                "--output",
+                str(dest),
+                "--split-folders",
+                "--same-day-clocks",
+            ]
+        )
+        == 0
+    )
+    visits = pd.read_csv(dest / "stop_visits.csv")
+    assert visits.actual_arrival_time.tolist() == ["2026-01-05T09:11:00", "2026-01-05T09:21:00"]
+    audit = pd.read_csv(dest / "source_files.csv").set_index("report")
+    assert len(audit) == 2
+    assert audit.loc["runtime", "rows"] == 1
+    for col, supplied, parsed in [
+        ("Actual Time", 2, 2),
+        ("Departure Time", 1, 0),
+        ("Arrival Time", 0, 0),
+    ]:
+        assert audit.loc["visits", conversion.clean(col) + "_supplied"] == supplied
+        assert audit.loc["visits", conversion.clean(col) + "_parsed"] == parsed
+    # Folder selection alone must never imply a calendar date.
+    data = conversion.load(raw, tmp_path, [], split_folders=True)
+    assert pd.isna(data["visits"]["Actual Time"].iloc[0])
+    assert data["visits"]["Actual Time"].iloc[1] == "2026-01-05 09:21:00"
+
+
+def test_missing_split_directory(tmp_path: Path) -> None:
+    (tmp_path / "runtime").mkdir()
+    with pytest.raises(ValueError, match="stop_events"):
+        conversion.load(tmp_path, tmp_path, [], split_folders=True)

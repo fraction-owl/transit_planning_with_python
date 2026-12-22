@@ -11,11 +11,15 @@ from scripts.conversion_tools import clever_to_tides as converter
 from scripts.conversion_tools import convert_to_tides_trips_performed as trips
 
 
-def test_matching_across_signups(tmp_path: Path) -> None:
+@pytest.mark.parametrize("split_folders", [False, True])
+def test_matching_across_signups(tmp_path: Path, split_folders: bool) -> None:
     """Use service dates and retain the right attributes for reused GTFS IDs."""
     raw = tmp_path / "raw"
-    raw.mkdir()
-    (raw / "runtime.csv").write_text(
+    runtime = raw / "runtime" if split_folders else raw
+    runtime.mkdir(parents=True)
+    if split_folders:
+        (raw / "stop_events").mkdir()
+    (runtime / "runtime.csv").write_text(
         "Vehicle,Route,Direction,TripID,Block,Trip Type,Scheduled Start Time,"
         "Scheduled Finish Time,Actual Start Time,Actual Finish Time\n"
         "01,B,N,101,c,Revenue,1/7/2026 00:15,1/7/2026 00:25,,\n"
@@ -45,6 +49,7 @@ def test_matching_across_signups(tmp_path: Path) -> None:
     assert (
         converter.main(
             [
+                *(["--split-folders"] if split_folders else []),
                 "--folder",
                 str(raw),
                 "--gtfs",
