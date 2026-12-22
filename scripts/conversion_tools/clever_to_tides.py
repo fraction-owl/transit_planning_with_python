@@ -2,6 +2,12 @@
 
 Run from run_planning_tools.py or with --folder, --gtfs and a fresh --output directory.
 The source export dates and folder labels do not determine service dates or routes.
+
+Use --split-folders to scan only runtime/ and stop_events/ below --folder.
+Use --same-day-clocks only when visit clocks always fall on the calendar date
+in Date. For overnight service supply complete timestamps. Runtime records
+always require dated timestamps. Inspect source_files.csv for per-field counts
+after row filtering and before deduplication. Blank fields are not parse errors.
 """
 
 from __future__ import annotations
@@ -33,6 +39,8 @@ INPUT_DIR: Path | None = None  # Nested Event Runtime Analysis and Stop Visit Ev
 GTFS_PATH: Path | None = None  # Feed ZIP or directory
 OUTPUT_DIR: Path | None = None  # Empty destination outside the export tree
 CROSSWALK_PATH: Path | None = None
+SPLIT_FOLDERS = False
+SAME_DAY_CLOCKS = False
 ROUTES: list[str] = []  # Optional source route IDs that agree with GTFS route_id
 START_DATE = ""
 END_DATE = ""
@@ -143,7 +151,14 @@ def parse_times(col: pd.Series) -> pd.Series:
 
 
 def load(
-    folder: Path, dest: Path, routes: list[str], start: str = "", end: str = ""
+    folder: Path,
+    dest: Path,
+    routes: list[str],
+    start: str = "",
+    end: str = "",
+    *,
+    split_folders: bool = False,
+    same_day_clocks: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Read both file families across all folders before resolving trip IDs."""
     data: dict[str, list[pd.DataFrame]] = {"runtime": [], "visits": []}
@@ -153,14 +168,20 @@ def load(
         raise ValueError(
             f"Cannot open CLEVER folder {folder}. Check clever_folder in input_paths.txt."
         )
+    roots = [folder / "runtime", folder / "stop_events"] if split_folders else [folder]
+    for root in roots:
+        if not root.is_dir():
+            raise ValueError(f"Missing CLEVER input directory {root}. Check --split-folders.")
     files = sorted(
         (
             p
-            for p in folder.rglob("*")
+            for root in roots
+            for p in root.rglob("*")
             if p.is_file() and p.suffix.lower() == ".csv" and not p.name.startswith(("~$", "."))
         ),
         key=lambda p: str(p).casefold(),
     )
+    logging.info("Found %d CLEVER CSV files.", len(files))
     for path in files:
         item = {
             "file": str(path.relative_to(folder)),
@@ -233,7 +254,16 @@ def load(
             if df.empty:
                 continue
             for col in TIME_FIELDS.intersection(df.columns):
-                df[col] = parse_times(df[col]).dt.strftime("%Y-%m-%d %H:%M:%S")
+                values = df[col]
+                item[clean(col) + "_supplied"] = int(values.fillna("").ne("").sum())
+                if same_day_clocks and kind == "visits":
+                    clock = values.str.fullmatch(
+                        r"(?i)\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?", na=False
+                    )
+                    values = values.mask(clock, df["Date"] + " " + values)
+                parsed = parse_times(values)
+                item[clean(col) + "_parsed"] = int(parsed.notna().sum())
+                df[col] = parsed.dt.strftime("%Y-%m-%d %H:%M:%S")
             if not df.empty:
                 data[kind].append(df)
         except (OSError, ValueError, csv.Error, TypeError) as err:
@@ -252,6 +282,11 @@ def load(
             "last_date",
             "in_window",
             "vehicle_blank_in_window",
+            *[
+                clean(c) + suffix
+                for c in sorted(TIME_FIELDS)
+                for suffix in ("_supplied", "_parsed")
+            ],
             "issue",
         ],
     ).to_csv(dest / "source_files.csv", index=False)
@@ -315,7 +350,15 @@ def runtime_summary(df: pd.DataFrame, dest: Path) -> None:
 def convert(args: argparse.Namespace) -> str:
     """Produce fresh TIDES files, check the joins and report missing routes."""
     dest = args.output
-    raw = load(args.folder, dest, args.routes, args.start, args.end)
+    raw = load(
+        args.folder,
+        dest,
+        args.routes,
+        args.start,
+        args.end,
+        split_folders=getattr(args, "split_folders", False),
+        same_day_clocks=getattr(args, "same_day_clocks", False),
+    )
     routes = list(dict.fromkeys(args.routes)) or sorted(set(raw["runtime"].Route))
     tr = trips.convert_to_tides_with_gtfs(
         raw["runtime"],
@@ -512,6 +555,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--routes", nargs="+", default=ROUTES, help="Limit to these route IDs")
     parser.add_argument("--start", default=START_DATE, help="First service date, YYYY-MM-DD")
     parser.add_argument("--end", default=END_DATE, help="Last service date, YYYY-MM-DD")
+    parser.add_argument(
+        "--split-folders",
+        action=argparse.BooleanOptionalAction,
+        default=SPLIT_FOLDERS,
+        help="Scan only runtime/ and stop_events/ recursively",
+    )
+    parser.add_argument(
+        "--same-day-clocks",
+        action=argparse.BooleanOptionalAction,
+        default=SAME_DAY_CLOCKS,
+        help="Use Date for visit clocks on same-day service",
+    )
     return parser
 
 
