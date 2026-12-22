@@ -13,7 +13,7 @@ after importing the function. Choose a fresh workbook name on every run.
 ## Read the example
 
 The current trip takes 20 scheduled minutes. It took 20 and 28 minutes on
-the two usable days. Its return has a five-minute gap and needs all five
+the two days with complete stop profiles. Its return has a five-minute gap and needs all five
 minutes to turn around. On the slower day it starts eight minutes late.
 The recovery option moves the return three minutes later. It now starts
 five minutes late, which counts as on time under the inclusive default.
@@ -71,16 +71,18 @@ that link on extension fails because only two minutes remain for the turn.
   optional fleet limit, and running plus paired layover minutes. No vehicle
   crosses periods. Costs exclude deadhead, pull-outs, pull-ins, operator
   rules and time after an unpaired trip. Review the links before budgeting.
-- **By trip** shows the next slot, full scheduled gap and modeled running
-  percentiles, including adjusted and assumed legs. It excludes initial
-  delay and holds from running percentiles. Each terminal has equal weight.
-- **By segment** shows historical percentiles before adjustments on complete
-  profiles. New legs have zero observations. Changes compare unique matching
-  endpoint pairs within the same slot. Unmatched or repeated pairs stay blank.
-- **Coverage** counts duplicate slot-days and incomplete observations.
-  Missing events, duplicate sequences and nonpositive intervals cannot supply
-  a profile. All options use common complete days per slot. Day sets may
-  differ between slots. A slot without usable history stops the run.
+- **By trip** reports the number, median and P85 of actual end-to-end
+  runtimes as well as modeled percentiles. The observed values describe the
+  historical trip, even when the proposed alignment changes. The modeled
+  values include adjustments and assumed legs. They exclude initial delay
+  and holds. Each terminal has equal weight in period OTP.
+- **By segment** uses every valid observed pair of stop timestamps before
+  any adjustment. Assumed legs have zero observations and blank coverage.
+  Changes compare unique endpoint pairs within a slot. Unmatched or repeated
+  pairs stay blank.
+- **Coverage** shows the number of days represented by each historical slot,
+  duplicate days excluded from sampling, valid whole trips and complete
+  profiles available for replay. A missing observation has no assigned cause.
 - **Settings** records effective options. The adjacent run log also records
   the script configuration.
 
@@ -92,3 +94,51 @@ equal weight within its slot. Successive trips are independent, so shared
 traffic delays across trips may be understated. Test sensitivity to starting
 delay, turn time and new-leg assumptions. The tool evaluates supplied plans.
 It does not optimize timetables or produce final blocks.
+
+
+## How missing observations affect the calculations
+
+Each sample serves a different purpose. The example's outbound slot illustrates
+all three. January 7 has an 18-minute first interval and no recorded trip end.
+January 8 maps two records to one slot, so both are excluded. January 9 has a
+32-minute whole trip with no stop observations.
+
+| Sample | Valid observations | Median | P85 |
+| --- | ---: | ---: | ---: |
+| Actual whole trip | 3 | 28 min | 30.8 min |
+| First interval | 3 | 10 min | 15.6 min |
+| Complete profiles, current plan | 2 | 24 min | 26.8 min |
+
+Whole-trip samples require both `actual_trip_start` and `actual_trip_end`
+in trips_performed.csv. Missing columns leave the observed count at zero
+and percentiles blank. Stop visits are sampled independently. Blank,
+malformed or incompatible timestamps and nonpositive durations provide no
+sample. Duplicate visit sequences invalidate the affected interval endpoints.
+The script never substitutes scheduled timestamps for actuals.
+
+Replay requires every referenced historical interval in the same trip on
+the same day, across all alternatives for that slot. It never combines
+partial days. When a slot has no complete profiles, the script still writes
+usable statistics and costs. It leaves the affected OTP values blank through
+linked returns and withholds incomplete period averages. Other vehicle
+chains retain their estimates.
+
+### Coverage denominator
+
+By default, `days` counts distinct service dates with a mapped TIDES record
+for that slot, including a duplicate day once. Dates with no TIDES row
+are invisible to this measure. The date ranges in sources.csv do not tell
+us which days actually had scheduled service.
+
+For coverage against scheduled trips, pass `--expected-days dates.csv` (or
+set `EXPECTED_DAYS`). Supply one `slot,service_date` row per expected
+slot-day using the active GTFS calendar and exceptions, including dates
+with no observations. Use ISO dates and the same analysis windows as
+sources.csv. The file must cover every slot and every mapped day. Duplicate
+and out-of-window entries are rejected. This changes coverage only.
+
+Rates are fractions. Blank rates indicate no denominator or an assumed leg.
+The default `--min-coverage 0.8` flags low coverage for review without
+discarding observations or changing OTP. It is independent of the on-time
+threshold. Missing data do not establish missed service, an AVL outage, or
+a successful trip. Low coverage can bias the observed runtime distribution.

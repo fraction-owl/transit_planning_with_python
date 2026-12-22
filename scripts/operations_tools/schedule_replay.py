@@ -1,13 +1,15 @@
 """Compare proposed weekday schedules using historical TIDES trip profiles.
 
-Replay each complete observed trip on each alternative. Carry terminal delay
-through same-terminal returns after the minimum turn. Hold early departures.
+Report usable trip and segment observations independently. Only common complete
+profiles enter the replay. Carry delay through same-terminal returns after
+the minimum turn. Hold early departures.
 Estimates assume independent successive trips and fixed times for new legs.
 
 Inputs
 ------
 - trips_performed.csv and stop_visits.csv with local ISO timestamps.
 - sources.csv mapping dated scheduled trip IDs to stable slots.
+- Optional --expected-days CSV with one slot and service_date per scheduled day.
 - plans.csv with one row per option, slot and segment. See the worked example
   in tests/fixtures/schedule_replay and the accompanying guide.
 
@@ -46,6 +48,8 @@ TURN_MIN = 5
 INITIAL_DELAY_MIN = 0
 LATE_MIN = 5
 FLEET_LIMIT = 0  # Zero disables the per-period limit.
+EXPECTED_DAYS: Path | None = None  # Optional dated schedule ledger with slot,service_date.
+MIN_COVERAGE = 0.80  # Diagnostic fraction only. Never filters samples or labels service.
 REQUIRE_RUN_LOG = True
 # === END CONFIG ===
 
@@ -84,8 +88,7 @@ def records(path: Path, required: str, optional: str = "") -> Iterator[dict[str,
         missing = set(names).difference(reader.fieldnames or [])
         if missing:
             raise ValueError(f"{path.name} missing {sorted(missing)}")
-        if optional and optional in (reader.fieldnames or []):
-            names.append(optional)
+        names.extend(name for name in optional.split() if name in (reader.fieldnames or []))
         for row in reader:
             if None in row or any(row[name] is None for name in names):
                 raise ValueError(f"Malformed row {reader.line_num} in {path.name}")
@@ -160,8 +163,44 @@ def read_plans(path: Path, baseline: str) -> dict[tuple[str, str], list[Trip]]:
     return plans
 
 
-def read_history(folder: Path, slots: set[str]) -> tuple[dict, Counter]:
-    """Link visits by performed key, excluding ambiguous slot-days and duplicate sequences."""
+class Observation(NamedTuple):
+    """Independent whole-trip duration and stop timestamps for one unambiguous slot-day."""
+
+    runtime: int | None
+    visits: dict[tuple[str, str], datetime | None]
+
+
+class Evidence(NamedTuple):
+    """Keep marginal runtime samples separate from the paired observations for replay."""
+
+    trips: list[int]
+    segments: dict[tuple[str, str, str], list[int]]
+    profiles: list[dict]
+    days: int
+
+
+def timestamp(value: str) -> datetime | None:
+    """Accept actual ISO timestamps only. A bare date is not a midnight observation."""
+    if len(value) < 16 or value[10] not in ("T", " "):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def elapsed(start: datetime | None, end: datetime | None) -> int | None:
+    """Exclude unavailable, nonpositive and incompatible timestamp pairs."""
+    if start is None or end is None or (start.tzinfo is None) != (end.tzinfo is None):
+        return None
+    seconds_seen = round((end - start).total_seconds())
+    return seconds_seen if seconds_seen > 0 else None
+
+
+def read_history(
+    folder: Path, slots: set[str], expected: Path | None
+) -> tuple[dict, Counter, Counter]:
+    """Link TIDES by service date and performed ID without inferring operation status."""
     mappings: dict[tuple[str, str], list[tuple[date, date, str]]] = defaultdict(list)
     for row in records(
         folder / "sources.csv", "slot route_id trip_id_scheduled start_date end_date"
@@ -173,79 +212,134 @@ def read_history(folder: Path, slots: set[str]) -> tuple[dict, Counter]:
         if start > end or any(start <= b and a <= end for a, b, _ in mappings[key]):
             raise ValueError(f"Overlapping or reversed mapping for {key}")
         mappings[key].append((start, end, row["slot"]))
-    matches: dict[tuple[str, str], list[str]] = defaultdict(list)
+    slot_windows: dict[str, list[tuple[date, date]]] = defaultdict(list)
+    for windows in mappings.values():
+        for start, end, slot in windows:
+            slot_windows[slot].append((start, end))
+    if slots.difference(slot_windows):
+        raise ValueError(
+            f"Missing sources.csv mapping for {sorted(slots.difference(slot_windows))}"
+        )
+    matches: dict[tuple[str, str], list[tuple[str, int | None]]] = defaultdict(list)
+    owners: dict[tuple[str, str], str] = {}
     columns = "service_date trip_id_performed route_id trip_id_scheduled"
-    for row in records(folder / "trips_performed.csv", columns):
+    for row in records(
+        folder / "trips_performed.csv", columns, "actual_trip_start actual_trip_end"
+    ):
         for start, end, slot in mappings.get((row["route_id"], row["trip_id_scheduled"]), []):
             day = row["service_date"]
-            if start <= date.fromisoformat(day) <= end and row["trip_id_performed"]:
-                matches[slot, day].append(row["trip_id_performed"])
-    linked: dict[tuple[str, str], str] = {}
-    excluded: Counter[str] = Counter()
-    for (slot, day), ids in matches.items():
-        if len(ids) != 1:
-            excluded[slot] += 1
+            if start <= date.fromisoformat(day) <= end:
+                duration = elapsed(
+                    timestamp(row.get("actual_trip_start", "")),
+                    timestamp(row.get("actual_trip_end", "")),
+                )
+                performed = row["trip_id_performed"]
+                if performed and owners.setdefault((day, performed), slot) != slot:
+                    raise ValueError("Nonunique TIDES performed key")
+                matches[slot, day].append((performed, duration))
+    # A mapping window may contain weekends, holidays and days with no scheduled service.
+    # Count only represented days unless the analyst supplies an explicit schedule.
+    denominator = Counter(slot for slot, _ in matches)
+    if expected is not None:
+        ledger: set[tuple[str, str]] = set()
+        for row in records(expected, "slot service_date"):
+            slot, day = row["slot"], date.fromisoformat(row["service_date"])
+            key_day = (slot, day.isoformat())
+            if key_day in ledger or not any(a <= day <= b for a, b in slot_windows.get(slot, [])):
+                raise ValueError(f"Duplicate or unmapped expected slot-day {key_day}")
+            ledger.add(key_day)
+        if {slot for slot, _ in ledger} != slots or not ledger.issuperset(matches):
+            raise ValueError("Expected days must cover all slots and all mapped observations")
+        denominator = Counter(slot for slot, _ in ledger)
+    linked: dict[tuple[str, str], Observation] = {}
+    duplicates: Counter[str] = Counter()
+    history: dict[str, dict[str, Observation]] = defaultdict(dict)
+    for (slot, day), rows in matches.items():
+        if len(rows) != 1:
+            duplicates[slot] += 1
             continue
-        if (day, ids[0]) in linked:
-            raise ValueError("Nonunique TIDES performed key")
-        linked[day, ids[0]] = slot
-    history: dict[str, dict[str, dict]] = defaultdict(dict)
-    for (day, _), slot in linked.items():
-        history[slot][day] = {}
+        performed, runtime = rows[0]
+        observation = Observation(runtime, {})
+        history[slot][day] = observation
+        if performed:
+            linked[day, performed] = observation
     columns = (
         "service_date trip_id_performed trip_stop_sequence "
         "actual_departure_time actual_arrival_time"
     )
     for row in records(folder / "stop_visits.csv", columns):
-        day = row["service_date"]
-        slot = linked.get((day, row["trip_id_performed"]))
-        if slot is None:
+        sample = linked.get((row["service_date"], row["trip_id_performed"]))
+        if sample is None:
             continue
-        visits = history[slot][day]
         for event in ("arrival", "departure"):
-            stamp = row[f"actual_{event}_time"]
             visit_key = (row["trip_stop_sequence"], event)
-            if visit_key in visits or not stamp:
-                visits[visit_key] = None
-            else:
-                visits[visit_key] = datetime.fromisoformat(stamp)
-    return history, excluded
+            stamp = timestamp(row[f"actual_{event}_time"])
+            sample.visits[visit_key] = None if visit_key in sample.visits else stamp
+    return history, duplicates, denominator
 
 
-def sample_profiles(plans: dict, history: dict, excluded: Counter) -> tuple[dict, list[dict]]:
-    """Use the same complete service days for each alternative within a slot."""
+def coverage_rate(n: int, days: int) -> float | None:
+    """Leave coverage blank if there is no denominator."""
+    return n / days if days else None
+
+
+def sample_profiles(
+    plans: dict, args: argparse.Namespace
+) -> tuple[dict[str, Evidence], list[dict]]:
+    """Keep every usable interval, but use common complete days to replay alternatives."""
     required: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
-    for trips in plans.values():
+    periods = {}
+    for (_, period), trips in plans.items():
         for trip in trips:
             required[trip.slot].update(leg.source for leg in trip.legs if leg.source)
-    profiles = {}
+            periods[trip.slot] = period
+    history, excluded, denominator = read_history(args.input, set(required), args.expected_days)
+    evidence = {}
     coverage = []
     for slot, sources in sorted(required.items()):
         if not sources:
             raise ValueError(f"{slot} requires a historical reference in at least one option")
         complete = []
-        for visits in history[slot].values():
+        trips_seen = []
+        segments: dict[tuple[str, str, str], list[int]] = {source: [] for source in sources}
+        for sample in history[slot].values():
+            if sample.runtime is not None:
+                trips_seen.append(sample.runtime)
             durations = {}
             for source in sources:
                 first, last, event = source
-                a, b = visits.get((first, "departure")), visits.get((last, event))
-                if a and b and b > a:
-                    durations[source] = round((b - a).total_seconds())
+                duration = elapsed(
+                    sample.visits.get((first, "departure")), sample.visits.get((last, event))
+                )
+                if duration is not None:
+                    segments[source].append(duration)
+                    durations[source] = duration
             if len(durations) == len(sources):
                 complete.append(durations)
-        if not complete:
-            raise ValueError(f"No complete observed profiles for {slot}. Check dates and sequences")
-        profiles[slot] = complete
+        days = denominator[slot]
+        evidence[slot] = Evidence(trips_seen, segments, complete, days)
+        unique = len(history[slot])
+        trip_rate = coverage_rate(len(trips_seen), days)
+        profile_rate = coverage_rate(len(complete), days)
         coverage.append(
             dict(
                 slot=slot,
+                period=period,
+                denominator="scheduled" if args.expected_days else "mapped",
+                days=days,
+                mapped_days=unique + excluded[slot],
                 duplicate_days=excluded[slot],
-                unique_days=len(history[slot]),
-                incomplete_days=len(history[slot]) - len(complete),
+                unique_days=unique,
+                incomplete_days=unique - len(complete),
+                observed_trips=len(trips_seen),
+                trip_coverage=trip_rate,
                 profiles=len(complete),
+                profile_coverage=profile_rate,
+                low_trip_coverage=trip_rate is None or trip_rate < args.min_coverage,
+                low_profile_coverage=profile_rate is None or profile_rate < args.min_coverage,
             )
         )
-    return profiles, coverage
+    return evidence, coverage
 
 
 def percentile(values: list[int], fraction: float) -> float:
@@ -257,7 +351,13 @@ def percentile(values: list[int], fraction: float) -> float:
 
 
 def replay_trip(
-    trip: Trip, profiles: list[dict], incoming: dict[int, float], late: int
+    trip: Trip,
+    profiles: list[dict],
+    incoming: dict[int, float],
+    late: int,
+    *,
+    observations: Evidence | None = None,
+    min_coverage: float = MIN_COVERAGE,
 ) -> tuple[dict[int, float], list[dict], dict]:
     """Combine each incoming delay with whole observed trips, preserving within-trip dependence."""
     paths: list[tuple[int, ...]] = []
@@ -285,7 +385,19 @@ def replay_trip(
             outgoing[delay] += mass
     details = []
     for i, leg in enumerate(trip.legs):
-        times = [path[i] - leg.adjustment for path in paths]
+        # These percentiles are descriptive. Do not substitute marginal draws into replay.
+        times = []
+        if leg.source:
+            times = (
+                observations.segments[leg.source]
+                if observations is not None
+                else [sample[leg.source] for sample in profiles]
+            )
+        rate = (
+            coverage_rate(len(times), observations.days)
+            if observations is not None and leg.source
+            else None
+        )
         details.append(
             dict(
                 sequence=i + 1,
@@ -297,19 +409,23 @@ def replay_trip(
                 source="observed" if leg.source else "assumed",
                 adjust_min=leg.adjustment / 60,
                 assumed_min=leg.assumption / 60 if leg.assumption else None,
-                observed_n=len(times) if leg.source else 0,
-                median_min=percentile(times, 0.5) if leg.source else None,
-                p85_min=percentile(times, 0.85) if leg.source else None,
-                otp=min(1.0, rates[i]),
+                observed_n=len(times),
+                median_min=percentile(times, 0.5) if times else None,
+                p85_min=percentile(times, 0.85) if times else None,
+                coverage=rate,
+                low_coverage=(rate is None or rate < min_coverage)
+                if leg.source and observations
+                else None,
+                otp=min(1.0, rates[i]) if incoming and paths else None,
             )
         )
     totals = [sum(path) for path in paths]
     result = dict(
-        start_otp=min(1.0, sum(p for d, p in incoming.items() if d <= late)),
+        start_otp=min(1.0, sum(p for d, p in incoming.items() if d <= late)) if incoming else None,
         terminal_otp=details[-1]["otp"],
         profiles=len(paths),
-        modeled_median_min=percentile(totals, 0.5),
-        modeled_p85_min=percentile(totals, 0.85),
+        modeled_median_min=percentile(totals, 0.5) if totals else None,
+        modeled_p85_min=percentile(totals, 0.85) if totals else None,
     )
     return outgoing, details, result
 
@@ -348,9 +464,14 @@ def pair_returns(trips: list[Trip], turn: int) -> dict[str, tuple[str, int]]:
 def evaluate(args: argparse.Namespace) -> dict[str, list[dict]]:
     """Compare running time, terminal recovery, fleet requirement and modeled OTP."""
     plans = read_plans(args.input / "plans.csv", args.baseline)
-    slots = {t.slot for group in plans.values() for t in group}
-    history, excluded = read_history(args.input, slots)
-    profiles, coverage = sample_profiles(plans, history, excluded)
+    evidence, coverage = sample_profiles(plans, args)
+    thin = [
+        row["slot"] for row in coverage if row["low_trip_coverage"] or row["low_profile_coverage"]
+    ]
+    if thin:
+        logging.warning("Slots with low runtime coverage: %d. See Coverage.", len(thin))
+    if any(not row["profiles"] for row in coverage):
+        logging.warning("No complete profiles for some slots. Affected OTP cells are blank.")
     periods = []
     trips = []
     segments = []
@@ -362,8 +483,14 @@ def evaluate(args: argparse.Namespace) -> dict[str, list[dict]]:
         point_rates = []
         for trip in sorted(group, key=lambda t: (t.start, t.slot)):
             start = incoming.get(trip.slot, {args.initial_delay * 60: 1.0})
+            observed = evidence[trip.slot]
             outgoing, details, result = replay_trip(
-                trip, profiles[trip.slot], start, args.late * 60
+                trip,
+                observed.profiles,
+                start,
+                args.late * 60,
+                observations=observed,
+                min_coverage=args.min_coverage,
             )
             nxt, gap = returns.get(trip.slot, ("", 0))
             if nxt:
@@ -382,6 +509,9 @@ def evaluate(args: argparse.Namespace) -> dict[str, list[dict]]:
                     run_min=run / 60,
                     total_min=(run + gap) / 60,
                     next_slot=nxt,
+                    observed_n=len(observed.trips),
+                    observed_median_min=percentile(observed.trips, 0.5) if observed.trips else None,
+                    observed_p85_min=percentile(observed.trips, 0.85) if observed.trips else None,
                     **result,
                 )
             )
@@ -402,8 +532,12 @@ def evaluate(args: argparse.Namespace) -> dict[str, list[dict]]:
                 run_min=running / 60,
                 layover_min=layover / 60,
                 total_min=(running + layover) / 60,
-                terminal_otp=sum(terminal_rates) / len(terminal_rates),
-                timepoint_otp=sum(point_rates) / len(point_rates),
+                terminal_otp=sum(terminal_rates) / len(terminal_rates)
+                if None not in terminal_rates
+                else None,
+                timepoint_otp=sum(point_rates) / len(point_rates)
+                if None not in point_rates
+                else None,
             )
         )
     for table, keys, fields in [
@@ -567,6 +701,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fleet-limit", type=int, default=FLEET_LIMIT, help="Buses per period, 0 disables"
     )
+    parser.add_argument(
+        "--expected-days",
+        type=Path,
+        default=EXPECTED_DAYS,
+        help="Optional scheduled slot,service_date CSV for coverage only",
+    )
+    parser.add_argument(
+        "--min-coverage",
+        type=float,
+        default=MIN_COVERAGE,
+        help="Flag coverage below this fraction without discarding samples",
+    )
     return parser
 
 
@@ -584,6 +730,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.output.exists() or args.output.with_name(args.output.stem + "_runlog.txt").exists():
         logging.error("Choose a fresh output name for both workbook and run log")
+        return 2
+    if not 0 <= args.min_coverage <= 1:
+        logging.error("Use --min-coverage between 0 and 1")
         return 2
     if min(args.turn, args.initial_delay, args.late, args.fleet_limit) < 0:
         logging.error("Enter nonnegative minutes and fleet limit")
