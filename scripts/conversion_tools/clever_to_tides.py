@@ -36,7 +36,7 @@ else:
 # =============================================================================
 # === BEGIN CONFIG ===
 INPUT_DIR: Path | None = None  # Nested Event Runtime Analysis and Stop Visit Events
-GTFS_PATH: Path | None = None  # Feed ZIP or directory
+GTFS_PATH: Path | None = None  # Feed ZIP, directory or signup CSV
 OUTPUT_DIR: Path | None = None  # Empty destination outside the export tree
 CROSSWALK_PATH: Path | None = None
 SPLIT_FOLDERS = False
@@ -545,12 +545,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Mirror settings on the command line."""
     parser = argparse.ArgumentParser(
         description=__doc__,
+        epilog=(
+            "For multiple GTFS signups, pass --gtfs a CSV with signup,start_date,end_date,gtfs. "
+            "Use non-overlapping inclusive YYYY-MM-DD windows and paths relative to the CSV. "
+            "Example row: winter,2026-01-01,2026-03-31,feeds/winter.zip"
+        ),
         allow_abbrev=False,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--folder", type=Path, default=INPUT_DIR, help="Raw CLEVER CSV folder")
     parser.add_argument("--output", type=Path, default=OUTPUT_DIR, help="New run directory")
-    parser.add_argument("--gtfs", type=Path, default=GTFS_PATH, help="GTFS folder or ZIP")
+    parser.add_argument(
+        "--gtfs", type=Path, default=GTFS_PATH, help="GTFS folder, ZIP or dated signup manifest CSV"
+    )
     parser.add_argument("--crosswalk", type=Path, default=CROSSWALK_PATH, help="Trip lookup CSV")
     parser.add_argument("--routes", nargs="+", default=ROUTES, help="Limit to these route IDs")
     parser.add_argument("--start", default=START_DATE, help="First service date, YYYY-MM-DD")

@@ -54,6 +54,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -665,6 +667,60 @@ def read_feed(
     return schedule, cal, exceptions
 
 
+def signup_windows(gtfs: Path, days: set[str]) -> list[tuple[Path, str, list[str]]]:
+    """Resolve each requested service date against one explicit, inclusive GTFS window.
+
+    Pass a feed as usual, or pass a CSV to the paired converter's --gtfs option.
+    The CSV columns are signup,start_date,end_date,gtfs. For example:
+
+        fall,2025-09-01,2025-12-31,feeds/fall.zip
+        winter,2026-01-01,2026-03-31,feeds/winter
+
+    Feed paths are relative to the CSV. The signup label appears in the audits.
+    Explicit windows override overlapping feed publication horizons. The selected
+    feed's calendar and exceptions still decide which trips actually run.
+    """
+    gtfs = Path(gtfs)
+    if gtfs.is_dir() or gtfs.suffix.lower() != ".csv":
+        return [(gtfs, "", sorted(days))]
+    rows = pd.read_csv(gtfs, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    required = ["signup", "start_date", "end_date", "gtfs"]
+    if rows.empty or not set(required).issubset(rows.columns):
+        raise ValueError("GTFS manifest needs rows with signup,start_date,end_date,gtfs.")
+    rows = rows[required].apply(lambda col: col.str.strip())
+    if rows.eq("").any().any() or rows.signup.duplicated().any():
+        raise ValueError("Supply all GTFS manifest fields and unique signup names.")
+    windows = []
+    pending = set(days)
+    previous = ""
+    for row in rows.sort_values("start_date").itertuples(index=False):
+        for value in (row.start_date, row.end_date):
+            if date.fromisoformat(value).isoformat() != value:
+                raise ValueError("Use YYYY-MM-DD for GTFS signup dates.")
+        if row.start_date > row.end_date or row.start_date <= previous:
+            raise ValueError(f"Reversed or overlapping GTFS signup dates at {row.signup}.")
+        previous = row.end_date
+        selected = sorted(day for day in days if row.start_date <= day <= row.end_date)
+        if selected:
+            windows.append((gtfs.parent / row.gtfs, row.signup, selected))
+            pending.difference_update(selected)
+    if pending:
+        raise ValueError(f"No GTFS signup covers service date {min(pending)}.")
+    return windows
+
+
+def active_schedules(
+    gtfs: Path, days: set[str], routes: set[str], crosswalk_path: Path | None
+) -> Iterator[tuple[str, str, pd.DataFrame]]:
+    """Read each selected feed once and yield its active trips in service-date order."""
+    for path, signup, selected in signup_windows(gtfs, days):
+        schedule, cal, exceptions = read_feed(path, crosswalk_path)
+        schedule = schedule.loc[schedule.route_id.isin(routes)]
+        for day in selected:
+            ids = active_days(cal, exceptions, day)
+            yield day, signup, schedule[schedule.service_id.isin(ids)]
+
+
 def reconcile(
     tr: pd.DataFrame,
     gtfs: Path,
@@ -673,8 +729,6 @@ def reconcile(
     report_dates: tuple[str, str] | None = None,
 ) -> pd.DataFrame:
     """Match only an active service with consistent identifiers and exact scheduled times."""
-    schedule, cal, exceptions = read_feed(gtfs, crosswalk_path)
-    schedule = schedule.loc[schedule.route_id.isin(set(tr.route_id.dropna()))]
     out = tr.reset_index(drop=True).copy()
     audit = (
         out[
@@ -701,10 +755,11 @@ def reconcile(
     days = set(audit.service_date)
     if report_dates and all(report_dates):
         days.update(pd.date_range(*report_dates).strftime("%Y-%m-%d"))
-    for day in sorted(days):
+    signups = {}
+    routes = set(tr.route_id.dropna())
+    for day, signup, active in active_schedules(gtfs, days, routes, crosswalk_path):
+        signups[day] = signup
         daily = audit.loc[audit.service_date == day]
-        ids = active_days(cal, exceptions, day)
-        active = schedule[schedule.service_id.isin(ids)]
         for route in sorted(set(active.route_id) | set(daily.route_id)):
             plan = active.loc[active.route_id.eq(route)]
             observed = daily.loc[daily.route_id.eq(route)]
@@ -770,22 +825,42 @@ def reconcile(
                             )
                 if chosen:
                     mapped.add(chosen)
-                decisions[item.Index] = (chosen, method, proposed)
+                # Resolve attributes here. A trip ID can be reused by another signup.
+                match = details.get(proposed) if proposed else None
+                decisions[item.Index] = (
+                    chosen,
+                    method,
+                    proposed,
+                    match.block_id if match else "",
+                    match.start if match else None,
+                    match.finish if match else None,
+                    match.direction_id if chosen and match else "",
+                    match.shape_id if chosen and match else "",
+                )
             totals.append(
                 [day, route, len(plan), len(observed), len(mapped), len(plan) - len(mapped)]
             )
     result = pd.DataFrame.from_dict(
-        decisions, orient="index", columns=["gtfs_trip_id", "method", "candidate_gtfs_trip_id"]
+        decisions,
+        orient="index",
+        columns=[
+            "gtfs_trip_id",
+            "method",
+            "candidate_gtfs_trip_id",
+            "candidate_block_id",
+            "start",
+            "end",
+            "direction_id",
+            "shape_id",
+        ],
     )
-    audit = audit.join(result)
-    # Record CLEVER minus GTFS, even for a rejected candidate. Leave unknowns blank.
-    lookup = schedule.set_index("trip_id")
-    proposed_ids = audit["candidate_gtfs_trip_id"]
-    audit["candidate_block_id"] = proposed_ids.map(lookup["block_id"]).fillna("")
-    for label, field in (("start", "start"), ("end", "finish")):
-        audit[f"{label}_delta_seconds"] = (audit[label] - proposed_ids.map(lookup[field])).astype(
-            "Int64"
-        )
+    audit = audit.join(
+        result[["gtfs_trip_id", "method", "candidate_gtfs_trip_id", "candidate_block_id"]]
+    )
+    # Retain deltas for rejected candidates without overwriting performed keys.
+    for label in ("start", "end"):
+        scheduled = pd.to_numeric(result[label], errors="coerce")
+        audit[f"{label}_delta_seconds"] = (audit[label] - scheduled).astype("Int64")
     audit = audit.drop(columns=["start", "end"])
     audit["shared_schedule_slot"] = audit.gtfs_trip_id.ne("") & audit.duplicated(
         ["service_date", "gtfs_trip_id"], keep=False
@@ -801,9 +876,12 @@ def reconcile(
             "slots_without_match",
         ],
     )
+    if any(signups.values()):
+        for table in (audit, daily_table):
+            table["signup"] = table.service_date.map(signups)
     out["trip_id_scheduled"] = audit.gtfs_trip_id
     for col in ("direction_id", "shape_id"):
-        out[col] = audit.gtfs_trip_id.map(lookup[col]).fillna("")
+        out[col] = result[col]
     checks = (
         audit.assign(matched=audit.gtfs_trip_id.ne(""))
         .groupby("route_id")
