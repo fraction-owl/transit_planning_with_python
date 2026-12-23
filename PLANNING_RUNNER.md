@@ -93,6 +93,23 @@ python scripts/conversion_tools/clever_to_tides.py --folder exports --gtfs curre
 
 The converter reads nested CSVs by header, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
 
+For a standalone run, download just `clever_to_tides.py`. Set the paths and export
+switches at the top or pass flags. The runner still uses CSV and diagnostics by default.
+Omit GTFS to leave scheduled trip IDs blank. With only stop events, GTFS can check
+active routes by date but cannot assign a trip from runtime bounds.
+
+```shell
+python scripts/conversion_tools/clever_to_tides.py --folder exports --output visits --no-trips-performed
+python scripts/conversion_tools/clever_to_tides.py --folder exports --output archive --gtfs feeds --parquet --no-csv --no-diagnostics --no-run-log
+```
+
+Use `--no-stop-visits` for runtime alone. Parquet needs PyArrow and tries Zstandard,
+Snappy, gzip and finally uncompressed output. A folder of ZIPs uses the feeds'
+calendars and exceptions. Overlapping feeds must agree on the trip matching
+fields for the selected routes. Resolve conflicts with a dated signup CSV.
+Diagnostics include `rejected_runtime.csv` and `rejected_visits.csv` when missing
+vehicles exclude rows. Check those files before interpreting a gap as missed service.
+
 ### How to interpret matches
 
 The performed key uses service date, CLEVER trip token and vehicle. It stays the same when a GTFS trip is assigned. The schedule lookup checks the active service, including calendar exceptions and scheduled times beyond midnight. Runtime starts before 03:00 belong to the preceding service day by default. Stop Visit Events must carry the operating date in `Date`.

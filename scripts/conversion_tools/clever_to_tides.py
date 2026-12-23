@@ -1,6 +1,11 @@
-"""Convert nested CLEVER reports to TIDES and verify the scheduled trips against GTFS.
+"""Convert nested CLEVER reports to TIDES with optional GTFS verification.
 
-Run from run_planning_tools.py or with --folder, --gtfs and a fresh --output directory.
+Run from run_planning_tools.py or with --folder and a fresh --output directory.
+This file includes both converters. Select either table or both. Omitting GTFS
+leaves scheduled trip IDs blank. For visits alone GTFS checks route/date coverage.
+Use a directory of feed ZIPs for calendar-based matching. If overlapping
+schedules disagree, specify dated signup windows in a CSV. Parquet requires
+pyarrow. For data files only, select --no-diagnostics --no-run-log.
 The source export dates and folder labels do not determine service dates or routes.
 
 Use --split-folders to scan only runtime/ and stop_events/ below --folder.
@@ -14,22 +19,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import logging
 import re
 import sys
+from collections.abc import Iterator
 from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Sequence
+from tempfile import TemporaryDirectory
+from typing import List, Optional, Sequence
+from zipfile import ZipFile
 
 import pandas as pd
-
-if TYPE_CHECKING or __package__:
-    from . import convert_to_tides_stop_visits as visits
-    from . import convert_to_tides_trips_performed as trips
-else:
-    import convert_to_tides_stop_visits as visits
-    import convert_to_tides_trips_performed as trips
 
 # =============================================================================
 # CONFIGURATION
@@ -44,16 +46,1472 @@ SAME_DAY_CLOCKS = False
 ROUTES: list[str] = []  # Optional source route IDs that agree with GTFS route_id
 START_DATE = ""
 END_DATE = ""
-REQUIRE_RUN_LOG = True
+EXPORT_STOP_VISITS = True  # Also allow runtime-only folders when both are selected
+EXPORT_TRIPS_PERFORMED = True
+EXPORT_CSV = True
+EXPORT_PARQUET = False
+SAVE_DIAGNOSTICS = True
+SAVE_RUN_LOG = True
+REQUIRE_RUN_LOG = True  # Fail if a requested log cannot be written
+SERVICE_DAY_START_HOUR = 3
 # === END CONFIG ===
+
+logger = logging.getLogger("clever_to_tides")
+logger.setLevel(logging.INFO)
+TRIP_ID_MODE = "hashed"
+KEEP_TRIP_TYPE = "Revenue"
+
+VISIT_COLUMN_MAP: dict[str, str | None] = {
+    "date": "Date",
+    "trip": "Trip",
+    "route": "Route",
+    "direction": "Direction",
+    "vehicle": "Vehicle",
+    "variation": "Variation",
+    "timepoint_order": "Timepoint Order",
+    "timepoint_id": "Timepoint ID",
+    "actual_time": "Actual Time",
+    "arrival_time": "Arrival Time",
+    "departure_time": "Departure Time",
+    "scheduled_passing": "Scheduled Passing Time",
+}
+
+# TIDES stop_visits output columns in the exact order of the template.
+VISIT_TIDES_COLS: list[str] = [
+    "service_date",
+    "trip_id_performed",
+    "trip_stop_sequence",
+    "scheduled_stop_sequence",
+    "pattern_id",
+    "vehicle_id",
+    "dwell",
+    "stop_id",
+    "timepoint",
+    "schedule_arrival_time",
+    "schedule_departure_time",
+    "actual_arrival_time",
+    "actual_departure_time",
+    "distance",
+    "boarding_1",
+    "alighting_1",
+    "boarding_2",
+    "alighting_2",
+    "departure_load",
+    "door_open",
+    "door_close",
+    "door_status",
+    "ramp_deployed_time",
+    "ramp_failure",
+    "kneel_deployed_time",
+    "lift_deployed_time",
+    "bike_rack_deployed",
+    "bike_load",
+    "revenue",
+    "number_of_transactions",
+    "schedule_relationship",
+]
+
+# Required input columns to produce a useful stop_visits file.
+VISIT_REQ_COLS: list[str] = [
+    v
+    for k in ("date", "trip", "timepoint_order", "timepoint_id")
+    if (v := VISIT_COLUMN_MAP[k]) is not None
+]
+
+# Optional input columns (used when present).
+VISIT_OPT_COLS: list[str] = [
+    v
+    for k in (
+        "route",
+        "direction",
+        "vehicle",
+        "variation",
+        "actual_time",
+        "arrival_time",
+        "departure_time",
+        "scheduled_passing",
+    )
+    if (v := VISIT_COLUMN_MAP[k]) is not None
+]
+
+
+def normalize_text(series: pd.Series) -> pd.Series:
+    """Normalize text values: strip, collapse whitespace, coerce common blanks to NA."""
+    return (
+        series.astype("string")
+        .str.strip()
+        .str.replace(r"\s+", " ", regex=True)
+        .replace({"": pd.NA, "nan": pd.NA, "NaN": pd.NA, "N/A": pd.NA})
+    )
+
+
+def parse_service_date(date_series: pd.Series) -> pd.Series:
+    """Parse Date (m/d/YYYY) into ISO service_date (YYYY-MM-DD)."""
+    s = normalize_text(date_series)
+    dt = pd.to_datetime(s, errors="coerce", format="%m/%d/%Y")
+    bad = int(dt.isna().sum())
+    if bad:
+        logger.warning("Failed to parse %d Date values; emitting blanks for those rows.", bad)
+    return dt.dt.strftime("%Y-%m-%d").astype("string")
+
+
+def split_trip_token(trip_series: pd.Series) -> pd.Series:
+    """Extract the trip token from the Trip field.
+
+    # CLEVER Trip field format: "HH:MM <trip_token>" (e.g. "04:02 1550064")
+    If parsing fails, emits NA and logs a warning.
+    """
+    s = normalize_text(trip_series).fillna("")
+    parts = s.str.split(r"\s+", n=1, expand=True)
+
+    trip_token = (
+        parts[1].astype("string").fillna("").str.strip()
+        if parts.shape[1] > 1
+        else pd.Series("", index=s.index, dtype="string")
+    )
+
+    if (trip_token == "").any():
+        logger.warning(
+            "Some Trip values did not include a second token (trip token). "
+            "trip_id_performed may be blank for those rows."
+        )
+
+    return trip_token.replace({"": pd.NA}).astype("string")
+
+
+def parse_route_short(route_text: pd.Series) -> pd.Series:
+    """Route like '101 - Fort Hunt - Mount Vernon' -> '101' (best-effort).
+
+    # CLEVER default format
+    """
+    s = normalize_text(route_text).fillna("")
+    left = s.str.split(r"\s+[-–—]\s*|[-–—]\s+", n=1, expand=True)[0].astype("string").str.strip()
+    digits = left.str.extract(r"^\s*([0-9A-Za-z]+)\s*$")[0]
+    return digits.fillna(left).replace({"": pd.NA}).astype("string")
+
+
+def visit_normalize_vehicle_id(vehicle_series: pd.Series) -> pd.Series:
+    """Normalize vehicle id values (trim whitespace, strip float suffix).
+
+    # CLEVER sometimes exports vehicle IDs as floats (e.g. "7906.0")
+    """
+    s = normalize_text(vehicle_series)
+    return s.str.replace(r"\.0$", "", regex=True).replace({"<NA>": pd.NA}).astype("string")
+
+
+def visit_normalize_dt_series(series: pd.Series) -> pd.Series:
+    """Normalize datetime-like strings prior to pandas parsing."""
+    return normalize_text(series)
+
+
+def parse_dt(series: pd.Series, *, col_name: str) -> pd.Series:
+    """Parse datetime series robustly; logs count of unparseable values."""
+    values = visit_normalize_dt_series(series)
+    if int(pd.__version__.split(".")[0]) >= 2:
+        dt = pd.to_datetime(values, errors="coerce", format="mixed")
+    else:
+        dt = pd.to_datetime(values, errors="coerce")
+    bad = int((values.notna() & dt.isna()).sum())
+    missing = int(values.isna().sum())
+    if missing:
+        logger.info("%d blank %s values before time fallback.", missing, col_name)
+    if bad:
+        logger.warning("Failed to parse %d values in %r.", bad, col_name)
+    return dt
+
+
+def visit_dt_to_iso(series: pd.Series) -> pd.Series:
+    """Datetime -> ISO string (YYYY-MM-DDTHH:MM:SS); NaT -> NA."""
+    return series.dt.strftime("%Y-%m-%dT%H:%M:%S").astype("string")
+
+
+def warn_missing_columns(df: pd.DataFrame) -> None:
+    """Check for missing columns and log warnings or raise errors."""
+    missing_req = [c for c in VISIT_REQ_COLS if c not in df.columns]
+    if missing_req:
+        raise ValueError(f"Missing required input columns: {missing_req}")
+
+    missing_opt = [c for c in VISIT_OPT_COLS if c not in df.columns]
+    if missing_opt:
+        logger.warning("Missing optional input columns (will continue): %s", missing_opt)
+
+
+# Column read_input_folder adds to name the file each row came from.
+
+
+def normalize_timepoint_order(series: pd.Series, trip_key: pd.DataFrame | None = None) -> pd.Series:
+    """Parse Timepoint Order as integer-ish sequence.
+
+    Policy:
+    - If values parse as numeric:
+        - if any are < 0, we drop them to NA and warn.
+        - a trip whose smallest value is 0 is zero-based, so its whole
+          sequence is shifted by +1 and we warn (schema expects min 1).
+          Shifting only the zero would collide with the trip's existing 1
+          ([0, 1, 2] -> [1, 1, 2]).
+    - If unparseable, NA with warning elsewhere.
+
+    Args:
+        series: Raw Timepoint Order values.
+        trip_key: Columns identifying each trip (e.g. ``service_date`` and
+            ``trip_id_performed``), aligned with *series*. When omitted, the
+            whole series is treated as one trip.
+    """
+    seq = pd.to_numeric(series, errors="coerce")
+
+    neg = seq.notna() & (seq < 0)
+    if neg.any():
+        logger.warning(
+            "Found %d rows with negative %r; setting those sequences to blank.",
+            int(neg.sum()),
+            VISIT_COLUMN_MAP["timepoint_order"],
+        )
+        seq = seq.mask(neg)
+
+    if trip_key is None:
+        trip_key = pd.DataFrame({"_trip": 0}, index=seq.index)
+    groups = [trip_key[c] for c in trip_key.columns]
+    zero_based = seq.groupby(groups, dropna=False).transform("min").eq(0)
+    if zero_based.any():
+        logger.warning(
+            "Found %d trip(s) whose %r starts at 0; shifting each such trip's "
+            "sequence by +1 (%d rows).",
+            len(trip_key.loc[zero_based].drop_duplicates()),
+            VISIT_COLUMN_MAP["timepoint_order"],
+            int(zero_based.sum()),
+        )
+        seq = seq.mask(zero_based, seq + 1)
+
+    # Keep as nullable Int64
+    return seq.round(0).astype("Int64")
+
+
+def warn_nonconsecutive_sequences(
+    df_out: pd.DataFrame,
+    *,
+    service_date_col: str = "service_date",
+    trip_id_col: str = "trip_id_performed",
+    seq_col: str = "trip_stop_sequence",
+) -> None:
+    """Warn if sequences within (service_date, trip_id_performed) are not consecutive starting at 1.
+
+    We do NOT fix them (user asked to accept timepoint order), but we do make it visible.
+    """
+    if df_out.empty:
+        return
+
+    key_cols = [service_date_col, trip_id_col]
+    missing_keys = [c for c in key_cols + [seq_col] if c not in df_out.columns]
+    if missing_keys:
+        return
+
+    tmp = df_out[key_cols + [seq_col]].copy()
+    tmp = tmp.dropna(subset=key_cols, how="any")
+
+    def _is_consecutive(s: pd.Series) -> bool:
+        vals = pd.to_numeric(s, errors="coerce").dropna().astype(int).tolist()
+        if not vals:
+            return True
+        vals_sorted = sorted(set(vals))
+        return vals_sorted[0] == 1 and vals_sorted == list(range(1, vals_sorted[-1] + 1))
+
+    bad_groups = 0
+    for _, g in tmp.groupby(key_cols, dropna=False):
+        if not _is_consecutive(g[seq_col]):
+            bad_groups += 1
+
+    if bad_groups:
+        logger.warning(
+            "Timepoint-based sequencing: %d trip(s) have non-consecutive %r values. "
+            "This may violate strict TIDES schema expectations for stop order.",
+            bad_groups,
+            seq_col,
+        )
+
+
+def warn_duplicate_sequences(
+    df_out: pd.DataFrame,
+    *,
+    service_date_col: str = "service_date",
+    trip_id_col: str = "trip_id_performed",
+    seq_col: str = "trip_stop_sequence",
+) -> None:
+    """Warn if a sequence value repeats within (service_date, trip_id_performed).
+
+    The consecutiveness check above looks at distinct values only, so it cannot
+    see a repeated value; a repeat makes stop order within the trip ambiguous.
+    """
+    key_cols = [service_date_col, trip_id_col, seq_col]
+    if df_out.empty or any(c not in df_out.columns for c in key_cols):
+        return
+
+    tmp = df_out[key_cols].dropna(subset=[seq_col])
+    dup = tmp.duplicated(keep=False)
+    if dup.any():
+        logger.warning(
+            "%d trip(s) repeat a %r value (%d rows); stop order within those trips is ambiguous.",
+            len(tmp.loc[dup, [service_date_col, trip_id_col]].drop_duplicates()),
+            seq_col,
+            int(dup.sum()),
+        )
+
+
+# =============================================================================
+# CORE CONVERSION
+# =============================================================================
+
+
+def visit_convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert an AVL stop visit export to TIDES stop_visits.csv."""
+    nonblank = df.astype("string").apply(lambda column: column.str.strip().fillna("").ne(""))
+    df = df.loc[nonblank.any(axis=1)].copy()
+    warn_missing_columns(df)
+
+    out = pd.DataFrame(index=df.index)
+
+    # service_date
+    out["service_date"] = parse_service_date(df[VISIT_COLUMN_MAP["date"]])
+
+    # Trip token + vehicle_id (both feed trip_id_performed below)
+    trip_token = split_trip_token(df[VISIT_COLUMN_MAP["trip"]])
+
+    if VISIT_COLUMN_MAP["vehicle"] in df.columns:
+        vehicle_id = visit_normalize_vehicle_id(df[VISIT_COLUMN_MAP["vehicle"]])
+    else:
+        vehicle_id = pd.Series(pd.NA, index=df.index, dtype="string")
+
+    # trip_id_performed
+    trip_id_mode = str(TRIP_ID_MODE).strip().lower()
+    if trip_id_mode not in {"token", "hashed"}:
+        logger.warning("TRIP_ID_MODE=%r is invalid; defaulting to 'token'.", TRIP_ID_MODE)
+        trip_id_mode = "token"
+
+    # Hash inputs match choose_trip_id_performed
+    # exactly; change both together or the two outputs stop joining.
+    hashed = pd.Series(
+        [
+            f"perf_{stable_id(str(sd), str(tt), str(vv))}"
+            for sd, tt, vv in zip(
+                out["service_date"].fillna(""),
+                trip_token.fillna(""),
+                vehicle_id.fillna(""),
+            )
+        ],
+        index=df.index,
+        dtype="string",
+    ).replace({"perf_" + stable_id("", "", ""): pd.NA})
+
+    if trip_id_mode == "token":
+        # A token run by more than one vehicle on a date is a split or doubled
+        # trip; hash each vehicle's instance, as the trips_performed converter does.
+        n_vehicles = vehicle_id.groupby([out["service_date"], trip_token], dropna=False).transform(
+            "nunique"
+        )
+        multi = (n_vehicles > 1) & trip_token.notna()
+        if multi.any():
+            logger.warning(
+                "%d rows belong to trip tokens run by more than one vehicle on a "
+                "service_date; used hashed trip_id_performed (service_date, trip token, "
+                "vehicle_id) for those rows.",
+                int(multi.sum()),
+            )
+        out["trip_id_performed"] = trip_token.where(~multi, hashed)
+    else:
+        out["trip_id_performed"] = hashed
+
+    # sequences + stop_id
+    seq = normalize_timepoint_order(
+        df[VISIT_COLUMN_MAP["timepoint_order"]],
+        out[["service_date", "trip_id_performed"]],
+    )
+    bad_seq = int(seq.isna().sum())
+    if bad_seq:
+        logger.warning(
+            "Failed to parse %d %r values as integers; emitting blanks for those rows.",
+            bad_seq,
+            VISIT_COLUMN_MAP["timepoint_order"],
+        )
+
+    out["trip_stop_sequence"] = seq
+    out["scheduled_stop_sequence"] = seq
+
+    out["stop_id"] = normalize_text(df[VISIT_COLUMN_MAP["timepoint_id"]])
+
+    # vehicle_id
+    out["vehicle_id"] = vehicle_id
+    if out["vehicle_id"].isna().any():
+        logger.warning("vehicle_id is missing on %d rows.", int(out["vehicle_id"].isna().sum()))
+
+    # pattern_id (synthetic)
+    route_short = (
+        parse_route_short(df[VISIT_COLUMN_MAP["route"]])
+        if VISIT_COLUMN_MAP["route"] in df.columns
+        else pd.Series(pd.NA, index=df.index)
+    )
+    direction = (
+        normalize_text(df[VISIT_COLUMN_MAP["direction"]])
+        if VISIT_COLUMN_MAP["direction"] in df.columns
+        else pd.Series(pd.NA, index=df.index)
+    )
+
+    if VISIT_COLUMN_MAP["variation"] in df.columns:
+        var = (
+            pd.to_numeric(df[VISIT_COLUMN_MAP["variation"]], errors="coerce")
+            .astype("Int64")
+            .astype("string")
+        )
+        var = var.replace({"<NA>": pd.NA})
+    else:
+        var = pd.Series(pd.NA, index=df.index, dtype="string")
+
+    pattern = (
+        route_short.fillna("").astype("string").str.strip()
+        + "|"
+        + direction.fillna("").astype("string").str.strip()
+        + "|"
+        + var.fillna("").astype("string").str.strip()
+    ).str.strip("|")
+    out["pattern_id"] = pattern.replace({"": pd.NA}).astype("string")
+
+    # timepoint flag (boolean per schema)
+    out["timepoint"] = True
+
+    # --- Times: scheduled + actual
+    # Scheduled Passing Time -> schedule_arrival_time + schedule_departure_time
+    if VISIT_COLUMN_MAP["scheduled_passing"] in df.columns:
+        sched_dt = parse_dt(
+            df[VISIT_COLUMN_MAP["scheduled_passing"]],
+            col_name=VISIT_COLUMN_MAP["scheduled_passing"],
+        )
+        sched_iso = visit_dt_to_iso(sched_dt).where(sched_dt.notna(), pd.NA)
+        out["schedule_arrival_time"] = sched_iso
+        out["schedule_departure_time"] = sched_iso
+    else:
+        out["schedule_arrival_time"] = pd.NA
+        out["schedule_departure_time"] = pd.NA
+
+    # Arrival/Departure -> actual arrival/departure; fallback to Actual Time
+    arrival_dt = (
+        parse_dt(
+            df[VISIT_COLUMN_MAP["arrival_time"]],
+            col_name=VISIT_COLUMN_MAP["arrival_time"],
+        )
+        if VISIT_COLUMN_MAP["arrival_time"] in df.columns
+        else pd.Series(pd.NaT, index=df.index)
+    )
+    depart_dt = (
+        parse_dt(
+            df[VISIT_COLUMN_MAP["departure_time"]],
+            col_name=VISIT_COLUMN_MAP["departure_time"],
+        )
+        if VISIT_COLUMN_MAP["departure_time"] in df.columns
+        else pd.Series(pd.NaT, index=df.index)
+    )
+    actual_dt = (
+        parse_dt(
+            df[VISIT_COLUMN_MAP["actual_time"]],
+            col_name=VISIT_COLUMN_MAP["actual_time"],
+        )
+        if VISIT_COLUMN_MAP["actual_time"] in df.columns
+        else pd.Series(pd.NaT, index=df.index)
+    )
+
+    arrival_best = arrival_dt.where(arrival_dt.notna(), actual_dt)
+    depart_best = depart_dt.where(depart_dt.notna(), actual_dt)
+
+    out["actual_arrival_time"] = visit_dt_to_iso(arrival_best).where(arrival_best.notna(), pd.NA)
+    out["actual_departure_time"] = visit_dt_to_iso(depart_best).where(depart_best.notna(), pd.NA)
+
+    # dwell seconds (only when both present and non-negative)
+    dwell_sec = (depart_best - arrival_best).dt.total_seconds()
+    dwell_ok = dwell_sec.notna() & (dwell_sec >= 0)
+    if (~dwell_ok & dwell_sec.notna()).any():
+        logger.warning(
+            "Found %d rows with negative dwell (departure before arrival); "
+            "leaving dwell blank for those rows.",
+            int((~dwell_ok & dwell_sec.notna()).sum()),
+        )
+    out["dwell"] = dwell_sec.where(dwell_ok, pd.NA).round(0).astype("Int64")
+
+    # Fields CLEVER Stop Visit Events doesn't provide: leave blank
+    blanks = [
+        "distance",
+        "boarding_1",
+        "alighting_1",
+        "boarding_2",
+        "alighting_2",
+        "departure_load",
+        "door_open",
+        "door_close",
+        "door_status",
+        "ramp_deployed_time",
+        "ramp_failure",
+        "kneel_deployed_time",
+        "lift_deployed_time",
+        "bike_rack_deployed",
+        "bike_load",
+        "revenue",
+        "number_of_transactions",
+    ]
+    for c in blanks:
+        out[c] = pd.NA
+
+    # schedule_relationship: schema enum value
+    out["schedule_relationship"] = "Scheduled"
+
+    # Warn about strict-schema expectations we are knowingly violating / risking
+    warn_nonconsecutive_sequences(out)
+    warn_duplicate_sequences(out)
+
+    # Minimal sanity warnings
+    if out["service_date"].isna().any():
+        logger.warning("service_date is missing on %d rows.", int(out["service_date"].isna().sum()))
+    if out["stop_id"].isna().any():
+        logger.warning("stop_id is missing on %d rows.", int(out["stop_id"].isna().sum()))
+    if out["trip_id_performed"].isna().any():
+        logger.warning(
+            "trip_id_performed is missing on %d rows.",
+            int(out["trip_id_performed"].isna().sum()),
+        )
+    if out["trip_stop_sequence"].isna().any():
+        logger.warning(
+            "trip_stop_sequence is missing on %d rows (unparseable %r).",
+            int(out["trip_stop_sequence"].isna().sum()),
+            VISIT_COLUMN_MAP["timepoint_order"],
+        )
+
+    # Final order + stable dtypes for CSV output
+    out = out.reindex(columns=VISIT_TIDES_COLS)
+
+    # Convert nullable Int64 columns to plain strings/blank for cleaner CSV, if desired.
+    # Keep as numeric if you prefer strict typing in downstream ingestion.
+    # Here we keep numeric for seq + dwell, which is generally what schemas expect.
+    return out
+
+
+COLUMN_MAP: dict[str, str | None] = {
+    "vehicle": "Vehicle",
+    "route": "Route",
+    "direction": "Direction",
+    "block": "Block",
+    "trip_id": "TripID",
+    "trip_type": "Trip Type",
+    "sched_start": "Scheduled Start Time",
+    "sched_end": "Scheduled Finish Time",
+    "actual_start": "Actual Start Time",
+    "actual_end": "Actual Finish Time",
+    "operator": "Operator",  # set to None if not present
+    "trip_start_stop": None,  # e.g. "First Stop"; None = omit
+    "trip_end_stop": "Last Stop",  # e.g. "Last Stop";  None = omit
+}
+
+# Direction mapping. Must be 0/1 if present; unmapped values -> NA.
+DIRECTION_TEXT_TO_ID: dict[str, int] = {
+    "NORTHBOUND": 0,
+    "WESTBOUND": 0,
+    "SOUTHBOUND": 1,
+    "EASTBOUND": 1,
+}
+
+# Source trip_type values -> TIDES schema trip_type enum
+# Allowed enum values include: "In service", "Deadhead", "Pullout", "Pullin", ...
+# (see schema for full list)
+CLEVER_TO_TIDES_TRIP_TYPE: dict[str, str] = {
+    "REVENUE": "In service",
+    "DEADHEAD": "Deadhead",
+    "LAYOVER": "Layover",
+    "PULL-OUT": "Pullout",
+    "PULL OUT": "Pullout",
+    "PULL OUT ": "Pullout",
+    "PULLOUT": "Pullout",
+    "PULL-IN": "Pullin",
+    "PULL IN": "Pullin",
+    "PULLIN": "Pullin",
+    # If you have agency-specific labels, map them here.
+}
+
+# Output columns per schema (do NOT include "date"—schema does not define it).
+TIDES_COLS: list[str] = [
+    "service_date",
+    "trip_id_performed",
+    "vehicle_id",
+    "trip_id_scheduled",
+    "route_id",
+    "route_type",
+    "shape_id",
+    "pattern_id",
+    "direction_id",
+    "operator_id",
+    "block_id",
+    "trip_start_stop_id",
+    "trip_end_stop_id",
+    "schedule_trip_start",
+    "schedule_trip_end",
+    "actual_trip_start",
+    "actual_trip_end",
+    "trip_type",
+    "schedule_relationship",
+    "ntd_mode",
+    "route_type_agency",
+]
+
+# Required input columns for this converter (excluding optional operator/stops).
+REQ_COLS: list[str] = [
+    v
+    for k in (
+        "vehicle",
+        "route",
+        "direction",
+        "block",
+        "trip_id",
+        "trip_type",
+        "sched_start",
+        "sched_end",
+        "actual_start",
+        "actual_end",
+    )
+    if (v := COLUMN_MAP[k]) is not None
+]
+
+
+def normalize_dt_series(series: pd.Series) -> pd.Series:
+    """Normalize datetime-like strings prior to pandas parsing."""
+    return (
+        series.astype("string")
+        .str.strip()
+        .str.replace(r"\s+", " ", regex=True)
+        .replace({"": pd.NA, "nan": pd.NA, "NaN": pd.NA, "N/A": pd.NA})
+    )
+
+
+def parse_route_id_from_route_text(route_series: pd.Series) -> pd.Series:
+    """Parse route_id from Route text left of '-' (trimmed).
+
+    # CLEVER default format: "301 - Telegraph Rd" -> "301"
+    """
+    route_text = route_series.astype("string").fillna("").str.strip()
+    left = route_text.str.split(r"\s+[-–—]\s*|[-–—]\s+", n=1, expand=True)[0].str.strip()
+
+    # Prefer a 1–4 digit token when present; otherwise keep the left token.
+    digits = left.str.extract(r"^\s*([0-9]{1,4})\s*$")[0]
+    return digits.fillna(left).replace({"": pd.NA})
+
+
+def normalize_vehicle_id(vehicle_series: pd.Series) -> pd.Series:
+    """Normalize vehicle_id values (trim whitespace, strip float suffix).
+
+    # CLEVER sometimes exports vehicle IDs as floats (e.g. "7785.0")
+    """
+    raw = vehicle_series.astype("string").str.strip()
+    return (
+        raw.str.replace(r"\.0$", "", regex=True)
+        .str.replace(r"\s+", " ", regex=True)
+        .replace({"": pd.NA, "nan": pd.NA, "NaN": pd.NA, "<NA>": pd.NA})
+    )
+
+
+def stable_id(*parts: str) -> str:
+    """Short deterministic ID from multiple fields (sha1 truncated)."""
+    raw = "||".join(parts).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def direction_id_from_text(series: pd.Series) -> pd.Series:
+    """Map Direction text to direction_id (nullable Int64)."""
+    s = series.astype("string").str.strip().str.upper()
+    mapped = s.map(DIRECTION_TEXT_TO_ID)
+    return mapped.astype("Int64")
+
+
+def dt_to_iso(series: pd.Series) -> pd.Series:
+    """Datetime -> ISO string (YYYY-MM-DDTHH:MM:SS); NaT -> NaN."""
+    return series.dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def service_date_from_start(start_dt: pd.Series, day_start_hour: int) -> pd.Series:
+    """Date each trip by the service day it starts in, as ``YYYY-MM-DD`` text.
+
+    A trip that starts before ``day_start_hour`` belongs to the previous
+    date's service day, so an owl trip starting after midnight keeps the date
+    its service day began.
+
+    Raises:
+        ValueError: If ``day_start_hour`` is not a whole hour from 0 to 23.
+    """
+    if day_start_hour not in range(24):
+        raise ValueError(f"SERVICE_DAY_START_HOUR must be 0-23; got {day_start_hour!r}.")
+    service_day = (start_dt - pd.Timedelta(hours=day_start_hour)).dt.date
+    n_moved = int((service_day != start_dt.dt.date).sum())
+    if n_moved:
+        logger.info(
+            "%d trip(s) start before %02d:00 and are dated to the previous service day.",
+            n_moved,
+            day_start_hour,
+        )
+    return service_day.astype("string")
+
+
+def summarize_trip_type_drops(
+    df: pd.DataFrame,
+    trip_type_col: str,
+    *,
+    keep_trip_type: str | None,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Optionally filter to a single trip type and return drop counts by type."""
+    if not keep_trip_type:
+        return df, {}
+
+    keep_norm = str(keep_trip_type).strip()
+    if not keep_norm:
+        return df, {}
+
+    s = df[trip_type_col].astype("string").str.strip()
+    mask_keep = s.eq(keep_norm)
+
+    dropped = s.loc[~mask_keep].fillna("<NA>")
+    dropped_counts = dropped.value_counts(dropna=False).to_dict()
+    return df.loc[mask_keep].copy(), {str(k): int(v) for k, v in dropped_counts.items()}
+
+
+def map_clever_trip_type_to_tides(series: pd.Series) -> pd.Series:
+    """Map source Trip Type labels to schema-conformant TIDES trip_type values."""
+    s = series.astype("string").str.strip()
+    upper = s.str.upper()
+
+    mapped = upper.map(CLEVER_TO_TIDES_TRIP_TYPE)
+
+    # If not mapped:
+    # - If original is missing -> NA
+    # - Else default to "Other not in service" (schema enum)
+    out = mapped.where(mapped.notna(), other="Other not in service")
+    out = out.where(s.notna(), other=pd.NA)
+    return out
+
+
+def choose_trip_id_performed(
+    service_date: pd.Series,
+    trip_id_scheduled: pd.Series,
+    vehicle_id: pd.Series,
+    *,
+    mode: str = "token",
+) -> tuple[pd.Series, int]:
+    """Assign trip_id_performed using the rule shared with the stop visit converter.
+
+    A (service_date, trip ID) pair run by more than one vehicle is a split or
+    doubled trip; each vehicle's instance gets ``perf_`` + a stable hash of
+    (service_date, trip ID, vehicle_id). Those three fields exist in both AVL
+    exports, so the stop visit converter derives identical IDs. In
+    ``"token"`` mode every other trip keeps its trip ID; ``"hashed"`` mode hashes
+    every trip.
+
+    Returns:
+        (trip_id_performed_series, n_rows_in_multi_vehicle_trips)
+    """
+    sd = service_date.astype("string")
+    tid = trip_id_scheduled.astype("string")
+    veh = vehicle_id.astype("string")
+
+    n_vehicles = veh.groupby([sd, tid], dropna=False).transform("nunique")
+    multi = (n_vehicles > 1) & tid.notna()
+
+    hashed = pd.Series(
+        [
+            f"perf_{stable_id(str(s), str(t), str(v))}"
+            for s, t, v in zip(sd.fillna(""), tid.fillna(""), veh.fillna(""))
+        ],
+        index=service_date.index,
+        dtype="string",
+    )
+
+    perf = hashed if mode == "hashed" else tid.where(~multi, other=hashed)
+    return perf, int(multi.sum())
+
+
+# =============================================================================
+# CORE CONVERSION
+# =============================================================================
+
+
+def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert an AVL runtime export to TIDES trips_performed.csv."""
+    df = df.dropna(how="all").copy()
+
+    missing = [c for c in REQ_COLS if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required input columns: {missing}")
+
+    # Optional trip type filter (keep only Revenue, etc.)
+    trip_type_col = COLUMN_MAP["trip_type"]
+    assert trip_type_col is not None
+    df, dropped_counts = summarize_trip_type_drops(
+        df,
+        trip_type_col,
+        keep_trip_type=KEEP_TRIP_TYPE,
+    )
+    if dropped_counts:
+        total_dropped = sum(dropped_counts.values())
+        logger.warning(
+            "Trip Type filter enabled (keep=%r): dropped %d rows of other types: %s",
+            KEEP_TRIP_TYPE,
+            total_dropped,
+            dropped_counts,
+        )
+
+    if df.empty:
+        logger.warning("No rows remain after Trip Type filtering.")
+        return pd.DataFrame(columns=TIDES_COLS)
+
+    # Parse datetimes robustly
+    sched_start_dt = pd.to_datetime(
+        normalize_dt_series(df[COLUMN_MAP["sched_start"]]),
+        errors="coerce",
+    )
+    sched_end_dt = pd.to_datetime(
+        normalize_dt_series(df[COLUMN_MAP["sched_end"]]),
+        errors="coerce",
+    )
+    actual_start_dt = pd.to_datetime(
+        normalize_dt_series(df[COLUMN_MAP["actual_start"]]),
+        errors="coerce",
+    )
+    actual_end_dt = pd.to_datetime(
+        normalize_dt_series(df[COLUMN_MAP["actual_end"]]),
+        errors="coerce",
+    )
+
+    # Date the trip: prefer scheduled start; fallback to actual start
+    best_start_dt = sched_start_dt.where(sched_start_dt.notna(), actual_start_dt)
+
+    # Drop rows that cannot be dated at all
+    mask_undated = best_start_dt.isna()
+    if mask_undated.any():
+        n_drop = int(mask_undated.sum())
+        logger.warning(
+            "Dropping %d rows: neither Scheduled Start Time nor Actual Start Time is parseable.",
+            n_drop,
+        )
+        df = df.loc[~mask_undated].copy()
+        sched_start_dt = sched_start_dt.loc[~mask_undated]
+        sched_end_dt = sched_end_dt.loc[~mask_undated]
+        actual_start_dt = actual_start_dt.loc[~mask_undated]
+        actual_end_dt = actual_end_dt.loc[~mask_undated]
+        best_start_dt = best_start_dt.loc[~mask_undated]
+
+    # vehicle_id is required by schema
+    vehicle_id = normalize_vehicle_id(df[COLUMN_MAP["vehicle"]])
+    mask_no_vehicle = vehicle_id.isna()
+    if mask_no_vehicle.any():
+        n_drop = int(mask_no_vehicle.sum())
+        logger.warning("Dropping %d rows: missing Vehicle / vehicle_id.", n_drop)
+        df = df.loc[~mask_no_vehicle].copy()
+        vehicle_id = vehicle_id.loc[~mask_no_vehicle]
+        sched_start_dt = sched_start_dt.loc[~mask_no_vehicle]
+        sched_end_dt = sched_end_dt.loc[~mask_no_vehicle]
+        actual_start_dt = actual_start_dt.loc[~mask_no_vehicle]
+        actual_end_dt = actual_end_dt.loc[~mask_no_vehicle]
+        best_start_dt = best_start_dt.loc[~mask_no_vehicle]
+
+    if df.empty:
+        logger.warning("No rows remain after dropping missing vehicle_id.")
+        return pd.DataFrame(columns=TIDES_COLS)
+
+    out = pd.DataFrame(index=df.index)
+
+    # Required schema fields
+    out["service_date"] = service_date_from_start(best_start_dt, SERVICE_DAY_START_HOUR)
+    out["vehicle_id"] = vehicle_id
+
+    # GTFS trip_id from source trip_id field
+    out["trip_id_scheduled"] = (
+        df[COLUMN_MAP["trip_id"]].astype("string").str.strip().replace({"": pd.NA})
+    )
+
+    # Per schema: trip_id_performed must be unique within service_date
+    trip_id_mode = str(TRIP_ID_MODE).strip().lower()
+    if trip_id_mode not in {"token", "hashed"}:
+        logger.warning("TRIP_ID_MODE=%r is invalid; defaulting to 'token'.", TRIP_ID_MODE)
+        trip_id_mode = "token"
+    out["trip_id_performed"], n_multi_rows = choose_trip_id_performed(
+        out["service_date"],
+        out["trip_id_scheduled"],
+        out["vehicle_id"],
+        mode=trip_id_mode,
+    )
+    if n_multi_rows and trip_id_mode == "token":
+        logger.warning(
+            "%d rows belong to TripIDs run by more than one vehicle on a service_date; "
+            "used hashed trip_id_performed (service_date, TripID, vehicle_id) for those rows.",
+            n_multi_rows,
+        )
+    n_repeat = int(out.duplicated(["service_date", "trip_id_performed"], keep=False).sum())
+    if n_repeat:
+        logger.warning(
+            "%d rows repeat a service_date, TripID, and vehicle, so they share a "
+            "trip_id_performed (likely duplicate export rows).",
+            n_repeat,
+        )
+
+    # Optional schema fields we can populate
+    out["route_id"] = parse_route_id_from_route_text(df[COLUMN_MAP["route"]])
+    out["direction_id"] = direction_id_from_text(df[COLUMN_MAP["direction"]])
+    out["block_id"] = df[COLUMN_MAP["block"]].astype("string").str.strip().replace({"": pd.NA})
+
+    if COLUMN_MAP["operator"] and COLUMN_MAP["operator"] in df.columns:
+        out["operator_id"] = (
+            df[COLUMN_MAP["operator"]].astype("string").str.strip().replace({"": pd.NA})
+        )
+    else:
+        out["operator_id"] = pd.NA
+
+    # Stops (text IDs are fine)
+    if COLUMN_MAP["trip_start_stop"] and COLUMN_MAP["trip_start_stop"] in df.columns:
+        out["trip_start_stop_id"] = (
+            df[COLUMN_MAP["trip_start_stop"]].astype("string").str.strip().replace({"": pd.NA})
+        )
+    else:
+        out["trip_start_stop_id"] = pd.NA
+
+    if COLUMN_MAP["trip_end_stop"] and COLUMN_MAP["trip_end_stop"] in df.columns:
+        out["trip_end_stop_id"] = (
+            df[COLUMN_MAP["trip_end_stop"]].astype("string").str.strip().replace({"": pd.NA})
+        )
+    else:
+        out["trip_end_stop_id"] = pd.NA
+
+    # Times (allowed to be missing)
+    out["schedule_trip_start"] = dt_to_iso(sched_start_dt)
+    out["schedule_trip_end"] = dt_to_iso(sched_end_dt)
+    out["actual_trip_start"] = dt_to_iso(actual_start_dt)
+    out["actual_trip_end"] = dt_to_iso(actual_end_dt)
+
+    # trip_type must match schema enum; map from source Trip Type
+    out["trip_type"] = map_clever_trip_type_to_tides(df[COLUMN_MAP["trip_type"]])
+
+    # Schedule relationship enum
+    out["schedule_relationship"] = "Scheduled"
+
+    # Fields not available from this export (leave blank)
+    out["route_type"] = pd.NA
+    out["shape_id"] = pd.NA
+    out["pattern_id"] = pd.NA
+    out["ntd_mode"] = pd.NA
+    out["route_type_agency"] = pd.NA
+
+    # Final order (schema-defined columns; extras left out)
+    out = out.reindex(columns=TIDES_COLS)
+
+    # Log missing actual times (expected; do not drop)
+    n_missing_actual_start = int(out["actual_trip_start"].isna().sum())
+    n_missing_actual_end = int(out["actual_trip_end"].isna().sum())
+    if n_missing_actual_start or n_missing_actual_end:
+        logger.warning(
+            "Kept rows with missing actual times: %d missing actual start, %d missing actual end.",
+            n_missing_actual_start,
+            n_missing_actual_end,
+        )
+
+    # Required field checks per schema (service_date, trip_id_performed, vehicle_id)
+    for req in ("service_date", "trip_id_performed", "vehicle_id"):
+        if out[req].isna().any():
+            bad = out.loc[out[req].isna()].head(10)
+            raise ValueError(f"Nulls found in required column '{req}'. Sample:\n{bad}")
+
+    return out
+
+
+def active_days(cal: pd.DataFrame, exceptions: pd.DataFrame, day: str) -> set[str]:
+    """Apply both weekday rules and service-date overrides."""
+    stamp = pd.Timestamp(day)
+    key = stamp.strftime("%Y%m%d")
+    weekday = (
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    )[stamp.weekday()]
+    ids = set()
+    if not cal.empty:
+        enabled = cal.start_date.le(key) & cal.end_date.ge(key) & cal[weekday].eq("1")
+        ids = set(cal.loc[enabled, "service_id"])
+    overrides = exceptions.loc[exceptions.date.eq(key)]
+    ids.update(overrides.loc[overrides.exception_type.eq("1"), "service_id"])
+    return ids - set(overrides.loc[overrides.exception_type.eq("2"), "service_id"])
+
+
+def service_seconds(delta: pd.Series) -> pd.Series:
+    """Use whole clock seconds for exact joins, including GTFS hours past 24.
+
+    Floating-point conversion of nanoseconds can turn 08:15:00 into
+    29700.000000000004 seconds. Keep missing times missing and reject
+    fractional input instead of silently changing a scheduled time.
+    """
+    if (delta.dt.microseconds.fillna(0).ne(0) | delta.dt.nanoseconds.fillna(0).ne(0)).any():
+        raise ValueError("Scheduled times must have whole-second precision.")
+    return delta.dt.days * 86400 + delta.dt.seconds
+
+
+def feed_tables(path: Path, names: tuple[str, ...]) -> dict[str, pd.DataFrame]:
+    """Read selected GTFS tables without extracting archives."""
+
+    def get_tables(files: list[str], source: Path | ZipFile) -> dict[str, pd.DataFrame]:
+        tables = {}
+        for name in names:
+            choices = [
+                p for p in files if p.split("/")[-1] == name + ".txt" and "__MACOSX" not in p
+            ]
+            if len(choices) > 1:
+                raise ValueError(f"More than one {name}.txt in {path}.")
+            if not choices:
+                continue
+            file = choices[0]
+            handle = (
+                source.open(file) if isinstance(source, ZipFile) else (source / file).open("rb")
+            )
+            with handle:
+                tables[name] = pd.read_csv(
+                    handle, dtype=str, keep_default_na=False, encoding="utf-8-sig"
+                )
+        return tables
+
+    path = Path(path)
+    if path.is_dir():
+        return get_tables([p.relative_to(path).as_posix() for p in path.rglob("*.txt")], path)
+    else:
+        with ZipFile(path) as archive:
+            return get_tables(archive.namelist(), archive)
+
+
+def read_feed(
+    path: Path, crosswalk_path: Path | None = None
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Read the schedule, retaining GTFS hours after midnight and exact identifiers."""
+    tables = feed_tables(
+        path,
+        (
+            "calendar",
+            "calendar_dates",
+            "trips",
+            "stop_times",
+            "feed_info",
+            "frequencies",
+        ),
+    )
+    if not {"trips", "stop_times"}.issubset(tables) or not {
+        "calendar",
+        "calendar_dates",
+    }.intersection(tables):
+        raise ValueError("GTFS needs trips, stop_times and at least one service calendar.")
+    if "frequencies" in tables and not tables["frequencies"].empty:
+        raise ValueError("Expand frequencies.txt to fixed trips before matching schedules.")
+    schedule = tables["trips"]
+    times = tables["stop_times"]
+    for field in ("block_id", "direction_id", "shape_id"):
+        if field not in schedule:
+            schedule[field] = ""
+    cal = tables.get("calendar", pd.DataFrame())
+    exceptions = tables.get(
+        "calendar_dates", pd.DataFrame(columns=["date", "service_id", "exception_type"])
+    )
+    info = tables.get("feed_info", pd.DataFrame())
+    version = info.feed_version.iloc[0] if "feed_version" in info and not info.empty else ""
+    times["sequence"] = pd.to_numeric(times.stop_sequence)
+    if times.duplicated(["trip_id", "sequence"]).any():
+        raise ValueError("Duplicate stop_sequence within a GTFS trip.")
+    if not schedule.trip_id.isin(times.trip_id).all():
+        raise ValueError("Some GTFS trips have no stop_times records.")
+    bounds = (
+        times.sort_values(["trip_id", "sequence"])
+        .groupby("trip_id", sort=False)
+        .agg(start=("departure_time", "first"), finish=("arrival_time", "last"))
+    )
+    for col in ("start", "finish"):
+        bounds[col] = service_seconds(pd.to_timedelta(bounds[col])).astype("int64")
+    schedule = schedule.merge(
+        bounds, how="left", left_on="trip_id", right_index=True, validate="one_to_one"
+    )
+    schedule["source_id"] = ""
+    if crosswalk_path is not None and not version:
+        logger.warning("Ignored trip crosswalk because feed_info.txt lacks feed_version.")
+    if version and crosswalk_path is not None:
+        rows = pd.read_csv(crosswalk_path, dtype=str, keep_default_na=False)
+        rows = rows[rows.feed_version.eq(version)]
+        if rows.empty:
+            logger.warning("No crosswalk entries for feed version %s.", version)
+        if rows.duplicated(["route", "tsde_trip_id"]).any():
+            raise ValueError("Ambiguous source trip IDs in GTFS crosswalk.")
+        lookup = rows.set_index(
+            ["route", "gtfs_service_id", "gtfs_trip_id", "gtfs_block_id"]
+        ).tsde_trip_id
+        index = pd.MultiIndex.from_frame(
+            schedule[["route_id", "service_id", "trip_id", "block_id"]]
+        )
+        schedule["source_id"] = lookup.reindex(index).fillna("").to_numpy()
+    return schedule, cal, exceptions
+
+
+def signup_windows(gtfs: Path, days: set[str]) -> list[tuple[Path, str, list[str]]]:
+    """Resolve each requested service date against one explicit, inclusive GTFS window.
+
+    Set GTFS_PATH to a single feed or an explicit CSV.
+    The CSV columns are signup,start_date,end_date,gtfs. For example:
+
+        fall,2025-09-01,2025-12-31,feeds/fall.zip
+        winter,2026-01-01,2026-03-31,feeds/winter
+
+    Feed paths are relative to the CSV. The signup label appears in the audits.
+    Explicit windows override overlapping feed publication horizons. The selected
+    feed's calendar and exceptions still decide which trips actually run.
+    """
+    gtfs = Path(gtfs)
+    if gtfs.is_dir() or gtfs.suffix.lower() != ".csv":
+        return [(gtfs, "", sorted(days))]
+    rows = pd.read_csv(gtfs, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    required = ["signup", "start_date", "end_date", "gtfs"]
+    if rows.empty or not set(required).issubset(rows.columns):
+        raise ValueError("GTFS manifest needs rows with signup,start_date,end_date,gtfs.")
+    rows = rows[required].apply(lambda col: col.str.strip())
+    if rows.eq("").any().any() or rows.signup.duplicated().any():
+        raise ValueError("Supply all GTFS manifest fields and unique signup names.")
+    windows = []
+    pending = set(days)
+    previous = ""
+    for row in rows.sort_values("start_date").itertuples(index=False):
+        for value in (row.start_date, row.end_date):
+            if date.fromisoformat(value).isoformat() != value:
+                raise ValueError("Use YYYY-MM-DD for GTFS signup dates.")
+        if row.start_date > row.end_date or row.start_date <= previous:
+            raise ValueError(f"Reversed or overlapping GTFS signup dates at {row.signup}.")
+        previous = row.end_date
+        selected = sorted(day for day in days if row.start_date <= day <= row.end_date)
+        if selected:
+            windows.append((gtfs.parent / row.gtfs, row.signup, selected))
+            pending.difference_update(selected)
+    if pending:
+        raise ValueError(f"No GTFS signup covers service date {min(pending)}.")
+    return windows
+
+
+def zip_schedules(
+    archives: list[Path], days: set[str], routes: set[str], crosswalk_path: Path | None
+) -> Iterator[tuple[str, str, pd.DataFrame]]:
+    """Compare only the fields consumed by reconcile, including exact trip IDs."""
+    fields = [
+        "route_id",
+        "trip_id",
+        "block_id",
+        "start",
+        "finish",
+        "direction_id",
+        "shape_id",
+        "source_id",
+    ]
+    empty = pd.DataFrame(columns=fields)
+    plans: dict[str, pd.DataFrame] = {}
+    sources: dict[str, list[str]] = {}
+    for path in archives:
+        # Avoid loading potentially large stop_times files for historical signups.
+        meta = feed_tables(path, ("calendar", "calendar_dates", "feed_info"))
+        if not {"calendar", "calendar_dates"}.intersection(meta):
+            with ZipFile(path) as z:
+                if any(Path(n).name == "trips.txt" for n in z.namelist()):
+                    raise ValueError(f"{path.name} has trips but no GTFS calendar.")
+            logger.info("Skipping non-schedule ZIP %s", path.name)
+            continue
+        cal = meta.get("calendar", pd.DataFrame())
+        exc = meta.get(
+            "calendar_dates",
+            pd.DataFrame(columns=["date", "service_id", "exception_type"]),
+        )
+        info = meta.get("feed_info", pd.DataFrame())
+        limits = info.iloc[0] if len(info) == 1 else {}
+        starts = limits.get("feed_start_date") or "00000000"
+        ends = limits.get("feed_end_date") or "99999999"
+        if not cal.empty:
+            starts = max(
+                starts,
+                min(cal.start_date.min(), exc.date.min())
+                if not exc.empty
+                else cal.start_date.min(),
+            )
+            ends = min(
+                ends,
+                max(cal.end_date.max(), exc.date.max()) if not exc.empty else cal.end_date.max(),
+            )
+        elif not exc.empty:
+            starts, ends = max(starts, exc.date.min()), min(ends, exc.date.max())
+        eligible = [d for d in sorted(days) if starts <= d.replace("-", "") <= ends]
+        if not eligible:
+            continue
+        logger.info("Checking GTFS %s for %s through %s", path.name, eligible[0], eligible[-1])
+        schedule, _, _ = read_feed(path, crosswalk_path)
+        schedule = schedule.loc[schedule.route_id.isin(routes)]
+        cache = {}
+        for day in eligible:
+            services = frozenset(active_days(cal, exc, day))
+            if not services:
+                continue
+            if services not in cache:
+                active = schedule.loc[schedule.service_id.isin(services), fields]
+                cache[services] = active.sort_values(fields, ignore_index=True)
+            plan = cache[services]
+            if day in plans and not plans[day].equals(plan):
+                raise ValueError(
+                    f"Conflicting GTFS schedules on {day} for selected routes "
+                    f"({', '.join(sorted(routes))}) in {sources[day][0]} and {path.name}. "
+                    "Set GTFS_PATH to a signup CSV with signup,start_date,end_date,gtfs "
+                    "using confirmed dates, or set GTFS_PATH = None to skip GTFS."
+                )
+            plans[day] = plan
+            sources.setdefault(day, []).append(path.name)
+    overlaps = sum(len(names) > 1 for names in sources.values())
+    if overlaps:
+        logger.info("Overlapping ZIPs agreed on matching fields for %d dates.", overlaps)
+    for day in sorted(days):
+        yield day, " | ".join(sources.get(day, [])), plans.get(day, empty)
+
+
+def active_schedules(
+    gtfs: Path, days: set[str], routes: set[str], crosswalk_path: Path | None
+) -> Iterator[tuple[str, str, pd.DataFrame]]:
+    """Read each selected feed once and yield its active trips in service-date order."""
+    if gtfs.is_dir() and not (gtfs / "trips.txt").is_file():
+        archives = sorted(
+            p
+            for p in gtfs.iterdir()
+            if p.is_file() and p.suffix.lower() == ".zip" and not p.name.startswith((".", "~$"))
+        )
+        if archives:
+            yield from zip_schedules(archives, days, routes, crosswalk_path)
+            return
+    for path, signup, selected in signup_windows(gtfs, days):
+        schedule, cal, exceptions = read_feed(path, crosswalk_path)
+        schedule = schedule.loc[schedule.route_id.isin(routes)]
+        for day in selected:
+            ids = active_days(cal, exceptions, day)
+            yield day, signup, schedule[schedule.service_id.isin(ids)]
+
+
+def reconcile(
+    tr: pd.DataFrame,
+    gtfs: Path,
+    dest: Path | None,
+    crosswalk_path: Path | None = None,
+    report_dates: tuple[str, str] | None = None,
+) -> pd.DataFrame:
+    """Match only an active service with consistent identifiers and exact scheduled times."""
+    out = tr.reset_index(drop=True).copy()
+    audit = (
+        out[
+            [
+                "service_date",
+                "route_id",
+                "trip_id_performed",
+                "trip_id_scheduled",
+                "block_id",
+                "schedule_trip_start",
+                "schedule_trip_end",
+            ]
+        ]
+        .astype("string")
+        .fillna("")
+        .copy()
+    )
+    audit = audit.rename(columns={"trip_id_scheduled": "clever_trip_id"})
+    for label in ("start", "end"):
+        stamp = pd.to_datetime(audit["schedule_trip_" + label].replace("", pd.NA), errors="coerce")
+        audit[label] = service_seconds(stamp - pd.to_datetime(audit.service_date))
+    decisions = {}
+    totals = []
+    days = set(audit.service_date)
+    if report_dates and all(report_dates):
+        days.update(pd.date_range(*report_dates).strftime("%Y-%m-%d"))
+    signups = {}
+    routes = set(tr.route_id.dropna())
+    for day, signup, active in active_schedules(gtfs, days, routes, crosswalk_path):
+        signups[day] = signup
+        daily = audit.loc[audit.service_date == day]
+        for route in sorted(set(active.route_id) | set(daily.route_id)):
+            plan = active.loc[active.route_id.eq(route)]
+            observed = daily.loc[daily.route_id.eq(route)]
+            direct = dict(zip(plan.trip_id, plan.trip_id))
+            tsde = {k: v for k, v in zip(plan.source_id, plan.trip_id) if k}
+            by_key = {}
+            details = {}
+            for record in plan.itertuples():
+                by_key.setdefault((record.start, record.finish), []).append(record.trip_id)
+                details[record.trip_id] = record
+            mapped = set()
+            for item in observed.itertuples():
+                key = item.clever_trip_id
+                identity = direct.get(key) or tsde.get(key)
+                method = "gtfs_id" if key in direct else "tsde_crosswalk"
+                chosen = ""
+                proposed = ""
+                if key in direct and key in tsde and direct[key] != tsde[key]:
+                    method = "ambiguous_id"
+                elif identity:
+                    proposed = identity
+                    candidate = details[identity]
+                    if (
+                        (pd.notna(item.start) and item.start != candidate.start)
+                        or (pd.notna(item.end) and item.end != candidate.finish)
+                        or (
+                            item.block_id
+                            and candidate.block_id
+                            and item.block_id != candidate.block_id
+                        )
+                    ):
+                        method = "id_schedule_conflict"
+                    elif (
+                        method == "tsde_crosswalk"
+                        and pd.isna(item.start)
+                        and pd.isna(item.end)
+                        and not (item.block_id and candidate.block_id)
+                    ):
+                        method = "unverified_tsde"
+                    else:
+                        chosen = identity
+                elif pd.isna(item.start) or pd.isna(item.end):
+                    method = "incomplete_schedule"
+                else:
+                    candidates = by_key.get((item.start, item.end), [])
+                    if len(candidates) != 1:
+                        method = "ambiguous" if candidates else "no_exact_schedule"
+                    else:
+                        proposed = candidates[0]
+                        candidate = details[proposed]
+                        if (
+                            item.block_id
+                            and candidate.block_id
+                            and item.block_id != candidate.block_id
+                        ):
+                            method = "block_conflict"
+                        else:
+                            chosen = candidate.trip_id
+                            method = (
+                                "exact_times_block"
+                                if item.block_id and candidate.block_id
+                                else "exact_times"
+                            )
+                if chosen:
+                    mapped.add(chosen)
+                # Resolve attributes here. A trip ID can be reused by another signup.
+                match = details.get(proposed) if proposed else None
+                decisions[item.Index] = (
+                    chosen,
+                    method,
+                    proposed,
+                    match.block_id if match else "",
+                    match.start if match else None,
+                    match.finish if match else None,
+                    match.direction_id if chosen and match else "",
+                    match.shape_id if chosen and match else "",
+                )
+            totals.append(
+                [
+                    day,
+                    route,
+                    len(plan),
+                    len(observed),
+                    len(mapped),
+                    len(plan) - len(mapped),
+                ]
+            )
+    uncovered = sorted(day for day in set(audit.service_date) if not signups.get(day))
+    if uncovered and any(signups.values()):
+        logger.warning(
+            "No active feed for %d dates (first %s). Scheduled IDs remain blank.",
+            len(uncovered),
+            uncovered[0],
+        )
+    result = pd.DataFrame.from_dict(
+        decisions,
+        orient="index",
+        columns=[
+            "gtfs_trip_id",
+            "method",
+            "candidate_gtfs_trip_id",
+            "candidate_block_id",
+            "start",
+            "end",
+            "direction_id",
+            "shape_id",
+        ],
+    )
+    audit = audit.join(
+        result[["gtfs_trip_id", "method", "candidate_gtfs_trip_id", "candidate_block_id"]]
+    )
+    # Retain deltas for rejected candidates without overwriting performed keys.
+    for label in ("start", "end"):
+        scheduled = pd.to_numeric(result[label], errors="coerce")
+        audit[f"{label}_delta_seconds"] = (audit[label] - scheduled).astype("Int64")
+    audit = audit.drop(columns=["start", "end"])
+    audit["shared_schedule_slot"] = audit.gtfs_trip_id.ne("") & audit.duplicated(
+        ["service_date", "gtfs_trip_id"], keep=False
+    )
+    daily_table = pd.DataFrame(
+        totals,
+        columns=[
+            "service_date",
+            "route_id",
+            "scheduled",
+            "runtime_records",
+            "distinct_matched_slots",
+            "slots_without_match",
+        ],
+    )
+    if any(signups.values()):
+        for table in (audit, daily_table):
+            table["signup"] = table.service_date.map(signups)
+    out["trip_id_scheduled"] = audit.gtfs_trip_id
+    for col in ("direction_id", "shape_id"):
+        out[col] = result[col]
+    checks = (
+        audit.assign(matched=audit.gtfs_trip_id.ne(""))
+        .groupby("route_id")
+        .agg(
+            records=("matched", "size"),
+            matched=("matched", "sum"),
+            shared_slot_rows=("shared_schedule_slot", "sum"),
+        )
+    )
+    checks["unmatched"] = checks.records - checks.matched
+    if dest is not None:
+        dest.mkdir(exist_ok=True, parents=True)
+        audit.to_csv(dest / "trip_match_audit.csv", index=False)
+        daily_table.to_csv(dest / "schedule_by_date.csv", index=False)
+        checks.to_csv(dest / "trip_match_summary.csv")
+    if checks.unmatched.sum():
+        logger.warning(
+            "%d unmatched trips. Enable SAVE_DIAGNOSTICS for the GTFS audit.",
+            checks.unmatched.sum(),
+        )
+    if audit.shared_schedule_slot.any():
+        logger.warning(
+            "%d rows share scheduled slots. Check for vehicle changes or duplicates.",
+            audit.shared_schedule_slot.sum(),
+        )
+    logger.info("Trip matching methods: %s", audit.method.value_counts().to_dict())
+    return out
+
 
 KEY = ["service_date", "trip_id_performed"]
 MATCH = KEY + ["route_id", "vehicle_id"]
-TP = ["Date", "Trip", "Route", "Timepoint ID", "Timepoint Order", "Scheduled Passing Time"]
+TP = [
+    "Date",
+    "Trip",
+    "Route",
+    "Timepoint ID",
+    "Timepoint Order",
+    "Scheduled Passing Time",
+]
 COLUMNS = {
     # The paired join needs Vehicle even if standalone runtime reports allow it to be absent.
-    "runtime": list(dict.fromkeys([*trips.REQ_COLS, "Vehicle"])),
-    "visits": [name for name in visits.COLUMN_MAP.values() if name],
+    "runtime": [v for v in COLUMN_MAP.values() if v],
+    "visits": [name for name in VISIT_COLUMN_MAP.values() if name],
 }
 TIME_FIELDS = {
     "Scheduled Passing Time",
@@ -72,7 +1530,7 @@ def clean(value: str) -> str:
     return re.sub("[^a-z0-9]", "", value.casefold())
 
 
-def read_report(path: Path) -> tuple[str, pd.DataFrame]:
+def read_report(path: Path, runtime: bool = True, visits: bool = True) -> tuple[str, pd.DataFrame]:
     """Find a report header even after banner lines and preserve text IDs."""
     aliases = {clean(c): c for names in COLUMNS.values() for c in names}
     aliases.update({"triptype": "Trip Type", "timepointsequence": "Timepoint Order"})
@@ -100,8 +1558,10 @@ def read_report(path: Path) -> tuple[str, pd.DataFrame]:
             if {"trip", "date", "timepointid"} <= set(fields):
                 kind = "visits"
                 break
+    if (kind == "runtime" and not runtime) or (kind == "visits" and not visits):
+        return "disabled", pd.DataFrame()
     if not kind:
-        if "eventruntimeanalysis" in hint or "stopvisitevents" in hint:
+        if (runtime and "eventruntimeanalysis" in hint) or (visits and "stopvisitevents" in hint):
             raise ValueError("Report header not found. Export a detailed CLEVER CSV with headers.")
         return "ignored", pd.DataFrame()
     try:
@@ -127,7 +1587,7 @@ def read_report(path: Path) -> tuple[str, pd.DataFrame]:
     df.columns = [aliases.get(clean(c), c) for c in df.columns]
     if df.columns.duplicated().any():
         raise ValueError("Duplicate header after normalization.")
-    required = COLUMNS["runtime"] if kind == "runtime" else TP + ["Vehicle"]
+    required = REQ_COLS if kind == "runtime" else TP + ["Vehicle"]
     missing = set(required) - set(df.columns)
     if missing:
         raise ValueError(f"Missing {kind} columns {sorted(missing)}")
@@ -146,7 +1606,7 @@ def parse_times(col: pd.Series) -> pd.Series:
         parsed = pd.to_datetime(raw, errors="coerce")
     lost = col.fillna("").astype(str).str.strip().ne("") & parsed.isna()
     if lost.any():
-        logging.warning("Could not parse %d nonblank %s timestamps.", lost.sum(), col.name)
+        logger.warning("Could not parse %d nonblank %s timestamps.", lost.sum(), col.name)
     return parsed
 
 
@@ -158,6 +1618,8 @@ def load(
     end: str = "",
     *,
     split_folders: bool = False,
+    runtime: bool = True,
+    visits: bool = True,
     same_day_clocks: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Read both file families across all folders before resolving trip IDs."""
@@ -165,13 +1627,17 @@ def load(
     audit = []
     errors = []
     if not folder.is_dir():
-        raise ValueError(
-            f"Cannot open CLEVER folder {folder}. Check clever_folder in input_paths.txt."
-        )
-    roots = [folder / "runtime", folder / "stop_events"] if split_folders else [folder]
+        raise ValueError(f"Cannot open CLEVER folder {folder}. Check INPUT_DIR.")
+    roots = [folder]
+    if split_folders:
+        roots = [
+            folder / part
+            for part, enabled in (("runtime", runtime), ("stop_events", visits))
+            if enabled
+        ]
     for root in roots:
         if not root.is_dir():
-            raise ValueError(f"Missing CLEVER input directory {root}. Check --split-folders.")
+            raise ValueError(f"Missing CLEVER input directory {root}.")
     files = sorted(
         (
             p
@@ -181,7 +1647,7 @@ def load(
         ),
         key=lambda p: str(p).casefold(),
     )
-    logging.info("Found %d CLEVER CSV files.", len(files))
+    logger.info("Found %d CLEVER CSV files.", len(files))
     for path in files:
         item = {
             "file": str(path.relative_to(folder)),
@@ -192,24 +1658,26 @@ def load(
         }
         audit.append(item)
         try:
-            kind, df = read_report(path)
+            kind, df = read_report(path, runtime, visits)
             item.update(report=kind, rows=len(df))
+            if kind == "disabled":
+                continue
             if kind == "ignored":
-                logging.warning("Ignored unrecognized CSV %s", item["file"])
+                logger.warning("Ignored unrecognized CSV %s", item["file"])
                 continue
             df = df.loc[df["Route"].str.strip().ne("")].copy()
             item["nonblank_route_rows"] = len(df)
             for col in df:
                 df[col] = df[col].astype("string").str.strip()
             # The label precedes the spaced dash in the CLEVER display name.
-            route = trips.parse_route_id_from_route_text(df["Route"])
+            route = parse_route_id_from_route_text(df["Route"])
             df["Route"] = route.str.replace(r"\s+", "", regex=True)
             if routes:
                 df = df[df.Route.isin(routes)].copy()
             item["route_rows"] = len(df)
             if df.empty:
                 continue
-            df["Vehicle"] = trips.normalize_vehicle_id(df["Vehicle"])
+            df["Vehicle"] = normalize_vehicle_id(df["Vehicle"])
             if kind == "runtime":
                 df["TripID"] = df["TripID"].str.replace(r"\.0$", "", regex=True)
                 is_revenue = df["Trip Type"].str.casefold().isin(["revenue", "in service"])
@@ -217,8 +1685,10 @@ def load(
                 df = df.loc[is_revenue].copy()
                 bad = df["TripID"].fillna("").eq("")
                 if bad.any():
-                    logging.warning(
-                        "Excluded %d missing runtime trip IDs in %s", int(bad.sum()), path.name
+                    logger.warning(
+                        "Excluded %d missing runtime trip IDs in %s",
+                        int(bad.sum()),
+                        path.name,
                     )
                 df = df.loc[~bad].copy()
             else:
@@ -232,7 +1702,7 @@ def load(
             if kind == "runtime":
                 first = parse_times(df["Scheduled Start Time"])
                 first = first.fillna(parse_times(df["Actual Start Time"]))
-                dates = trips.service_date_from_start(first, trips.SERVICE_DAY_START_HOUR)
+                dates = service_date_from_start(first, SERVICE_DAY_START_HOUR)
             else:
                 dates = pd.to_datetime(df["Date"], format="%m/%d/%Y", errors="coerce").dt.strftime(
                     "%Y-%m-%d"
@@ -240,15 +1710,31 @@ def load(
             item["undated"] = int(dates.isna().sum())
             item["first_date"] = dates.dropna().min() if dates.notna().any() else ""
             item["last_date"] = dates.dropna().max() if dates.notna().any() else ""
-            if start and end:
-                df = df.loc[dates.fillna("").between(start, end)].copy()
+            if start or end:
+                df = df.loc[
+                    dates.fillna("").between(start or "0001-01-01", end or "9999-12-31")
+                ].copy()
             item["in_window"] = len(df)
             item["vehicle_blank_in_window"] = int(df.Vehicle.isna().sum())
             if item["vehicle_blank_in_window"]:
-                logging.warning(
+                logger.warning(
                     "Excluded %d rows missing vehicle in %s.",
                     item["vehicle_blank_in_window"],
                     item["file"],
+                )
+                rejected = df.loc[df.Vehicle.isna()].copy()
+                rejected.insert(0, "source_file", item["file"])
+                rejected.insert(1, "reason", "missing_vehicle")
+                rejected.insert(2, "service_date", dates.loc[rejected.index])
+                reject_path = dest / f"rejected_{kind}.csv"
+                fields = [
+                    "source_file",
+                    "reason",
+                    "service_date",
+                    *[c for c in COLUMNS[kind] if c != "Operator"],
+                ]
+                rejected.reindex(columns=fields).to_csv(
+                    reject_path, mode="a", header=not reject_path.exists(), index=False
                 )
                 df = df.loc[df.Vehicle.notna()].copy()
             if df.empty:
@@ -291,28 +1777,21 @@ def load(
         ],
     ).to_csv(dest / "source_files.csv", index=False)
     if errors:
-        raise ValueError(f"{errors[0]} See source_files.csv for all file errors.")
+        raise ValueError("\n".join(errors))
     result = {}
     for name, frames in data.items():
         if frames:
             union = pd.concat(frames, ignore_index=True)
             result[name] = union.drop_duplicates().reset_index(drop=True)
-            logging.info(
+            logger.info(
                 "%s: %s files, %s duplicate source rows removed.",
                 name,
                 len(frames),
                 len(union) - len(result[name]),
             )
-    if "runtime" not in result:
-        raise ValueError("No runtime trips in range. Check source_files.csv, routes and dates.")
+    if runtime and "runtime" not in result:
+        raise ValueError("No runtime trips in range. Check routes and dates.")
     return result
-
-
-def retain(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
-    """Apply an inclusive operating-date filter after conversion."""
-    if not start and not end:
-        return df.copy()
-    return df.loc[df["service_date"].between(start, end)].copy()
 
 
 def unique(df: pd.DataFrame, keys: list[str], dest: Path, label: str) -> pd.DataFrame:
@@ -321,8 +1800,10 @@ def unique(df: pd.DataFrame, keys: list[str], dest: Path, label: str) -> pd.Data
     conflict = d.duplicated(keys, keep=False)
     if conflict.any():
         d.loc[conflict].to_csv(dest / f"{label}_conflicts.csv", index=False)
-        raise ValueError(f"Overlapping exports disagree. Review {label}_conflicts.csv.")
-    logging.info("Removed %d equivalent %s records", len(df) - len(d), label)
+        raise ValueError(
+            f"Overlapping exports disagree. Conflicting {label} rows: {int(conflict.sum())}."
+        )
+    logger.info("Removed %d equivalent %s records", len(df) - len(d), label)
     return d.copy()
 
 
@@ -347,66 +1828,137 @@ def runtime_summary(df: pd.DataFrame, dest: Path) -> None:
     table.round(2).to_csv(dest / "runtime_by_date.csv", index=False)
 
 
-def convert(args: argparse.Namespace) -> str:
-    """Produce fresh TIDES files, check the joins and report missing routes."""
-    dest = args.output
+def parquet_compression() -> str | None:
+    """Test actual writes because packaged PyArrow builds can omit codecs."""
+    from io import BytesIO
+
+    sample = pd.DataFrame({"probe": [1, 2]})
+    for codec in ("zstd", "snappy", "gzip", None):
+        try:
+            sample.to_parquet(BytesIO(), engine="pyarrow", index=False, compression=codec)
+        except (NotImplementedError, ValueError, OSError) as exc:
+            if codec is None or not any(
+                word in str(exc).lower() for word in ("codec", "compression", codec)
+            ):
+                raise
+            logger.info("Skipping unavailable Parquet codec %s.", codec)
+            continue
+        logger.info("Parquet compression selected: %s", codec or "uncompressed")
+        return codec
+
+
+def convert(args: argparse.Namespace, dest: Path) -> str:
+    """Validate selected tables in a temporary directory before publishing."""
     raw = load(
         args.folder,
         dest,
         args.routes,
         args.start,
         args.end,
-        split_folders=getattr(args, "split_folders", False),
-        same_day_clocks=getattr(args, "same_day_clocks", False),
+        split_folders=args.split_folders,
+        same_day_clocks=args.same_day_clocks,
+        runtime=args.trips_performed,
+        visits=args.stop_visits,
     )
-    routes = list(dict.fromkeys(args.routes)) or sorted(set(raw["runtime"].Route))
-    tr = trips.convert_to_tides_with_gtfs(
-        raw["runtime"],
-        gtfs_path=args.gtfs,
-        audit_dir=dest,
-        crosswalk_path=args.crosswalk,
-        report_dates=(args.start, args.end),
-    )
-    if tr.empty:
-        raise ValueError("No usable trips in range. Check Vehicle, TripID and start timestamps.")
-    tr = unique(tr, KEY, dest, "trips")
-    tr.to_csv(dest / "trips_performed.csv", index=False)
-    runtime_summary(tr, dest)
-    sv = pd.DataFrame(columns=visits.TIDES_COLS)
-    if "visits" in raw:
+    tables: dict[str, pd.DataFrame] = {}
+    tr = pd.DataFrame(columns=TIDES_COLS)
+    sv = pd.DataFrame(columns=VISIT_TIDES_COLS)
+    feed = args.gtfs
+    crosswalk = args.crosswalk
+    if args.trips_performed:
+        tr = convert_to_tides(raw["runtime"]).drop_duplicates().reset_index(drop=True)
+        if tr.empty:
+            raise ValueError("No usable runtime trips. Check dated start times and TripID.")
+        if feed:
+            tr = reconcile(tr, feed, dest, crosswalk, (args.start, args.end))
+            tr["trip_id_scheduled"] = tr.trip_id_scheduled.replace("", pd.NA)
+            if tr.trip_id_scheduled.isna().all():
+                raise ValueError("No GTFS trips matched. Check feed dates and route IDs.")
+        else:
+            # CLEVER TripID contributes to the performed key but is not a verified GTFS ID.
+            tr["trip_id_scheduled"] = pd.Series(pd.NA, index=tr.index, dtype="string")
+        tables["trips_performed"] = unique(tr, KEY, dest, "trips")
+
+    if args.stop_visits and ("visits" in raw or not args.trips_performed):
+        if "visits" not in raw:
+            raise ValueError("No Stop Visit Events in range. Check headers, dates and routes.")
         source = raw["visits"]
-        sv = visits.convert_to_tides(source)
+        sv = visit_convert_to_tides(source)
         sv["route_id"] = source.loc[sv.index, "Route"]
-        sv = retain(sv, args.start, args.end)
-        checked = sv.merge(tr[MATCH], on=MATCH, how="left", validate="many_to_one", indicator=True)
-        bad = checked["_merge"].ne("both")
-        if bad.any():
-            checked.loc[bad].to_csv(dest / "unmatched_visits.csv", index=False)
-            logging.warning(
-                "Excluded %d unmatched timepoints. Review unmatched_visits.csv.", bad.sum()
-            )
-        sv = checked.loc[~bad, visits.TIDES_COLS].copy()
-        invalid = sv.trip_stop_sequence.isna() | sv.stop_id.fillna("").eq("")
+        invalid = (
+            sv[KEY + ["trip_stop_sequence"]].isna().any(axis=1)
+            | sv.stop_id.fillna("").eq("")
+            | split_trip_token(source.loc[sv.index, "Trip"]).fillna("").eq("")
+        )
         if invalid.any():
-            logging.warning("Excluded %d visits missing sequence or timepoint ID.", invalid.sum())
-            sv = sv.loc[~invalid]
-        sv = unique(sv, KEY + ["trip_stop_sequence"], dest, "visits")
+            logger.warning("Excluded %d visits with missing keys.", invalid.sum())
+            sv = sv.loc[~invalid].copy()
+        if args.trips_performed:
+            tr = tables["trips_performed"]
+            checked = sv.merge(
+                tr[MATCH], on=MATCH, how="left", validate="many_to_one", indicator=True
+            )
+            bad = checked["_merge"].ne("both")
+            if bad.any():
+                logger.warning("Excluded %d visits without matching runtime records.", bad.sum())
+                checked.loc[bad].to_csv(dest / "unmatched_visits.csv", index=False)
+            sv = checked.loc[~bad, VISIT_TIDES_COLS].copy()
+            patterns = sv[KEY + ["pattern_id"]].drop_duplicates()
+            patterns = patterns.loc[~patterns.duplicated(KEY, keep=False)]
+            tables["trips_performed"] = tr.drop(columns="pattern_id").merge(
+                patterns, on=KEY, how="left", validate="one_to_one"
+            )[TIDES_COLS]
+        elif feed:
+            # No runtime start/end pair to resolve individual GTFS trips.
+            active = {
+                (day, route)
+                for day, _, plan in active_schedules(
+                    feed, set(sv.service_date), set(sv.route_id), crosswalk
+                )
+                for route in plan.route_id.unique()
+            }
+            pairs = set(zip(sv.service_date, sv.route_id))
+            if not pairs.intersection(active):
+                raise ValueError("No visit route/date pairs have active GTFS service.")
+            if pairs - active:
+                logger.warning(
+                    "Retained %d route/date pairs without GTFS service.",
+                    len(pairs - active),
+                )
         if sv.empty:
             raise ValueError(
-                "No timepoint matches. Check Date, Trip token, Vehicle, Route and report ranges. "
-                "Runtime results are available."
+                "No usable visits. Check trip tokens, vehicles, routes and service dates."
             )
-        # Carry the CLEVER timepoint pattern into the trip table for the OTP join.
-        patterns = sv[KEY + ["pattern_id"]].drop_duplicates()
-        conflict = patterns.duplicated(KEY, keep=False)
-        if conflict.any():
-            logging.warning("Multiple timepoint patterns on the same trip. Left those blank.")
-        patterns = patterns.loc[~conflict]
-        tr = tr.drop(columns=["pattern_id"]).merge(
-            patterns, on=KEY, how="left", validate="one_to_one"
+        sv = tables["stop_visits"] = unique(
+            sv[VISIT_TIDES_COLS], KEY + ["trip_stop_sequence"], dest, "visits"
         )
-        tr.to_csv(dest / "trips_performed.csv", index=False)
-        sv.to_csv(dest / "stop_visits.csv", index=False)
+    if args.trips_performed:
+        tr = tables["trips_performed"]
+        runtime_summary(tr, dest)
+        coverage(tr, sv, raw, args, dest)
+    codec = parquet_compression() if args.parquet else None
+    for name, frame in tables.items():
+        if args.csv:
+            frame.to_csv(dest / f"{name}.csv", index=False)
+        if args.parquet:
+            import pyarrow.parquet as pq
+
+            path = dest / f"{name}.parquet"
+            frame.to_parquet(path, engine="pyarrow", index=False, compression=codec)
+            if pq.read_metadata(path).num_rows != len(frame):
+                raise OSError(f"Row count mismatch for {name}")
+    return ", ".join(f"{name} {len(frame):,} rows" for name, frame in tables.items())
+
+
+def coverage(
+    tr: pd.DataFrame,
+    sv: pd.DataFrame,
+    raw: dict[str, pd.DataFrame],
+    args: argparse.Namespace,
+    dest: Path,
+) -> None:
+    """Summarize runtime and matched stop coverage, including requested empty routes."""
+    routes = list(dict.fromkeys(args.routes)) or sorted(set(raw["runtime"].Route))
     covered = tr.merge(sv[KEY].drop_duplicates().assign(has_visits=True), how="left", on=KEY)
     covered["has_visits"] = covered["has_visits"].eq(True)
     counts = (
@@ -439,17 +1991,21 @@ def convert(args: argparse.Namespace) -> str:
         else ("Runtime only" if row.revenue_records else "No runtime data")
         for row in counts.itertuples()
     ]
+    if not args.gtfs:
+        counts.to_csv(dest / "route_coverage.csv")
+        return
     counts["gtfs_matches"] = (
-        tr.trip_id_scheduled.ne("").groupby(tr.route_id).sum().reindex(counts.index, fill_value=0)
+        tr.trip_id_scheduled.fillna("")
+        .ne("")
+        .groupby(tr.route_id)
+        .sum()
+        .reindex(counts.index, fill_value=0)
     )
-    linked = covered.has_visits & covered.trip_id_scheduled.ne("")
+    linked = covered.has_visits & covered.trip_id_scheduled.fillna("").ne("")
     counts["timepoint_trips_with_gtfs"] = (
         linked.groupby(covered.route_id).sum().reindex(counts.index, fill_value=0)
     )
     counts.to_csv(dest / "route_coverage.csv")
-    route_summary = ", ".join(
-        f"{r} {int(v.gtfs_matches)}/{int(v.revenue_records)}" for r, v in counts.iterrows()
-    )
     if counts.gtfs_matches.sum() == 0:
         raise ValueError(
             "Zero GTFS matches. Check trip_match_audit.csv and the feed dates before OTP."
@@ -462,12 +2018,6 @@ def convert(args: argparse.Namespace) -> str:
             raise ValueError(
                 f"No GTFS links for timepoints on {list(missing.index)}. See trip_match_audit.csv."
             )
-    matched = int(tr.trip_id_scheduled.ne("").sum())
-    msg = f"GTFS matches {matched:,}/{len(tr):,} across {tr.route_id.nunique()} routes. "
-    msg += route_summary + ". "
-    if sv.empty:
-        return msg + "Runtime only. Add Stop Visit Events for OTP."
-    return msg + f"{len(sv):,} matched timepoint visits."
 
 
 def notebook_safe_argv(argv: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -574,6 +2124,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=SAME_DAY_CLOCKS,
         help="Use Date for visit clocks on same-day service",
     )
+    for option, default, help_text in [
+        ("trips-performed", EXPORT_TRIPS_PERFORMED, "Convert runtime reports"),
+        ("stop-visits", EXPORT_STOP_VISITS, "Convert stop events"),
+        ("csv", EXPORT_CSV, "Write CSV tables"),
+        ("parquet", EXPORT_PARQUET, "Write Parquet tables"),
+        ("diagnostics", SAVE_DIAGNOSTICS, "Save audits and rejected vehicle rows"),
+        ("run-log", SAVE_RUN_LOG, "Write configuration sidecars"),
+    ]:
+        parser.add_argument(
+            "--" + option, default=default, action=argparse.BooleanOptionalAction, help=help_text
+        )
     return parser
 
 
@@ -581,10 +2142,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Convert one set of raw exports with the same performed keys in both tables."""
     args = build_arg_parser().parse_args(notebook_safe_argv(argv))
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
-    if not all((args.folder, args.gtfs, args.output)):
-        logging.error("Set --folder, --gtfs and --output before conversion.")
+    if not all((args.folder, args.output)):
+        logging.error("Set --folder and --output before conversion.")
         return 2
     try:
+        if not (args.csv or args.parquet) or not (args.trips_performed or args.stop_visits):
+            raise ValueError("Select at least one TIDES table and one format.")
+        if args.crosswalk and not args.gtfs:
+            raise ValueError("--crosswalk requires --gtfs.")
         if args.start or args.end:
             if (
                 not args.start
@@ -601,33 +2166,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.error("%s", err)
         return 2
 
-    modes = trips.TRIP_ID_MODE, visits.TRIP_ID_MODE
+    with TemporaryDirectory(dir=args.output.parent) as tmp:
+        stage = Path(tmp)
+        try:
+            detail = convert(args, stage)
+            status = 0
+            logging.info("%s", detail)
+        except Exception as err:
+            detail = str(err)
+            logging.error("Conversion failed: %s", detail)
+            status = 1
+        try:
+            if args.diagnostics:
+                (stage / "conversion.json").write_text(
+                    json.dumps({"detail": detail}, indent=2), encoding="utf-8"
+                )
+            for file in list(stage.iterdir()):
+                table = file.stem in {"stop_visits", "trips_performed"}
+                if (table and status == 0) or (not table and args.diagnostics):
+                    file.rename(args.output / file.name)
+        except OSError as err:
+            logging.error("Cannot save results: %s", err)
+            return 1
+    if not args.run_log:
+        return status
     try:
-        trips.TRIP_ID_MODE = visits.TRIP_ID_MODE = "hashed"
-        detail = convert(args)
-        status = 0
-        logging.info("%s", detail)
-    except Exception as err:
-        logging.error("Conversion failed: %s", err)
-        detail = str(err)
-        status = 1
-    finally:
-        trips.TRIP_ID_MODE, visits.TRIP_ID_MODE = modes
-    try:
-        (args.output / "conversion.json").write_text(
-            json.dumps({"detail": detail}, indent=2), encoding="utf-8"
-        )
-        source = Path(__file__).resolve()
+        source = Path(__file__).resolve() if "__file__" in globals() else None
         log = "\n".join(
             [
                 datetime.now().astimezone().isoformat(),
                 str(source),
-                extract_config_block(source),
+                extract_config_block(source) if source else "Notebook settings",
                 json.dumps(vars(args), default=str, indent=2),
                 detail,
             ]
         )
-        for dest in args.output.glob("*.csv"):
+        for dest in [*args.output.glob("*.csv"), *args.output.glob("*.parquet")]:
             dest.with_name(dest.stem + "_runlog.txt").write_text(log, encoding="utf-8")
     except (OSError, ValueError) as err:
         logging.error("Could not write conversion details: %s", err)
