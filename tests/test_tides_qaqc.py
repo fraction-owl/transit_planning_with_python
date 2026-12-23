@@ -74,6 +74,41 @@ class Check(unittest.TestCase):
         self.assertEqual(qa.main(self.options + ["--gtfs", str(self.root), *flags]), 0)
         return self.result("analysis_readiness")[0]
 
+    def test_dated_feeds(self) -> None:
+        """The second date uses the new block even when trip IDs are reused."""
+        other = self.root / "second"
+        other.mkdir()
+        for f in self.root.glob("*.txt"):
+            (other / f.name).write_text(f.read_text().replace("01,S,A,09", "01,S,A,10"))
+        self.put(
+            "feeds.csv",
+            "signup,start_date,end_date,gtfs\n"
+            "first,2026-10-05,2026-10-05,.\nsecond,2026-10-06,2026-10-06,second\n",
+        )
+        args = self.options + [
+            "--gtfs",
+            str(self.root / "feeds.csv"),
+            "--start-date",
+            "2026-10-05",
+            "--end-date",
+            "2026-10-06",
+        ]
+        self.assertEqual(qa.main(args), 0)
+        by_day = sorted(self.result("block_date"), key=lambda r: r["service_date"])
+        self.assertEqual([r["block_id"] for r in by_day], ["09", "10"])
+        self.assertEqual(by_day[1]["schedule_flag"], "NO_RECORDS")
+
+    def test_signup_overlap_and_gap(self) -> None:
+        """Do not resolve conflicting feeds by filename or omit dates silently."""
+        header = "signup,start_date,end_date,gtfs\nfirst,2026-10-05,2026-10-05,.\n"
+        for extra, message in [
+            ("", "No GTFS signup"),
+            ("new,2026-10-05,2026-10-06,.\n", "overlapping"),
+        ]:
+            self.put("feeds.csv", header + extra)
+            with self.assertRaisesRegex(ValueError, message):
+                qa.load_schedule(self.root / "feeds.csv", set(), ["2026-10-05", "2026-10-06"])
+
     def test_overnight_and_zero_apc(self) -> None:
         """Accept legitimate zero counts and service times after midnight."""
         row = self.check()

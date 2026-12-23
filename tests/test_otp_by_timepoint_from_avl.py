@@ -189,3 +189,16 @@ def test_tides_rdt_filter_matches_numeric_direction(tmp_path: Path) -> None:
     assert code == 0
     kept = out[["Short Route", "Direction", "Timepoint Order"]].to_numpy().tolist()
     assert kept == [["461", 0, 1]]
+
+
+def test_tides_window_and_fallback(tmp_path: Path) -> None:
+    code, out = _run_tides(
+        tmp_path,
+        [
+            {"actual_departure_time": "2026-03-02T08:05:00"},
+            {"actual_departure_time": "", "actual_arrival_time": "2026-03-02T08:06:00"},
+            {"schedule_relationship": "Skipped"},
+        ],
+    )
+    assert code == 0
+    assert out["% On Time"].tolist() == [50.0]

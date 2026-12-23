@@ -323,6 +323,8 @@ MAX_TRIPS_PER_CHART: int = 120
 # dates once, even with overlapping DAY_TYPES; does not average percentages.
 # Writes otp/monthly/otp_monthly_processed.csv, otp_monthly_<level>.csv (months
 # as columns), otp_coverage_monthly.csv and plots/ line charts with the OTP target.
+# With route_stop enabled, also writes monthly direction/stop and scheduled
+# start detail. Counts actual-time gaps separately from early and late visits.
 # Uses enabled system/service_type/route/route_direction EXPORT_LEVELS, regardless
 # of EXPORT_TIME_CUTS. Requires the otp measure. EXPORT_CHARTS also controls these
 # line charts (one per monthly group, including corridors).
@@ -3334,6 +3336,65 @@ def summarize_otp(
 # --- monthly reporting (reuses scored visits and summarize_otp) ---------------
 
 
+def monthly_stop_reports(
+    visits: pd.DataFrame, scored: pd.DataFrame, trips: pd.DataFrame, timepoints_only: bool
+) -> Dict[str, pd.DataFrame]:
+    """Pool candidates once by direction and stop, then split by scheduled start.
+
+    Visits and their scored subset share a unique row index. A group with no
+    actual times keeps its candidate count and an undefined OTP. Missing trips
+    have no visits and require a separate scheduled-service coverage report.
+    """
+    keys = ["month", "route_id", "direction_id", "stop_id"]
+    if not {"route_id", "stop_id"}.issubset(visits.columns):
+        logging.warning("Skipping monthly stop detail. Supply route_id and stop_id.")
+        return {}
+    rows = otp_candidates(visits, timepoints_only).copy()
+    if rows.empty:
+        return {}
+    if "direction_id" not in rows:
+        rows["direction_id"] = BLANK_LABEL
+    rows["month"] = rows["service_date"].dt.strftime("%Y-%m")
+    rows["dev_min"] = scored["dev_min"]
+    for name in ("early", "on_time", "late"):
+        rows[name] = scored["otp_class"].reindex(rows.index).eq(name).fillna(False)
+    rows["missing_actual"] = rows["_sched_ts"].notna() & rows["_actual_ts"].isna()
+    rows["missing_schedule"] = rows["_sched_ts"].isna()
+    rows["arrival_dev"] = (
+        rows["actual_arrival_time_ts"] - rows["schedule_arrival_time_ts"]
+    ) / pd.Timedelta(minutes=1)
+    rows = rows.merge(
+        trips[[*TRIP_KEY, "_start_min"]], on=TRIP_KEY, how="left", validate="many_to_one"
+    )
+    rows["scheduled_start"] = rows["_start_min"].map(lambda x: minutes_to_hhmm(x, BLANK_LABEL))
+
+    def summarize(group: List[str]) -> pd.DataFrame:
+        summary = (
+            rows.groupby(group, dropna=False, observed=True)
+            .agg(
+                candidates=("dev_min", "size"),
+                evaluated=("dev_min", "count"),
+                missing_actual=("missing_actual", "sum"),
+                missing_schedule=("missing_schedule", "sum"),
+                early=("early", "sum"),
+                on_time=("on_time", "sum"),
+                late=("late", "sum"),
+                median_dev_min=("dev_min", "median"),
+                arrival_count=("arrival_dev", "count"),
+                median_arrival_dev_min=("arrival_dev", "median"),
+            )
+            .reset_index()
+        )
+        summary["coverage_pct"] = 100 * summary["evaluated"] / summary["candidates"]
+        summary["otp_pct"] = 100 * summary["on_time"] / summary["evaluated"].replace(0, np.nan)
+        return summary
+
+    return {
+        "direction_stop": summarize(keys),
+        "direction_stop_start": summarize([*keys, "scheduled_start"]),
+    }
+
+
 def monthly_group_columns(level: str) -> List[str]:
     """Return the actual group keys (display labels are never used as join keys)."""
     if level == "corridor":
@@ -5403,6 +5464,7 @@ def run(settings: RunSettings) -> RunResult:
     stop_flags = stop_detail = pd.DataFrame()
     otp_counts: Dict[str, int] = {}
     if "otp" in measures:
+        visits = visits.reset_index(drop=True)
         scored, otp_counts = score_otp(
             visits, settings.early_min, settings.late_min, settings.timepoints_only
         )
@@ -5426,6 +5488,17 @@ def run(settings: RunSettings) -> RunResult:
                 trips_kept = trips_kept.iloc[0:0]
             trips_kept = label_blank_groups(trips_kept, GROUP_KEY_COLUMNS, warn=False)
         if settings.export_monthly_reports:
+            detail = (
+                monthly_stop_reports(visits, scored, trip_frame, settings.timepoints_only)
+                if "route_stop" in levels
+                else {}
+            )
+            for suffix in ("direction_stop", "direction_stop_start"):
+                path = out_dir / OTP_SUBDIR / MONTHLY_SUBDIR / f"otp_monthly_{suffix}.csv"
+                if suffix in detail:
+                    _write_csv(detail[suffix], path, files)
+                elif path.is_file():
+                    path.unlink()
             monthly_tables = build_monthly_otp_tables(scored, levels, corridors, periods)
             monthly_coverage = monthly_trip_coverage(trips_kept, scored)
             monthly_months = (

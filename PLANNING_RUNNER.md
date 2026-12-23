@@ -71,6 +71,37 @@ Archive mode checks each table after writing. It preserves ordered text fields i
 
 Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
 
+### Investigate a recurring departure
+
+Run the standalone OTP exporter with monthly reports and the `route_stop` level.
+
+```shell
+python scripts/operations_tools/otp_runtime_from_tides.py --trips-performed trips_performed.parquet --stop-visits stop_visits.parquet --output-dir reports --measures otp --levels route route_direction route_stop --monthly-reports
+```
+
+In `otp/monthly`, compare `otp_monthly_direction_stop.csv` with
+`otp_monthly_direction_stop_start.csv`. The second table separates departures by
+scheduled service-day start minute, falling back to the first scheduled visit
+when the trip start is missing. Both tables pool each candidate visit once.
+A blank OTP means zero evaluated visits. Coverage measures the share of
+candidate visits that could be scored. Compare the median arrival deviation
+with the departure-first deviation to investigate dwell. The two medians may
+use different samples.
+
+Both TIDES OTP scripts default to one minute early through five minutes late,
+inclusive. To reproduce the earlier six-minute allowance in
+`otp_by_timepoint_from_avl.py`, set `OTP_LATE_MIN = 6`. Existing vendor
+summary counts are not rescored.
+
+A trip missing entirely from TIDES will have no visit to count. Check
+`block_date.csv` from `tides_qaqc.py` for gaps across scheduled blocks.
+For multiple feeds, pass the standalone QA tool a `--gtfs` CSV with fields
+`signup,start_date,end_date,gtfs`. Use a unique signup name per row, inclusive
+YYYY-MM-DD windows covering every analysis date exactly once, and ZIP or
+feed directory paths relative to the CSV. Use the feed versions that produced
+the scheduled trip IDs. A replacement feed with different identifiers can
+create false gaps. A missing record alone cannot establish cancellation.
+
 ## Convert raw CLEVER exports
 
 In `input_paths.txt`, set `clever_folder` to the folder containing Event Runtime Analysis and optional Stop Visit Events CSVs. Leave `stop_visits` and `trips_performed` blank. Add the new keys manually to existing settings files if needed. Relative paths start at the settings folder.

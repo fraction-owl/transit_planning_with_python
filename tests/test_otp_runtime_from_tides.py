@@ -1351,3 +1351,46 @@ def test_other_routes_cannot_flag_or_drop_a_date(tmp_path: Path) -> None:
     dates = pd.read_csv(noisy / "date_classification.csv", dtype=str).set_index("service_date")
     assert (dates.loc[["2026-01-05", "2026-02-02"], "excluded"] == "False").all()
     assert any(p.parts[0] == "otp" for p in map(Path, tables(noisy)))
+
+
+def test_monthly_stop_detail_preserves_untimed_and_opposite_directions() -> None:
+    visits = pd.DataFrame(
+        {
+            "service_date": pd.to_datetime(["2026-01-05"] * 4),
+            "route_id": ["01"] * 4,
+            "stop_id": ["A"] * 4,
+            "direction_id": ["0", "0", "1", "1"],
+            "trip_id_performed": ["a", "b", "c", "d"],
+            "schedule_departure_time": ["2026-01-05T08:00:00"] * 4,
+            "actual_departure_time": ["2026-01-05T08:05:00", "2026-01-05T08:06:00", "", ""],
+            "timepoint": [True, True, True, False],
+        }
+    )
+    visits = target.add_parsed_timestamps(visits)
+    scored, _ = target.score_otp(visits, timepoints_only=True)
+    trips = visits[target.TRIP_KEY].assign(_start_min=[420, 435, 1470, 450])
+    tables = target.monthly_stop_reports(visits, scored, trips, True)
+    pooled = tables["direction_stop"].set_index("direction_id")
+    assert pooled.loc["0", "otp_pct"] == 50
+    assert pooled.loc["1", "missing_actual"] == 1
+    assert pooled.loc["1", "coverage_pct"] == 0
+    assert pd.isna(pooled.loc["1", "otp_pct"])
+    assert set(tables["direction_stop_start"].scheduled_start) == {"07:00", "07:15", "24:30"}
+
+
+def test_monthly_stop_detail_export(tmp_path: Path) -> None:
+    target.run(
+        _settings(
+            tmp_path,
+            measures=["otp"],
+            levels=["route_stop", "route"],
+            time_cuts=["month"],
+            export_monthly_reports=True,
+            export_charts=False,
+            export_stop_flags=False,
+        )
+    )
+    a = pd.read_csv(tmp_path / MONTHLY_DIR / "otp_monthly_direction_stop.csv")
+    b = pd.read_csv(tmp_path / MONTHLY_DIR / "otp_monthly_direction_stop_start.csv")
+    assert a.evaluated.sum() == b.evaluated.sum() > 0
+    assert (a.evaluated == a.on_time + a.early + a.late).all()
