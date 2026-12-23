@@ -18,17 +18,20 @@ Start with the short list of filenames, disagreements and next steps in Jupyter
 or the console. The full list is in report["disagreements"]. No downloads,
 extractions, changes to source files or automatic exports occur.
 
-Typical usage
--------------
-Set FOLDER in CONFIGURATION and run in a notebook, or use --folder PATH
-with optional --agency NAME and --expected-periods FILE. Repeat --agency
-for each member of a single regional feed, or --change-date for each date.
-For large folders set the agency names first to skip unrelated timetables.
-Set EXPECTED_PERIODS_FILE to a .txt or .csv path, or leave it empty.
-After a run, check_service_changes(report, expected_periods="dates.txt")
-rechecks dates without scanning feeds again. To save new HTML and CSV reports
-outside the inputs, call export_reports(report, Path.home() / "GTFS_audits")
-or use --export DIR. Use --details for the full console evidence.
+Running in Jupyter or ArcGIS Pro
+--------------------------------
+Open gtfs_archive_audit.ipynb beside this file, or paste this entire script
+into one notebook cell. For the pasted script, edit FOLDER in CONFIGURATION
+and run the cell. For a mixed archive, set AGENCY_NAMES to the complete list
+for one system. Leave the date inputs empty if effective dates are unknown.
+
+Expand the inline tables or run these in separate cells after the audit:
+    report["disagreements"]
+    check_service_changes(report, dates=["2024-06-15"])
+
+The second cell checks a new date without rescanning or changing the report.
+To save the original review, choose a directory outside the feed folder:
+    export_reports(report, Path.home() / "GTFS_audits")
 
 Limitations
 -----------
@@ -1523,7 +1526,12 @@ def _print_checks(report: Report, details: bool) -> None:
     for row in rows if details else rows[:_PREVIEW]:
         _log(_review_line(row))
     if not details and len(rows) > _PREVIEW:
-        _log(f"{len(rows) - _PREVIEW} more checks. Use --details or --export DIR.")
+        hint = (
+            'See report["disagreements"].'
+            if "ipykernel" in sys.modules
+            else "Use --details or --export DIR."
+        )
+        _log(f"{len(rows) - _PREVIEW} more checks. {hint}")
     if details:
         _print_details(report)
 
@@ -2134,7 +2142,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(message)s")
     args = build_arg_parser().parse_args(notebook_safe_argv(argv))
     if not args.folder:
-        LOG.error("Set FOLDER in CONFIGURATION or pass --folder.")
+        LOG.error("Set FOLDER in CONFIGURATION to the folder containing your GTFS feeds.")
         return 2
     try:
         report = audit_gtfs(
