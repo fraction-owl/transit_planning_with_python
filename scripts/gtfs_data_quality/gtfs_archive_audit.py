@@ -14,7 +14,8 @@ Outputs
 -------
 A read-only review of duplicates, small revisions, scheduled service days,
 possible release handoffs, gaps, conflicts and independent date evidence.
-Jupyter displays an inline report. The command line uses logging. No downloads,
+Start with the short list of filenames, disagreements and next steps in Jupyter
+or the console. The full list is in report["disagreements"]. No downloads,
 extractions, changes to source files or automatic exports occur.
 
 Typical usage
@@ -26,7 +27,8 @@ For large folders set the agency names first to skip unrelated timetables.
 Set EXPECTED_PERIODS_FILE to a .txt or .csv path, or leave it empty.
 After a run, check_service_changes(report, expected_periods="dates.txt")
 rechecks dates without scanning feeds again. To save new HTML and CSV reports
-outside the inputs, call export_reports(report, Path.home() / "GTFS_audits").
+outside the inputs, call export_reports(report, Path.home() / "GTFS_audits")
+or use --export DIR. Use --details for the full console evidence.
 
 Limitations
 -----------
@@ -131,6 +133,7 @@ class _Feed:
         self.meta: dict = dict()
         self.issues: list = list()
         self.notes: list = list()
+        self.date_checks: list[tuple[str, str]] = []
         self.routes: set = set()
         self.descriptions: dict[str, str] = dict()
         self.daily: dict = dict()
@@ -226,6 +229,7 @@ def _service_days(rows: Callable, used: set[str], feed: _Feed) -> dict[date, tup
     """Expand weekly service, then apply additions and removals for referenced services."""
     active = defaultdict(set)
     defined, ignored, changes = set(), set(), {}
+    bounds = []
     for r in rows("calendar.txt", ["service_id", "start_date", "end_date"] + _WEEK):
         sid = r["service_id"]
         if sid not in used:
@@ -237,6 +241,7 @@ def _service_days(rows: Callable, used: set[str], feed: _Feed) -> dict[date, tup
         a, b = _day(r["start_date"]), _day(r["end_date"])
         if a > b or (b - a).days > 36525:
             raise ValueError(f"Check calendar bounds for service {sid}")
+        bounds.append((a, b))
         if any(r[w] not in ("0", "1") for w in _WEEK):
             raise ValueError(f"Invalid weekday flags for service {sid}")
         for d in _dates(a, b):
@@ -266,6 +271,36 @@ def _service_days(rows: Callable, used: set[str], feed: _Feed) -> dict[date, tup
         feed.notes.append(f"{len(inactive)} trip service IDs never run")
     if ignored:
         feed.notes.append(f"Ignored {len(ignored)} unused calendar IDs")
+    # Check the two sources independently. Even a single leftover addition can
+    # reactivate an old feed long after its weekly service has ended.
+    for field, limit, index, extreme in (("start", feed.start, 0, min), ("end", feed.end, 1, max)):
+        if not limit:
+            continue
+        edge = extreme((pair[index] for pair in bounds), default=limit)
+        if extreme(edge, limit) != limit:
+            feed.date_checks.append(
+                (
+                    f"feed_info.txt gives {limit} as the {field} date. "
+                    f"calendar.txt reaches {edge}.",
+                    f"Check {field}_date in calendar.txt against "
+                    f"feed_{field}_date in feed_info.txt.",
+                )
+            )
+        outside = sorted(
+            (d, sid, kind) for (sid, d), kind in changes.items() if extreme(d, limit) != limit
+        )
+        if outside:
+            d, sid, kind = outside[0]
+            action = "adds" if kind == "1" else "removes"
+            noun = "exception" if len(outside) == 1 else "exceptions"
+            side = "before" if field == "start" else "after"
+            feed.date_checks.append(
+                (
+                    f"calendar_dates.txt has {len(outside)} {noun} {side} the declared "
+                    f"{field} date of {limit}. The first {action} service {sid} on {d}.",
+                    "Check both additions and removals against the dates in feed_info.txt.",
+                )
+            )
     if (feed.start and first < feed.start) or (feed.end and last > feed.end):
         feed.notes.append("Scheduled trips extend outside the declared dates")
     elif (feed.start and first != feed.start) or (feed.end and last != feed.end):
@@ -933,12 +968,12 @@ def _changes(report: Report, entries: dict[date, dict[str, str]], tolerance: int
     result = []
     for change, details in entries.items():
         future = change > cutoff
-        exact, near, flagged, versions = [], [], [], []
+        exact, near, flagged, versions, candidates = [], [], [], [], []
         for feed in usable:
             first = _iso(feed["FirstService"])
             if (first > cutoff) != future:
                 continue
-            label = feed["ID"]
+            label = f"{feed['File']} · {feed['ID']}"
             if feed.get("Version"):
                 label += " (" + feed["Version"] + ")"
             if details.get("feed_version") == feed.get("Version") and feed.get("Version"):
@@ -956,6 +991,8 @@ def _changes(report: Report, entries: dict[date, dict[str, str]], tolerance: int
                     offsets.append((shift, name))
             if not offsets:
                 continue
+            if feed["Status"] != "Review":
+                candidates.append(feed["ID"])
             evidence = ", ".join(f"{name} {delta:+d}d" for delta, name in offsets)
             if feed["Status"] == "Review":
                 bucket = flagged
@@ -985,6 +1022,7 @@ def _changes(report: Report, entries: dict[date, dict[str, str]], tolerance: int
                 Date=str(change),
                 Scope="Future" if future else "History",
                 Assessment=finding,
+                CandidateIDs=", ".join(candidates),
                 ExactStarts=" | ".join(exact),
                 NearbyStarts=" | ".join(near),
                 ReviewOnly=" | ".join(flagged),
@@ -995,6 +1033,228 @@ def _changes(report: Report, entries: dict[date, dict[str, str]], tolerance: int
             )
         )
     return result
+
+
+# File-level review
+def _location(source: str, root: Path) -> str:
+    """Keep the path relative to the scan, including any directory inside a ZIP."""
+    path, marker, member = source.partition("!/")
+    file = Path(path)
+    try:
+        label = str(file.relative_to(root)) if file != root else file.name
+    except ValueError:
+        label = path
+    return label + marker + member
+
+
+def _finding(
+    check: str,
+    evidence: str,
+    step: str,
+    a: Optional[Row] = None,
+    b: Optional[Row] = None,
+    *,
+    first: str = "",
+    last: str = "",
+    days: Union[int, str] = "",
+) -> Row:
+    a, b = a or {}, b or {}
+    return dict(
+        Check=check,
+        File=a.get("File", ""),
+        OtherFile=b.get("File", ""),
+        Evidence=evidence,
+        NextStep=step,
+        FirstDate=first,
+        LastDate=last,
+        Days=days,
+        Source=a.get("Source", ""),
+        OtherSource=b.get("Source", ""),
+        ID=a.get("ID", ""),
+        OtherID=b.get("ID", ""),
+    )
+
+
+def _route_example(a: _Feed, b: _Feed, first: date) -> str:
+    """Highlight the largest route count change, or a changed trip with equal counts."""
+    x, y = a.profiles[a.daily[first]], b.profiles[b.daily[first]]
+    left, right = Counter(), Counter()
+    changed = set()
+    for (route, signature), n in x.items():
+        left[route] += n
+        if y[route, signature] != n:
+            changed.add(route)
+    for (route, signature), n in y.items():
+        right[route] += n
+        if (route, signature) not in x:
+            changed.add(route)
+    route = min(changed, key=lambda r: (-abs(left[r] - right[r]), r))
+    name = b.descriptions.get(route) or a.descriptions.get(route)
+    label = f"Route {route} ({name})" if name else f"Route {route}"
+    if left[route] == right[route]:
+        return f"{label} has different trip details despite equal counts."
+    return f"{label} has {left[route]} trips in the first file and {right[route]} in the second."
+
+
+def _schedule_checks(report: Report, feeds: list[_Feed], index: dict[str, Row]) -> list[Row]:
+    """Count only unresolved historical conflicts, applying the same limits as the timeline."""
+    active = defaultdict(set)
+    for row in report["daily"]:
+        if row["Scope"] == "History" and row["Result"] == "Conflict":
+            for key in row["Candidates"].split(", "):
+                active[key].add(_iso(row["Date"]))
+    handoffs = {r["ID"]: r for r in report["handoffs"]}
+    result = []
+    for a, b in itertools.combinations((f for f in feeds if f.key in active), 2):
+        dates = sorted(d for d in active[a.key] & active[b.key] if a.daily[d] != b.daily[d])
+        if not dates:
+            continue
+        first, last = dates[0], dates[-1]
+        summary = (
+            f"Schedules differ on {first}."
+            if first == last
+            else f"Schedules differ on {len(dates):,} days from {first} to {last}. "
+            "On the first of those days,"
+        )
+        h = handoffs[a.key]
+        if h["FirstScheduled"] == handoffs[b.key]["FirstScheduled"]:
+            step = "Same start. Check which version covers the full network."
+        elif h["NextIDs"] == b.key and h["ProposedEnd"]:
+            step = f"Verify the second start before ending the first feed on {h['ProposedEnd']}."
+        else:
+            step = "Check the service notice and compare the first differing trips."
+        result.append(
+            _finding(
+                "Schedule conflict",
+                f"{summary} {_route_example(a, b, first)}",
+                step,
+                index[a.key],
+                index[b.key],
+                first=str(first),
+                last=str(last),
+                days=len(dates),
+            )
+        )
+    return result
+
+
+def _coverage_checks(report: Report, index: dict[str, Row]) -> list[Row]:
+    """Group recurring uncovered days between the same neighbors into one check."""
+    groups = defaultdict(list)
+    previous = ""
+    missing = []
+    for row in report["daily"]:
+        if row["Scope"] != "History":
+            break
+        if not row["Candidates"]:
+            if row["Result"] == "Gap":
+                missing.append(row["Date"])
+            continue
+        current = row["Candidates"]
+        if previous and missing:
+            groups[previous, current].extend(missing)
+        previous, missing = current, []
+    result = []
+    for (left, right), dates in groups.items():
+        a = index[left.split(", ")[0]]
+        b = index[right.split(", ")[0]]
+        result.append(
+            _finding(
+                "Coverage gap",
+                f"No candidate on {dates[0]}."
+                if len(dates) == 1
+                else f"No candidate on {len(dates):,} days from {dates[0]} to {dates[-1]}.",
+                "Check the surrounding calendars. Some days may have no scheduled service.",
+                a,
+                b if b != a else None,
+                first=dates[0],
+                last=dates[-1],
+                days=len(dates),
+            )
+        )
+    return result
+
+
+def _disagreements(report: Report, feeds: list[_Feed], aliases: dict) -> list[Row]:
+    """Put concrete input problems ahead of decisions that require external evidence."""
+    root = Path(report["folder"])
+    index = {r["ID"]: r for r in report["inventory"]}
+    sources = {r["Source"]: r for r in report["inventory"]}
+    checks = []
+    for issue in report["issues"]:
+        path = issue["Source"]
+        checks.append(
+            _finding(
+                "Read issue",
+                issue["Reason"],
+                "Check the file or access permissions and rerun.",
+                sources.get(path) or dict(File=_location(path, root), Source=path),
+            )
+        )
+    if report["selection_issue"]:
+        return checks
+    packaging = []
+    for f in feeds:
+        if not f.daily or f.status == "Excluded":
+            continue
+        for evidence, step in f.date_checks:
+            checks.append(_finding("Date mismatch", evidence, step, index[f.key]))
+        for path in aliases[f.key]:
+            if "!/" in path:
+                packaging.append(
+                    _finding(
+                        "ZIP structure",
+                        "The GTFS tables are inside a subfolder.",
+                        "Put the table files at the ZIP root for import.",
+                        dict(File=_location(path, root), Source=path, ID=f.key),
+                    )
+                )
+        if f.status == "Review":
+            checks.append(
+                _finding(
+                    "Review feed",
+                    " · ".join(f.issues),
+                    "Verify the operator and network coverage before including this feed.",
+                    index[f.key],
+                )
+            )
+    live = {row["Date"]: row["Candidates"] for row in report["daily"]}
+    for change in report["service_changes"]:
+        kind = change["Assessment"]
+        if kind not in ("Nearby only", "Competing starts", "No matching start"):
+            continue
+        when = change["Date"]
+        matches = [index[key] for key in change["CandidateIDs"].split(", ") if key]
+        if not matches:
+            covering = [index[key] for key in live.get(when, "").split(", ") if key]
+            if any(row["WindowFrom"] == when for row in covering):
+                continue
+            checks.append(
+                _finding(
+                    "Service change",
+                    f"No matching feed start for {when}.",
+                    "Check whether an existing timetable already includes this change.",
+                    *covering[:2],
+                    first=when,
+                )
+            )
+        for row in matches:
+            if row["WindowFrom"] == when:
+                continue
+            checks.append(
+                _finding(
+                    "Service change",
+                    f"Known change on {when}. First scheduled day {row['FirstService']}."
+                    + (" Several files start near this date." if len(matches) > 1 else ""),
+                    "Verify the effective date against a notice and the first affected trips.",
+                    row,
+                    first=when,
+                )
+            )
+    checks.extend(_schedule_checks(report, feeds, index))
+    checks.extend(_coverage_checks(report, index))
+    checks.extend(packaging)
+    return checks
 
 
 def check_service_changes(
@@ -1154,7 +1414,7 @@ def audit_gtfs(
                 dict(
                     ID=f.key,
                     Status=f.status,
-                    File=Path(f.source).name,
+                    File=_location(f.source, root),
                     Copies=len(aliases[f.key]),
                     **f.meta,
                     FilenameDates=hints,
@@ -1165,10 +1425,16 @@ def audit_gtfs(
                     SHA256=f.digest,
                 )
             )
+        names = {r["ID"]: r["File"] for r in inventory}
+        for row in handoffs:
+            row["File"] = names[row["ID"]]
+            row["NextFiles"] = " | ".join(names[k] for k in row["NextIDs"].split(", ") if k)
         comparable = [f for f in feeds if f.daily]
         for a, b in itertools.combinations(comparable, 2):
             current.update(file="Comparing GTFS schedules", table=f"{a.key} and {b.key}")
-            comparisons.append(_compare(a, b, near_match, as_of))
+            pair = _compare(a, b, near_match, as_of)
+            pair.update(FileA=names[a.key], FileB=names[b.key])
+            comparisons.append(pair)
         comparisons.sort(
             key=lambda r: (
                 r["Comparison"] in ("Different schedules", "Separate dates"),
@@ -1216,6 +1482,7 @@ def audit_gtfs(
                 )
         else:
             row["KnownChange"] = ""
+    report["disagreements"] = _disagreements(report, feeds, aliases)
     if verbose:
         print_summary(report)
     return report
@@ -1243,7 +1510,22 @@ def print_summary(report: Report) -> None:
         )
     else:
         _log("No historical candidate days. Check the agency names, flags and read errors.")
-    _log("No files written. Check handoffs, timeline and inventory in the report.")
+    _log(f"{len(report['disagreements'])} checks to review. Source files unchanged.")
+
+
+def _review_line(row: Row) -> str:
+    names = " vs ".join(filter(None, (row["File"], row["OtherFile"])))
+    return " | ".join(filter(None, (row["Check"], names, row["Evidence"], row["NextStep"])))
+
+
+def _print_checks(report: Report, details: bool) -> None:
+    rows = report["disagreements"]
+    for row in rows if details else rows[:_PREVIEW]:
+        _log(_review_line(row))
+    if not details and len(rows) > _PREVIEW:
+        _log(f"{len(rows) - _PREVIEW} more checks. Use --details or --export DIR.")
+    if details:
+        _print_details(report)
 
 
 def _print_details(report: Report) -> None:
@@ -1279,7 +1561,7 @@ def _print_details(report: Report) -> None:
     for r in report["handoffs"]:
         _log(
             r["ID"],
-            r["Version"],
+            r["File"],
             r["FirstScheduled"],
             "| proposed end",
             r["ProposedEnd"] or "–",
@@ -1316,6 +1598,7 @@ def _print_details(report: Report) -> None:
 
 
 # Report view
+_PREVIEW = 5
 _STYLE = """
 .fxa {font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#192f38;
       background:#fff;max-width:1260px;margin:auto;padding:20px;box-sizing:border-box}
@@ -1359,6 +1642,14 @@ _STYLE = """
 .fxa .track i {position:absolute;border-right:2px solid #142d37;height:22px;top:-3px}
 .fxa .track em {position:absolute;background:#fff8;top:0;bottom:0;right:0}
 .fxa li {margin:6px 0}
+.fxa .checkrow {display:grid;grid-template-columns:minmax(0,35%) minmax(0,1fr);
+    gap:8px 20px;padding:14px 0;border-top:1px solid #d8e4e5;overflow-wrap:anywhere}
+.fxa .checkrow b {display:block;color:#163e4d;font-size:14px;line-height:1.4}
+.fxa .checkrow .tag {margin-bottom:6px;font-size:12px}
+.fxa .checkrow .step {margin:4px 0 0;color:#08645b;font-weight:550}
+.fxa .checkrow p {margin:0}
+.fxa .ok {padding:12px 0;color:#116852}
+@media (max-width:720px) {.fxa .checkrow {grid-template-columns:1fr}}
 """
 
 
@@ -1404,6 +1695,9 @@ def _table(rows: list[Row], columns: dict[str, str]) -> str:
                 "Source",
                 "Reason",
                 "File",
+                "FileA",
+                "FileB",
+                "NextFiles",
                 "Notes",
                 "Copy",
                 "First",
@@ -1458,6 +1752,25 @@ def _chart(report: Report) -> str:
     )
 
 
+def _check_rows(rows: list[Row]) -> str:
+    parts = []
+    for row in rows:
+        names = ""
+        for name in (row["File"], row["OtherFile"]):
+            if name:
+                path, _, member = name.partition("!/")
+                names += f'<b title="{_esc(name)}">{_esc(path)}</b>'
+                if member and row["Check"] == "ZIP structure":
+                    names += f"<small>Inside {_esc(member)}</small>"
+        parts.append(
+            '<div class="checkrow"><div>'
+            f'<span class="tag check">{_esc(row["Check"])}</span>{names}</div>'
+            f"<div><p>{_esc(row['Evidence'])}</p>"
+            f'<p class="step">{_esc(row["NextStep"])}</p></div></div>'
+        )
+    return "".join(parts)
+
+
 def render_report(report: Report) -> str:
     """Produce a self-contained HTML fragment for Jupyter or a local browser."""
     inv = report["inventory"]
@@ -1473,21 +1786,23 @@ def render_report(report: Report) -> str:
         for r in pairs
         if r["Comparison"] not in ("Different schedules", "Separate dates", "Similar stop patterns")
     ]
+    checks = report["disagreements"]
     stats = [
+        (len(checks), "checks to review"),
         (report["examined"], "feeds checked"),
         (len(report["duplicates"]), "exact copies"),
-        (len(report["handoffs"]), "historical candidates"),
         (len(conflicts), "days with differing schedules"),
         (len(gaps), "days without a candidate"),
     ]
     handoff_cols = dict(
+        File="File",
         Version="Version",
         ID="Content ID",
         FirstScheduled="First day",
         ProposedEnd="Suggested end",
         ManualEnd="Manual end",
         NextStart="Next start",
-        Successors="Next version",
+        NextFiles="Next files",
         KnownChange="Nearby change dates",
         Assessment="What to verify",
     )
@@ -1503,8 +1818,8 @@ def render_report(report: Report) -> str:
         OutsideDeclaration="Outside declaration",
     )
     pair_cols = dict(
-        A="ID A",
-        B="ID B",
+        FileA="First file",
+        FileB="Second file",
         Comparison="Comparison",
         SharedDays="Shared days",
         SharedTripPct="Trips matched %",
@@ -1516,8 +1831,11 @@ def render_report(report: Report) -> str:
         RouteDetails="Route names",
         OnlyDaysA="Days only A",
         OnlyDaysB="Days only B",
+        A="ID A",
+        B="ID B",
     )
     inventory_cols = dict(
+        File="File",
         ID="Content ID",
         Version="Version",
         Status="Assessment",
@@ -1526,7 +1844,6 @@ def render_report(report: Report) -> str:
         LastService="Calendar horizon",
         FutureDays="Future days",
         Routes="Routes",
-        File="File",
         Notes="Checks",
         Agencies="Agency",
         Publisher="Publisher",
@@ -1546,27 +1863,41 @@ def render_report(report: Report) -> str:
     ]
     sections.extend(f"<div><b>{value:,}</b>{label}</div>" for value, label in stats)
     sections.append("</div></div>")
-    if covered:
-        summary = (
-            f"{len(covered):,} candidate days from {covered[0]['Date']} to {covered[-1]['Date']}. "
-        )
-        if conflicts:
-            summary += f"Check {conflicts[0]['Date']} for the first conflict."
-        elif gaps:
-            summary += f"Investigate the first uncovered date, {gaps[0]['Date']}."
-        else:
-            summary += "Confirm the service change dates before accepting this sequence."
-    else:
-        summary = "No historical candidates. Check the inventory and read issues."
-    if report["issues"]:
-        summary += f" There are {len(report['issues'])} read or parsing issues."
-    sections.append(f'<div class="warn">{summary}</div>')
-    if report.get("selection_issue"):
+    if report["selection_issue"]:
         sections.append(f'<div class="warn">{_esc(report["selection_issue"])}</div>')
+    elif not covered:
+        sections.append(
+            '<div class="warn">No historical candidate days. Check the inventory, '
+            "agency selection and cutoff.</div>"
+        )
+    if checks:
+        sections.append("<h2>What needs attention</h2>")
+        sections.append(_check_rows(checks[:_PREVIEW]))
+        if len(checks) > _PREVIEW:
+            sections.append(
+                f"<details><summary>Show {len(checks) - _PREVIEW} more checks</summary>"
+                f"{_check_rows(checks[_PREVIEW:])}</details>"
+            )
+    elif covered:
+        sections.append(
+            '<p class="ok">No file or schedule disagreements flagged. '
+            "Confirm the service periods against your records.</p>"
+        )
+    if covered:
+        sections.append(
+            f'<p class="note">{len(covered):,} days with candidates from {covered[0]["Date"]} '
+            f"through {covered[-1]['Date']}. Source files unchanged.</p>"
+        )
+    sections.append("<h2>Supporting evidence</h2>")
+    sections.append(
+        f"<details><summary>Feed inventory ({len(inv)})</summary>"
+        + _table(inv, inventory_cols)
+        + "</details>"
+    )
     if report.get("service_changes"):
         sections.extend(
             [
-                "<h2>Known service changes</h2>",
+                "<details><summary>Known service changes</summary>",
                 f'<p class="note">Compare each date with raw first trips and declared starts '
                 f"within ±{report['tolerance_days']} days. Negative offsets indicate early starts. "
                 "Each ID counts once. Dates are clues only. An earlier feed may already "
@@ -1584,31 +1915,28 @@ def render_report(report: Report) -> str:
                         VersionMatches="Version matches",
                     ),
                 ),
+                "</details>",
             ]
         )
     sections.extend(
         [
-            "<h2>Possible release handoffs</h2>",
+            "<details><summary>Possible release handoffs</summary>",
             '<p class="note">Calendar ends may be padded while the next change is unknown. '
             "A suggested end is the day before a plausible successor starts. Verify it before "
             "entering a manual limit. The latest version has no inferred retirement date.</p>",
             _table(report["handoffs"], handoff_cols),
+            "</details><details><summary>Timeline and coverage</summary>",
             _chart(report),
-            "<h2>Historical schedule evidence</h2>",
             '<p class="note">Conflicting feeds differ on at least one '
             "shared day. Old schedules can overlap new ones. Verify which timetable ran. "
             "A gap may be a no-service day.</p>",
             _table(timeline, period_cols),
-            "<h2>Feed inventory</h2>",
-            '<p class="note">The calendar horizon includes padded days with trips. '
-            "Through cutoff stops at the last trip day by the audit date. Neither establishes "
-            "a retirement date. Scroll across for declared dates and filename clues.</p>",
-            _table(inv, inventory_cols),
-            "<h2>Possible revisions and close matches</h2>",
+            "</details><details><summary>Possible revisions and close matches</summary>",
             '<p class="note">Scores use shared days through the cutoff, including '
             "flagged feeds, before manual limits. Future overlap is counted separately. "
             "The changed table list compares the entire files.</p>",
             _table(near, pair_cols),
+            "</details>",
         ]
     )
     for label, rows, columns in [
@@ -1629,13 +1957,13 @@ def render_report(report: Report) -> str:
         sections.append(
             f"<details><summary>{label} ({len(rows)})</summary>{_table(rows, columns)}</details>"
         )
-    sections.append(f"""<h2>How to resolve the sequence</h2><ol>
+    sections.append(f"""<details><summary>How to resolve the sequence</summary><ol>
     <li>Check agency, publisher, version and route count. Confirm that a candidate represents
     the full network. Check project exports against a dated release before including them.</li>
     <li>Look for release files, archived schedules or a service-change notice for each conflict.
     A calendar end date can be a planning horizon. An update may replace it earlier.</li>
     <li>Use DECISIONS to exclude an ID or specify an inclusive window supported by evidence.
-    Rerun until every period has a verified feed or a documented gap.</li></ol>
+    Rerun until every period has a verified feed or a documented gap.</li></ol></details>
     <details><summary>Reading the comparisons</summary>
     <p>Exact copies share the uncompressed bytes and lowercase names of all .txt and .geojson
     files in the feed directory. The secondary CSV check ignores column and row order,
@@ -1669,9 +1997,9 @@ def export_reports(report: Report, parent: Union[str, Path]) -> Path:
         )
         stream.write(render_report(report))
     for name, rows in report.items():
-        if not isinstance(rows, list) or not rows:
+        if not isinstance(rows, list) or (not rows and name != "disagreements"):
             continue
-        fields = list(dict.fromkeys(k for row in rows for k in row))
+        fields = list(dict.fromkeys(k for row in rows for k in row)) or list(_finding("", "", ""))
         with (out / (name + ".csv")).open("x", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
@@ -1708,7 +2036,9 @@ def export_reports(report: Report, parent: Union[str, Path]) -> Path:
     )
     (out / "audit_runlog.txt").write_text(
         f"{datetime.now().astimezone().isoformat()}\n{source or 'Jupyter'}\n{settings}\n"
-        + json.dumps(run, indent=2),
+        + json.dumps(run, indent=2)
+        + f"\n\nChecks to review ({len(report['disagreements'])})\n"
+        + "\n".join(_review_line(r) for r in report["disagreements"]),
         encoding="utf-8",
     )
     return out
@@ -1748,6 +2078,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Read-only GTFS archive audit",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
+    parser.add_argument("--details", action="store_true", help="Log the full evidence")
+    parser.add_argument("--export", metavar="DIR", help="Save reports outside the input tree")
     parser.add_argument("--folder", default=FOLDER, help="Root folder of GTFS feeds")
     parser.add_argument(
         "--agency", nargs="+", action="extend", help="Full name of each agency in this system"
@@ -1824,18 +2156,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             try:
                 notebook = import_module("IPython.display")
             except ImportError:
-                _print_details(report)
+                _print_checks(report, args.details)
             else:
                 notebook.display(notebook.HTML(render_report(report)))
         else:
-            _print_details(report)
+            _print_checks(report, args.details)
+        if args.export:
+            _log("Reports saved in", export_reports(report, args.export))
         if report["selection_issue"]:
             LOG.error("%s", report["selection_issue"])
             return 2
         if not any(row.get("DayPatterns") for row in report["inventory"]):
             LOG.error("No usable timetables. Check agency selection, directory and read issues.")
             return 1
-        LOG.info("Read-only review complete.")
+        LOG.info("Review complete. Source files unchanged.")
         return 0
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         LOG.error("Check the configuration. %s", exc)

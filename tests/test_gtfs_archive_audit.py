@@ -389,7 +389,7 @@ class ArchiveTests(unittest.TestCase):
         result = self.run_audit(expected_periods=txt)
         self.assertEqual(result["inventory"][0]["SHA256"], original)
         with self.assertLogs("gtfs_archive_audit", level="INFO") as logs:
-            code = main(["--folder", str(self.root), "--expected-periods", str(txt)])
+            code = main(["--folder", str(self.root), "--expected-periods", str(txt), "--details"])
         self.assertEqual(code, 0)
         self.assertIn("2024-01-02 Exact start", "\n".join(logs.output))
         self.assertEqual(before, snapshot(self.root))
@@ -450,6 +450,124 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(r["service_changes"][0]["Assessment"], "Review only")
         before = self.run_audit(as_of="2024-01-01", known_service_change_dates=["2024-01-01"])
         self.assertFalse(before["service_changes"][0]["ReviewOnly"])
+
+    def test_calendar_overrun_and_leftover_exceptions(self) -> None:
+        a = sample()
+        a["calendar.txt"] = a["calendar.txt"].replace("20240114", "20250114")
+        a["calendar_dates.txt"] += "D,20240118,1\nD,20240122,2\n"
+        write_zip(self.root / "update.zip", a)
+        r = self.run_audit()
+        rows = r["disagreements"]
+        self.assertEqual([row["Check"] for row in rows], ["Date mismatch"] * 2 + ["Coverage gap"])
+        self.assertEqual(rows[0]["File"], "update.zip")
+        self.assertIn("calendar.txt reaches 2025-01-14", rows[0]["Evidence"])
+        self.assertIn("feed_end_date", rows[0]["NextStep"])
+        self.assertIn("2 exceptions after", rows[1]["Evidence"])
+        self.assertIn("2024-01-18", rows[1]["Evidence"])
+        self.assertNotIn("2030", str(rows))  # Ignore the unused weekly service.
+
+    def test_schedule_checks_use_effective_dates_and_source_names(self) -> None:
+        for name, n in (("A", 1), ("B", 3)):
+            folder = self.root / name
+            folder.mkdir()
+            write_zip(folder / "feed.zip", sample(n))
+        r = self.run_audit()
+        row = r["disagreements"][0]
+        self.assertEqual(row["Check"], "Schedule conflict")
+        self.assertEqual({row["File"], row["OtherFile"]}, {str(Path(x) / "feed.zip") for x in "AB"})
+        self.assertIn("Route 101", row["Evidence"])
+        self.assertEqual(
+            (row["FirstDate"], row["LastDate"], row["Days"]), ("2024-01-02", "2024-01-10", 8)
+        )
+        a, b = row["ID"], row["OtherID"]
+        narrowed = self.run_audit(decisions={a: ("2024-01-08", None)})
+        self.assertEqual(narrowed["disagreements"][0]["Days"], 3)
+        self.assertEqual(narrowed["comparisons"][0]["ConflictDays"], 8)
+        for options in ({b: None}, {a: (None, "2024-01-05"), b: ("2024-01-06", None)}):
+            r = self.run_audit(decisions=options)
+            self.assertNotIn("Schedule conflict", [item["Check"] for item in r["disagreements"]])
+
+    def test_equal_counts_and_three_way_conflict(self) -> None:
+        a = sample()
+        b = dict(a)
+        b["feed_info.txt"] = a["feed_info.txt"].replace("V1", "V2")
+        self.pair(a, b)
+        b["stop_times.txt"] = a["stop_times.txt"].replace("25:05", "25:06")
+        write_zip(self.root / "new.zip", b)
+        checks = self.run_audit()["disagreements"]
+        conflicts = [r for r in checks if r["Check"] == "Schedule conflict"]
+        self.assertEqual(len(conflicts), 2)
+        for row in conflicts:
+            self.assertIn("new.zip", [row["File"], row["OtherFile"]])
+            self.assertIn("equal counts", row["Evidence"])
+
+    def test_clean_summary_and_empty_disagreements_export(self) -> None:
+        a = sample()
+        a["calendar_dates.txt"] += "D,20240107,1\n"
+        write_zip(self.root / "clean.zip", a)
+        write_zip(self.root / "copy.zip", a)
+        r = self.run_audit()
+        self.assertFalse(r["disagreements"])
+        view = render_report(r)
+        self.assertIn("No file or schedule disagreements", view)
+        self.assertIn("<details><summary>Feed inventory", view)
+        self.assertIn("Exact copies (1)", view)
+        out = export_reports(r, self.root.parent / "out")
+        with (out / "disagreements.csv").open(encoding="utf-8-sig") as f:
+            rows = csv.DictReader(f)
+            self.assertIn("File", rows.fieldnames or [])
+            self.assertEqual(list(rows), [])
+
+    def test_nested_copy_escaped_paths_and_date_clues(self) -> None:
+        write_zip(self.root / "a.zip", sample())
+        write_zip(self.root / "b.zip", sample(), "inner/<bad>/")
+        r = self.run_audit(known_service_change_dates=["2024-01-03"])
+        dates, gap, wrapped = r["disagreements"]
+        self.assertEqual((dates["Check"], dates["File"]), ("Service change", "a.zip"))
+        self.assertIn("2024-01-03", dates["Evidence"])
+        self.assertEqual((gap["Check"], gap["FirstDate"]), ("Coverage gap", "2024-01-07"))
+        self.assertEqual(wrapped["File"], "b.zip!/inner/<bad>/")
+        self.assertEqual(wrapped["ID"], dates["ID"])
+        page = render_report(r)
+        self.assertNotIn("<bad>", page)
+        self.assertIn("b.zip!/inner/&lt;bad&gt;/", page)
+
+    def test_no_start_points_to_current_file_without_future_conflicts(self) -> None:
+        a = sample()
+        b = dict(a)
+        b["calendar_dates.txt"] += "E,20240111,1\n"
+        b["trips.txt"] += "extra,R,E,0\n"
+        b["stop_times.txt"] += "extra,S,1,10:00:00,10:00:00\nextra,T,2,11:00:00,11:00:00\n"
+        self.pair(a, b)
+        r = self.run_audit(known_service_change_dates=["2024-01-09"], tolerance_days=0)
+        self.assertFalse(any(row["Check"] == "Schedule conflict" for row in r["disagreements"]))
+        change = next(row for row in r["disagreements"] if row["Check"] == "Service change")
+        self.assertEqual({change["File"], change["OtherFile"]}, {"a.zip", "b.zip"})
+        self.assertIn("2024-01-09", change["Evidence"])
+        self.assertEqual(r["comparisons"][0]["FutureDifferenceDays"], 1)
+
+    def test_compact_cli_and_full_opt_in_log(self) -> None:
+        for i in range(7):
+            (self.root / f"bad{i}.zip").write_bytes(b"invalid")
+        write_zip(self.root / "town.zip", sample())
+        args = ["--folder", str(self.root), "--as-of", "2024-01-10"]
+        before = snapshot(self.root)
+        with self.assertLogs("gtfs_archive_audit", level="INFO") as log:
+            self.assertEqual(main(args), 0)
+        self.assertEqual(sum("Read issue |" in msg for msg in log.output), 5)
+        self.assertTrue(any("more checks" in msg for msg in log.output))
+        self.assertFalse(any("Schedule comparisons" in msg for msg in log.output))
+        self.assertEqual(list(self.root.parent.iterdir()), [self.root])
+        out = self.root.parent / "reports"
+        with self.assertLogs("gtfs_archive_audit", level="INFO") as log:
+            self.assertEqual(main([*args, "--details", "--export", str(out)]), 0)
+        self.assertEqual(sum("Read issue |" in msg for msg in log.output), 7)
+        saved = next(out.iterdir())
+        self.assertIn("bad6.zip", (saved / "audit_runlog.txt").read_text(encoding="utf-8"))
+        self.assertIn("Show 3 more checks", (saved / "index.html").read_text(encoding="utf-8"))
+        with (saved / "disagreements.csv").open(encoding="utf-8-sig") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 8)
+        self.assertEqual(snapshot(self.root), before)
 
     def test_cli(self) -> None:
         self.assertEqual(main([]), 2)
