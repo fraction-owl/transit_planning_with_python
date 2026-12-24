@@ -20,7 +20,6 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-import scripts.ridership_tools.ntd_anchor_builder as anchor
 import scripts.ridership_tools.ntd_monthly_summary as summary
 import scripts.ridership_tools.ntd_monthly_trends_export as trends
 from dev_tools import generate_mock_ntd as gen
@@ -91,11 +90,9 @@ def test_one_workbook_per_month_named_for_its_month() -> None:
     with zipfile.ZipFile(NTD_ZIP) as archive:
         names = archive.namelist()
     assert names == [f"{gen.ZIP_FOLDER}/{gen.workbook_name(y, m)}" for y, m in MONTHS]
-    # ntd_anchor_builder.py and ntd_monthly_trends_export.py read the month from the name.
     for (year, month), member in zip(MONTHS, names):
         expected = f"{calendar.month_abbr[month]}-{year}"
-        assert anchor.parse_filename_period(Path(member).name) == expected
-        assert trends.parse_filename_period(Path(member).name) is not None
+        assert trends.parse_filename_period(Path(member).name) == expected
 
 
 def test_rows_are_labeled_with_their_month(workbooks: dict) -> None:
@@ -111,7 +108,6 @@ def test_routes_are_route_ids_in_that_years_feed(workbooks: dict) -> None:
 
 def test_columns_cover_what_the_ntd_scripts_read(workbooks: dict) -> None:
     needed = {
-        *anchor.REQUIRED_COLS,
         *summary.REQUIRED_NUMERIC_COLS,
         *trends.REQUIRED_COLS,
         "ROUTE_NAME",
@@ -181,25 +177,6 @@ def test_fixture_matches_the_generator_output(workbooks: dict) -> None:
 def test_workbook_bytes_are_reproducible() -> None:
     rows = gen.generate(GTFS_ARCHIVE, (2026, 1), (2026, 1), gen.RANDOM_SEED)[(2026, 1)]
     assert gen.workbook_bytes(rows) == gen.workbook_bytes(rows)
-
-
-def test_anchor_builder_reads_every_month_and_drops_the_outage(
-    ntd_dir: Path, tmp_path: Path
-) -> None:
-    out = tmp_path / "out"
-    args = ["--data-root", str(ntd_dir), "--output-dir", str(out), "--grain", "panel"]
-    assert anchor.main(args) == 0
-    result = pd.read_csv(out / "ntd_anchor.csv", dtype={"route_id": str, "period": str})
-    # Four regular routes every month, plus route 50H in the nine months with holidays,
-    # less route 20 in June 2025: no weekday boardings to model.
-    assert len(result) == 4 * len(MONTHS) + 9 - 1
-    assert result[(result["route_id"] == "DC_R20") & (result["period"] == "2025-06")].empty
-    assert set(result["route_id"]) == {*ALL_REGULAR_ROUTES, "DC_R50H"}
-    for route, first, last in (("DC_R15", "2024-01", "2024-12"), ("DC_R40", "2025-01", "2026-12")):
-        periods = result.loc[result["route_id"] == route, "period"]
-        assert (periods.min(), periods.max()) == (first, last), route
-    assert result["period"].min() == "2024-01"
-    assert result["period"].max() == "2026-12"
 
 
 def test_outage_reports_zero_boardings_on_scheduled_service(workbooks: dict) -> None:
