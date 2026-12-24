@@ -1,0 +1,9 @@
+﻿result,row,stop_key,stop_id,amenity_type,entry,old_status,new_status,notes
+visit,4,1004,S4,,,,,Recheck seating
+unchanged,2,1001,S1,shelter,Y,1,1,Bench removed
+changed,2,1001,S1,seating,N,1,2,Bench removed
+unchanged,2,1001,S1,waste-containers,Y,1,1,Bench removed
+unchanged,2,1001,S1,lighting,Y,1,1,Bench removed
+cleared Y,4,1004,S4,seating,,1,,Recheck seating
+added,5,1010,S10,shelter,nearby,,3,Shelter across the street
+added,5,1010,S10,seating,unknown,,0,Shelter across the street
