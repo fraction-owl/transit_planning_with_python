@@ -17,6 +17,8 @@ Prepare the input folder:
        grand totals and duplicate records. Keep separate schedule rows covering
        different days. The script adds their boardings and days. It rejects
        repeated detail rows and route totals over the month's calendar days.
+       Rows with only one populated cell or a ROUTE_NAME of Total, Subtotal
+       or Grand Total are skipped with a warning. Blank rows are ignored.
 
 It logs warnings for a requested month with no workbook, a missing workbook file, a
 missing or partly blank route-month-service period (its totals understate the month),
@@ -398,8 +400,29 @@ def periods_in_range(
 # =============================================================================
 
 
+def skip_report_rows(df: pd.DataFrame, source: str) -> pd.DataFrame:
+    """Warn and skip one-cell rows and labeled totals before filtering route detail."""
+    present = df.apply(lambda col: col.astype("string").str.contains(r"\S", na=False))
+    populated = present.sum(axis=1)
+    routes = df["ROUTE_NAME"].astype("string").str.replace(r"\s+", "", regex=True).str.upper()
+    totals = routes.str.fullmatch(r"(?:SUB|GRAND)?TOTALS?:?", na=False)
+    single = populated.eq(1) & ~totals
+    for mask, reason in ((totals, "total or subtotal label"), (single, "only one populated cell")):
+        if mask.any():
+            rows = ", ".join(str(i + 2) for i in df.index[mask])
+            logging.warning(
+                "%s skipped Excel rows %s (%s). Remove report rows or complete missing detail "
+                "and rerun.",
+                source,
+                rows,
+                reason,
+            )
+    # Keep original indices for any later Excel row numbers. Blank rows are harmless.
+    return df.loc[populated.gt(1) & ~totals]
+
+
 def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
-    """Read one workbook's only sheet and return normalized rows (unfiltered)."""
+    """Read the only worksheet and return normalized detail rows for all routes."""
     if not path.exists():
         logging.warning("Workbook missing on disk: %s (period=%s)", path, period)
         return pd.DataFrame()
@@ -434,8 +457,9 @@ def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
             ", ".join(missing),
         )
         return pd.DataFrame()
+    df = skip_report_rows(df, f"{period}: {path.name!r}")
     if df.empty:
-        logging.error("'%s' has only headers. Add route detail starting in row 2.", path.name)
+        logging.error("'%s' has no detail rows. Add route detail starting in row 2.", path.name)
         return pd.DataFrame()
 
     out = df.copy()
