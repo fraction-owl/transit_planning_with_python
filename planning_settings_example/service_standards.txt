@@ -3,3 +3,13 @@ otp_target_pct = 85
 min_spacing_ft = 1000
 long_spacing_ft = 1500
 coverage_miles = 0.25
+# Optional examples for the pre-service review. Set only adopted rules.
+# Minimum passenger trips per stop on the selected weekday. Blank disables the check.
+min_daily_trips =
+# min_layover_minutes = 5
+# min_interline_minutes = 3
+# min_recovery_pct = 10
+# target_recovery_pct = 15
+# max_recovery_pct = 20
+# recovery_basis = running_time
+# Use cycle_time to include the layover in the denominator.

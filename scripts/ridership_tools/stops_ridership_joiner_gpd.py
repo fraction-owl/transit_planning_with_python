@@ -31,7 +31,9 @@ Multi-period mode:
     Existing cell-value policies apply.
     The map uses the most recent usable location; CSV also retains unlocated rows.
     Each period has its own reconciliation and value diagnostics. Comparison mode
-    uses the stop inventory directly; polygon exports and PNGs are single-period options.
+    uses the stop inventory directly. Polygon exports and PNGs are single-period options.
+    For consecutive comparisons use run_post_service_change.py. Both entry points
+    use prepare_period and export_comparison without reloading each workbook.
 
 Typical usage:
     Update the paths in the CONFIGURATION section and run from a shell or a
@@ -51,7 +53,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Any, Iterable, Optional
+from typing import IO, Any, Iterable, NamedTuple, Optional
 
 import geopandas as gpd
 import pandas as pd
@@ -538,7 +540,9 @@ def load_shapefile(path: str, member: Optional[str] = None) -> gpd.GeoDataFrame:
     return gpd.read_file(source)
 
 
-def load_bus_stops(source: Optional[Path] = None) -> tuple[gpd.GeoDataFrame, str]:
+def load_bus_stops(
+    source: Optional[Path] = None, *, gtfs_key: Optional[str] = None
+) -> tuple[gpd.GeoDataFrame, str]:
     """Load bus stop points as a GeoDataFrame and return (gdf, key_field).
 
     GTFS ID columns are read as text, so leading zeros survive and a blank
@@ -546,12 +550,13 @@ def load_bus_stops(source: Optional[Path] = None) -> tuple[gpd.GeoDataFrame, str
     """
     source = BUS_STOPS_INPUT if source is None else source
     if is_gtfs_input(source):
+        key = gtfs_key or GTFS_KEY_FIELD
         stops_table = resolve_stops_table(source)
 
         def _read(source: Path | IO[bytes]) -> pd.DataFrame:
             return pd.read_csv(
                 source,
-                dtype={GTFS_KEY_FIELD: str, GTFS_SECONDARY_ID_FIELD: str},
+                dtype={key: str, GTFS_SECONDARY_ID_FIELD: str},
                 keep_default_na=False,
                 na_values=[""],
             )
@@ -563,7 +568,7 @@ def load_bus_stops(source: Optional[Path] = None) -> tuple[gpd.GeoDataFrame, str
                 df = _read(handle)
         _require_columns(
             df,
-            [GTFS_KEY_FIELD, GTFS_SECONDARY_ID_FIELD, "stop_name", GTFS_LON_FIELD, GTFS_LAT_FIELD],
+            [key, GTFS_SECONDARY_ID_FIELD, "stop_name", GTFS_LON_FIELD, GTFS_LAT_FIELD],
             context=f"GTFS stops file {stops_table}",
         )
 
@@ -573,7 +578,7 @@ def load_bus_stops(source: Optional[Path] = None) -> tuple[gpd.GeoDataFrame, str
             crs="EPSG:4326",
         )
         logging.info("Loaded GTFS stops.txt with %d records.", len(gdf))
-        return gdf, GTFS_KEY_FIELD
+        return gdf, key
 
     gdf = (
         load_shapefile(str(source))
@@ -975,20 +980,26 @@ def write_reconciliation(
 # =============================================================================
 
 
-def validate_periods() -> None:
+def validate_periods(
+    periods: Optional[list[tuple[str, Path, Path]]] = None,
+    *,
+    move_threshold_ft: Optional[float] = None,
+) -> None:
     """Check period labels and paths before creating a run directory."""
-    if len(PERIOD_INPUTS) < 2:
+    periods = PERIOD_INPUTS if periods is None else periods
+    threshold = MOVE_THRESHOLD_FT if move_threshold_ft is None else move_threshold_ft
+    if len(periods) < 2:
         raise ValueError("Supply at least two PERIOD_INPUTS in chronological order.")
     # Reserved for the first-to-last change and percent change columns.
     labels: set[str] = {"change", "pct_change"}
-    for label, stops_path, workbook in PERIOD_INPUTS:
+    for label, stops_path, workbook in periods:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", label) or label.casefold() in labels:
             raise ValueError(f"Invalid or duplicate period label: {label!r}")
         labels.add(label.casefold())
         for path in (stops_path, workbook):
             if not Path(path).exists():
                 raise FileNotFoundError(path)
-    if not math.isfinite(MOVE_THRESHOLD_FT) or MOVE_THRESHOLD_FT < 0:
+    if not math.isfinite(threshold) or threshold < 0:
         raise ValueError("MOVE_THRESHOLD_FT must be finite and nonnegative.")
 
 
@@ -1027,13 +1038,22 @@ def period_inventory(stops: gpd.GeoDataFrame, key: str) -> pd.DataFrame:
 
 
 def comparison_table(
-    counts: list[pd.DataFrame], inventories: list[pd.DataFrame], by_route: bool
+    counts: list[pd.DataFrame],
+    inventories: list[pd.DataFrame],
+    by_route: bool,
+    *,
+    labels: Optional[list[str]] = None,
+    move_threshold_ft: Optional[float] = None,
 ) -> pd.DataFrame:
     """Pivot period counts, retaining presence, comparable changes and location history."""
     from pyproj import Geod
 
     geod = Geod(ellps="WGS84")
-    labels = [entry[0] for entry in PERIOD_INPUTS]
+    if labels is None:
+        labels = [entry[0] for entry in PERIOD_INPUTS]
+    if len(labels) < 2 or len(labels) != len(counts) or len(labels) != len(inventories):
+        raise ValueError("Each comparison period needs one stop inventory and one count table.")
+    threshold = MOVE_THRESHOLD_FT if move_threshold_ft is None else move_threshold_ft
     index = counts[0].index
     for frame in counts[1:]:
         index = index.union(frame.index)
@@ -1077,7 +1097,7 @@ def comparison_table(
         result.loc[located, "location_period"] = label
         result["stop_name"] = keys.map(inventory["stop_name"]).combine_first(result["stop_name"])
     result["moved"] = (
-        result.max_move_ft.gt(MOVE_THRESHOLD_FT).astype("boolean").where(result.max_move_ft.notna())
+        result.max_move_ft.gt(threshold).astype("boolean").where(result.max_move_ft.notna())
     )
     first, last = labels[0], labels[-1]
     comparable = result[f"in_feed_{first}"] & result[f"in_feed_{last}"]
@@ -1090,53 +1110,104 @@ def comparison_table(
     return result
 
 
-def run_period_comparison(run_dir: Path) -> None:
-    """Compare workbook totals by stop and optionally by route and stop."""
-    inventories = []
-    stop_counts = []
-    route_counts = []
+class PreparedPeriod(NamedTuple):
+    """One reconciled workbook and its stop inventory, ready for reuse across pairs."""
+
+    label: str
+    inventory: pd.DataFrame
+    stop_counts: pd.DataFrame
+    route_counts: Optional[pd.DataFrame]
+    unmatched_rows: int
+    value_issues: int
+
+
+def prepare_period(
+    label: str,
+    stops_path: Path,
+    workbook: Path,
+    period_dir: Path,
+    *,
+    by_route: bool,
+    gtfs_key: Optional[str] = None,
+) -> PreparedPeriod:
+    """Join one workbook, save its diagnostics once and retain unmatched observations."""
+    stops, key = load_bus_stops(stops_path, gtfs_key=gtfs_key)
+    inventory = period_inventory(stops, key)
+    data, issues = read_and_filter_excel(workbook)
+    totals = aggregate_excel_per_stop(data)
+    matched = merge_ridership(stops, totals, key)
+    period_dir.mkdir(parents=True)
+    write_reconciliation(period_dir, data, matched, key, False)
+    _write_csv(issues, period_dir / "ridership_value_issues.csv")
     metrics = {EXCEL_BOARD_FIELD: "boardings", EXCEL_ALIGHT_FIELD: "alightings", "TOTAL": "total"}
-    for label, stops_path, workbook in PERIOD_INPUTS:
-        period_dir = run_dir / "periods" / label
-        period_dir.mkdir(parents=True)
-        stops, key = load_bus_stops(Path(stops_path))
-        inventory = period_inventory(stops, key)
-        data, issues = read_and_filter_excel(Path(workbook))
-        totals = aggregate_excel_per_stop(data)
-        matched = merge_ridership(stops, totals, key)
-        write_reconciliation(period_dir, data, matched, key, False)
-        _write_csv(issues, period_dir / "ridership_value_issues.csv")
-        inventories.append(inventory)
-        stop_counts.append(
-            totals.rename(columns={EXCEL_STOP_ID_FIELD: "stop_key", **metrics}).set_index(
-                "stop_key"
+    stop_counts = totals.rename(columns={EXCEL_STOP_ID_FIELD: "stop_key", **metrics}).set_index(
+        "stop_key"
+    )
+    route_counts = None
+    if by_route:
+        if data[EXCEL_ROUTE_FIELD].isna().any():
+            logging.warning("%s: blank-route rows included only in stop totals.", label)
+        route_counts = (
+            data.rename(
+                columns={EXCEL_STOP_ID_FIELD: "stop_key", EXCEL_ROUTE_FIELD: "route", **metrics}
             )
+            .groupby(["route", "stop_key"])[list(metrics.values())]
+            .sum()
         )
-        if SPLIT_BY_ROUTE:
-            if data[EXCEL_ROUTE_FIELD].isna().any():
-                logging.warning("%s: blank-route rows included only in stop totals.", label)
-            route_counts.append(
-                data.rename(
-                    columns={EXCEL_STOP_ID_FIELD: "stop_key", EXCEL_ROUTE_FIELD: "route", **metrics}
-                )
-                .groupby(["route", "stop_key"])[list(metrics.values())]
-                .sum()
-            )
-    for by_route, counts, stem in [
-        (False, stop_counts, "stop_ridership_by_period"),
-        (True, route_counts, "route_stop_ridership_by_period"),
-    ]:
-        if not counts:
-            continue
-        table = comparison_table(counts, inventories, by_route)
-        _write_csv(table, run_dir / f"{stem}.csv")
-        if WRITE_COMPARISON_GPKG:
+    unmatched = ~data[EXCEL_STOP_ID_FIELD].isin(inventory.index)
+    return PreparedPeriod(
+        label, inventory, stop_counts, route_counts, int(unmatched.sum()), len(issues)
+    )
+
+
+def export_comparison(
+    periods: list[PreparedPeriod],
+    output: Path,
+    *,
+    gpkg: bool,
+    move_threshold_ft: float,
+) -> pd.DataFrame:
+    """Write a selected set of periods and return the unrounded stop comparison."""
+    output.mkdir(parents=True, exist_ok=True)
+    route_counts = [p.route_counts for p in periods if p.route_counts is not None]
+    if route_counts and len(route_counts) != len(periods):
+        raise ValueError("Route breakdowns must be supplied for every period or none.")
+
+    def export(counts: list[pd.DataFrame], stem: str, by_route: bool) -> pd.DataFrame:
+        table = comparison_table(
+            counts,
+            [p.inventory for p in periods],
+            by_route,
+            labels=[p.label for p in periods],
+            move_threshold_ft=move_threshold_ft,
+        )
+        _write_csv(table, output / f"{stem}.csv")
+        if gpkg:
             rows = table.dropna(subset=["longitude", "latitude"]).copy()
             if not rows.empty:
                 layer = gpd.GeoDataFrame(
                     rows, geometry=gpd.points_from_xy(rows.longitude, rows.latitude), crs=4326
                 )
-                layer.to_file(run_dir / f"{stem}.gpkg", layer=stem, driver="GPKG")
+                layer.to_file(output / f"{stem}.gpkg", layer=stem, driver="GPKG")
+        return table
+
+    stops = export([p.stop_counts for p in periods], "stop_ridership_by_period", False)
+    if route_counts:
+        export(route_counts, "route_stop_ridership_by_period", True)
+    return stops
+
+
+def run_period_comparison(run_dir: Path) -> None:
+    """Retain the standalone first-to-last report for existing configurations."""
+    periods = [
+        prepare_period(
+            label, Path(stops), Path(book), run_dir / "periods" / label, by_route=SPLIT_BY_ROUTE
+        )
+        for label, stops, book in PERIOD_INPUTS
+    ]
+    export_comparison(
+        periods, run_dir, gpkg=WRITE_COMPARISON_GPKG, move_threshold_ft=MOVE_THRESHOLD_FT
+    )
 
 
 def run_single(run_dir: Path) -> None:

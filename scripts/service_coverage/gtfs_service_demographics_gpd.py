@@ -67,7 +67,7 @@ import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, List, Optional, Tuple
+from typing import Any, Final, List, NamedTuple, Optional, Tuple
 
 import geopandas as gpd
 import matplotlib.pyplot as plt
@@ -315,7 +315,7 @@ REQUIRED_GTFS_FILES = [
 ROUTE_GEOMETRY_GTFS_FILE = "shapes.txt"
 
 # Conversion factors to metres; each CRS's own unit is then derived from pyproj.
-METERS_PER_MILE: Final[float] = 1609.34
+METERS_PER_MILE: Final[float] = 1609.344
 METERS_PER_FOOT: Final[float] = 0.3048
 SQ_METERS_PER_ACRE: Final[float] = 4046.86
 
@@ -1541,6 +1541,7 @@ def clip_and_calculate_synthetic_fields(
     synthetic_fields: list[str],
     *,
     label: Optional[str] = None,
+    field_errors: Optional[dict[str, str]] = None,
 ) -> gpd.GeoDataFrame:
     """Clip *demographics_gdf* with *buffer_gdf* and compute synthetic totals.
 
@@ -1558,7 +1559,7 @@ def clip_and_calculate_synthetic_fields(
        * A field absent from the layer is unavailable: reported once and skipped,
          never filled with zeros.
        * A present field with a missing, non-numeric, non-finite, or negative
-         count on a clipped row stops the run.
+         count on a clipped row stops the run unless field_errors is supplied.
 
     Args:
         demographics_gdf: Demographic polygons: the prepared source layer (or
@@ -1568,6 +1569,9 @@ def clip_and_calculate_synthetic_fields(
         label: Names the analysis unit in messages. When given, finding no
             demographic polygon in the service area is logged as a warning (it is
             not an error); when ``None``, at debug level.
+        field_errors: Optionally record and omit unusable count fields so a
+            comparison can still report the other measures. Geometry and
+            area errors always stop the analysis.
 
     Returns:
         The clipped rows with ``area_ac_og``, ``area_ac_cl``, ``area_perc``, and
@@ -1606,7 +1610,13 @@ def clip_and_calculate_synthetic_fields(
     for field in synthetic_fields:
         if field not in clipped_gdf.columns:
             continue
-        counts = validated_counts(clipped_gdf, field, what=what)
+        try:
+            counts = validated_counts(clipped_gdf, field, what=what)
+        except AllocationInputError as exc:
+            if field_errors is None:
+                raise
+            field_errors[field] = str(exc)
+            continue
         clipped_gdf[f"synthetic_{field}"] = clipped_gdf["area_perc"] * counts
 
     return clipped_gdf
@@ -1846,6 +1856,49 @@ def suggest_express_origin_stops(
     return ranked
 
 
+class NetworkResult(NamedTuple):
+    """One dissolved footprint, its allocated blocks and unrounded totals."""
+
+    service_area: gpd.GeoDataFrame
+    clipped: gpd.GeoDataFrame
+    totals: pd.Series
+    field_errors: dict[str, str]
+
+
+def analyze_network(
+    stop_points: gpd.GeoDataFrame,
+    demographics_gdf: gpd.GeoDataFrame,
+    synthetic_fields: list[str],
+    *,
+    allow_partial: bool = False,
+    **area_options: Any,
+) -> Optional[NetworkResult]:
+    """Run the network calculation without writing files, rounding or plotting.
+
+    Pass unique served stops and Census polygons in the same projected CRS.
+    The area options are those of build_service_area_polygon. With
+    allow_partial, invalid count fields are reported separately so the
+    caller can compare the remaining measures. A missing footprint returns None.
+    """
+    if stop_points.crs != demographics_gdf.crs:
+        raise ValueError("Stops and demographics must use the same projected CRS.")
+    area = build_service_area_polygon(stop_points, label="Network service area", **area_options)
+    if area is None or area.empty:
+        return None
+
+    errors: dict[str, str] = {}
+    clipped = clip_and_calculate_synthetic_fields(
+        demographics_gdf,
+        area,
+        synthetic_fields,
+        label="Network service area",
+        field_errors=errors if allow_partial else None,
+    )
+    fields = [f for f in synthetic_fields if f in demographics_gdf and f not in errors]
+    totals = clipped[_present_synthetic_cols(clipped, fields)].sum()
+    return NetworkResult(area, clipped, totals, errors)
+
+
 def do_network_analysis(
     trips: pd.DataFrame,
     stop_times: pd.DataFrame,
@@ -1928,12 +1981,14 @@ def do_network_analysis(
     if stops_gdf is None:
         logging.info("No stops remain after stop filters. Aborting network analysis.")
         return
-    unique_stops_gdf = stops_gdf.drop_duplicates(subset="stop_id")
+    unique_stops_gdf = gpd.GeoDataFrame(stops_gdf.drop_duplicates(subset="stop_id"))
 
     route_shapes_gdf = build_route_shapes_gdf(shapes_df, trips, final_routes_df, crs)
 
-    service_area_gdf = build_service_area_polygon(
+    result = analyze_network(
         unique_stops_gdf,
+        demographics_gdf,
+        synthetic_fields,
         method=service_area_method,
         buffer_distance_mi=buffer_distance_mi,
         large_buffer_distance_mi=large_buffer_distance_mi,
@@ -1944,20 +1999,13 @@ def do_network_analysis(
         walk_speed_units_per_s=walk_speed_units_per_s,
         isochrone_edge_buffer_ft=isochrone_edge_buffer_ft,
         isochrone_max_snap_ft=isochrone_max_snap_ft,
-        label="Network service area",
     )
-    if service_area_gdf is None or service_area_gdf.empty:
+    if result is None:
         logging.info("Could not build a network service area. Aborting network analysis.")
         return
 
-    clipped_result = clip_and_calculate_synthetic_fields(
-        demographics_gdf,
-        service_area_gdf,
-        synthetic_fields,
-        label="Network service area",
-    )
-    synthetic_cols = _present_synthetic_cols(clipped_result, synthetic_fields)
-    totals = clipped_result[synthetic_cols].sum().round(0)
+    service_area_gdf, clipped_result = result.service_area, result.clipped
+    totals = result.totals.round(0)
 
     logging.info("Network-wide totals:")
     for col, value in totals.items():

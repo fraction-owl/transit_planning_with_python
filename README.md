@@ -34,6 +34,10 @@ Open `run_summary.csv` in the newest [planning runner](PLANNING_RUNNER.md) outpu
 
 The runner produces these reports today. Planned work includes [automated monthly flags for trends and unusual changes](https://github.com/fraction-owl/transit_planning_with_python/issues/259) and [a findings summary that links each flag to the supporting reports](https://github.com/fraction-owl/transit_planning_with_python/issues/436).
 
+For a [service change pre-check](PLANNING_RUNNER.md#service-change-pre-check), compare two complete GTFS feeds with `run_pre_service_change.py`. Start with the stop and route review. Add a buffer distance for a coverage map and [route alignment shapefiles](PLANNING_RUNNER.md#route-alignments-and-agency-shapefiles). Add [an agency profile](PLANNING_RUNNER.md#optional-agency-rules-and-operating-checks) for daily peak vehicle requirements, scheduled hours and layover checks. Supply [Census inputs](PLANNING_RUNNER.md#systemwide-demographics-and-title-vi) to compare systemwide demographics and flag affected minority routes and minority-area stops.
+
+For a [ridership post-check](PLANNING_RUNNER.md#service-change-post-check), use `run_post_service_change.py` with stop inventories and comparable ridership workbooks in chronological order. It reports stop and route-stop changes across each consecutive pair and over the full span.
+
 ## Open data standards and portability
 
 The project's analytical tools are built around common, documented data structures wherever possible.

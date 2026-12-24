@@ -52,6 +52,21 @@ def test_profile_errors(tmp_path: Path) -> None:
         runner.selection(cfg, "otpp")
 
 
+def test_optional_hours_policy(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    assert cfg["spare_ratio_pct"] == cfg["min_recovery_pct"] == ""
+    assert cfg["recovery_basis"] == "running_time"
+    assert cfg["layover_in_revenue_hours"] == "true"
+    profile = tmp_path / "agency_settings.txt"
+    profile.write_text(profile.read_text() + "layover_in_revenue_hours = false\n")
+    cfg = runner.settings_from(tmp_path)
+    inv = runner.inventory(cfg, tmp_path, ["hours"])
+    _, opts = runner.arguments("hours", cfg, inv, tmp_path, tmp_path, "gpd")
+    assert opts["layover_in_revenue_hours"] is False
+    cfg["layover_in_revenue_hours"] = "maybe"
+    assert set(runner.setting_problems(cfg)) == {"layover_policy"}
+
+
 def test_validate_only_and_blocked_inputs(tmp_path: Path) -> None:
     config(tmp_path)
     code = runner.main(
@@ -608,7 +623,9 @@ def test_pasted_runner_ignores_kernel_flags_and_stale_file(tmp_path: Path, monke
     source = source.replace("VALIDATE_ONLY = False", "VALIDATE_ONLY = True").replace(
         'ONLY_JOBS = ""', 'ONLY_JOBS = "calendar"'
     )
-    namespace = dict(__name__="__main__", __file__="stale.py", get_ipython=lambda: True)
+    namespace: dict[str, Any] = dict(
+        __name__="__main__", __file__="stale.py", get_ipython=lambda: True
+    )
     script = tmp_path / "scripts/gtfs_data_quality/gtfs_calendar_inspector.py"
     script.parent.mkdir()
     script.touch()

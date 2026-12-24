@@ -78,6 +78,21 @@ def test_diff_alignments_identical_lines_are_fully_retained() -> None:
     assert sum(part.length for part in classes["retained"]) == pytest.approx(2000.0, rel=0.01)
 
 
+def test_fragmented_alignment_matches_direct_buffer_across_batch_boundary() -> None:
+    before = MultiLineString([[(i, 0), (i + 1, 0)] for i in range(512)])
+    after = LineString([(-10, 0), (256, 0), (256, 20), (400, 20), (400, 0), (525, 0)])
+    classes = diff_alignments(before, after, buffer_m=5, min_segment_m=0)
+    assert sum(line.length for line in classes["new"]) == pytest.approx(
+        after.difference(before.buffer(5)).length
+    )
+    assert sum(line.length for line in classes["retained"]) == pytest.approx(
+        after.intersection(before.buffer(5)).length
+    )
+    assert sum(line.length for line in classes["eliminated"]) == pytest.approx(
+        before.difference(after.buffer(5)).length
+    )
+
+
 def test_diff_alignments_jitter_within_buffer_is_retained() -> None:
     before = LineString([(0, 0), (2000, 0)])
     after = LineString([(0, 10), (2000, 10)])  # re-digitized 10 m off

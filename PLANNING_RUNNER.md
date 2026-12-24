@@ -41,6 +41,149 @@ For a second project, use `--settings-dir planning_settings_summer --init`, edit
 
 After creating the settings folder, paste the entire contents of `run_planning_tools.py` into one Jupyter cell. Set `PROJECT_FOLDER` to the repository root if your notebook starts elsewhere. Keep the scripts and settings on disk. The cell ignores kernel flags, shows up to six warning lines per job, and leaves `run_folder`, `run_summary` and `exit_code` available. Set `ONLY_JOBS` to a comma-separated list to narrow the run.
 
+## Service change pre-check
+
+Use `run_pre_service_change.py` for **two complete networks**. A proposal containing only edited routes makes every omitted route look eliminated. For that case, use `scripts/stop_analysis/gtfs_stop_diff.py` with `--scope after_routes` and review its route pairings.
+
+Run from the repository root with pandas, NumPy and openpyxl installed. Try the bundled Mock DC change first.
+
+```shell
+python run_pre_service_change.py --before sample_data/gtfs/historical/dc_2024.zip --after sample_data/gtfs/historical/dc_2025.zip --out planning_runs/dc_change
+```
+
+Open `planning_runs/dc_change/review.md`. The example drops route 15 and adds route 40. On a representative Wednesday, 70 stops lose all trips, 176 gain service and 158 gain trips. The 2025 and 2026 feeds give a fare-only control with no stop service changes.
+
+For agency data, supply GTFS ZIPs or extracted folders and a new or empty output folder outside both feeds. The pre-check reads agency settings only when given `--settings-dir`. In a notebook, run the following from the repository root.
+
+```python
+from run_pre_service_change import main
+
+main(
+    [
+        "--before",
+        "current.zip",
+        "--after",
+        "proposal.zip",
+        "--out",
+        "planning_runs/proposal",
+        "--weekday",
+        "friday",
+        "--primary-stop-key",
+        "stop_code",
+        "--buffer-miles",
+        "0.25",
+    ]
+)
+```
+
+- **Inventory.** The stop workbook compares all stops by `stop_id` by default. Use `stop_code` if codes are stable and IDs change. The chosen key must be populated and unique in both feeds. Check nearby ID matches and relocations before treating a loss as a closure.
+- **Scheduled service.** The route workbook covers route changes across the feeds and schedule changes on a representative weekday. Choose Monday through Friday in lowercase. Each feed uses the middle date of the most common active service pattern for that weekday, including calendar exceptions.
+- **Stop impacts.** `stop_impacts.csv` lists each added, removed, modified or flagged stop and each stop with a change in trips by route. A loop counts once per trip per stop. Calls prohibiting both pickup and drop-off are excluded. The route comparison's matched ID changes are respected. `redistributed` means the same total with a different route mix. Times can shift without changing these counts. Ridership and bus stop conflict checks remain [follow-up work](https://github.com/fraction-owl/transit_planning_with_python/issues/478).
+- **Optional GIS.** Add `--buffer-miles 0.25` with the GeoPandas and Matplotlib stack in `requirements.txt` for `gis/map.png`, `gis/coverage.shp` and, when available, `gis/stops.shp`. Keep all shapefile companion files together. Each mapped stop has one point per feed where it has valid coordinates. All served stops contribute to the coverage calculation. Each network's buffers are dissolved in a common local UTM projection before comparison. Use this straight-line approximation for a local network. It cannot account for barriers or actual walking paths.
+
+If either weekday lacks usable trips, has missing stop times or uses frequency templates, the review flags the skipped analysis and keeps both workbooks. Missing GIS packages or invalid served-stop coordinates skip the map and layers. A failed comparison returns a nonzero exit code and leaves no new review. Read the tool logs and rerun in a fresh folder.
+
+### Route alignments and agency shapefiles
+
+Add `--linear-diff` for a comparison of passenger route lines without stop buffers. The runner also includes this check with `--buffer-miles` unless you pass `--no-linear-diff`. The line and stop checks answer different questions. A bus can be rerouted between two unchanged stops.
+
+- Open `alignments/routes_linear_changes.csv` for the route detail. The [linear comparison](scripts/stop_analysis/gtfs_linear_diff_gpd.py) uses all passenger trip patterns in each feed. Lines within 80 feet match by default. It drops overlay fragments under 150 feet and flags realignments at 500 feet of combined new and eliminated linework. The stop-set and weekday schedule checks keep their own rules.
+- `linear_segments_*.shp` and the mileage summary count shared streets for each route. Use `linear_network_*.shp` to see where the combined network gains or loses streets. Empty classes have no file. Keep the companion files together. Check `geom_src` for paths estimated from straight lines between stops and review routes with missing geometry.
+- If you have an agency line layer, add `--route-shapes routes.shp --shp-route-field ROUTE` to compare it with the **proposed** passenger GTFS. The field should match `route_short_name`. For one shapefile per route named by route, supply the directory or ZIP and omit the field. Include projection files. Supply a reference with the same passenger scope. The [reference comparison](scripts/stop_analysis/gtfs_shp_linear_diff_gpd.py) picks the most frequent pattern per direction using the selected weekday, with an all-trips fallback for routes absent that day. Check the date and selected patterns in `reference/` before interpreting differences.
+
+Both line checks use the GeoPandas stack. Each is independent. If one fails, `review.md` links its console log and keeps the other results.
+
+### Systemwide demographics and Title VI
+
+Install the GeoPandas stack in the Python environment running the pre-check. Supply a single joined Census block layer for both feeds, either on the command line or through [the existing coverage paths](#prepare-census-data-for-coverage) in `input_paths.txt`. With raw Census inputs, the runner prepares `census/joined.shp` once using the GeoPandas join and checks the selected counties. Read `census/console.log` for warnings. A command-line layer overrides profile data paths.
+
+```shell
+python run_pre_service_change.py --before current.zip --after proposal.zip --out planning_runs/proposal --settings-dir planning_settings --demographics data/joined.shp
+```
+
+Open `review.md` or `demographics.csv`. The five rows report estimated total population, minority population, households, low-income households and jobs. Net change equals after minus before. Percent change divides that difference by the unrounded before estimate and multiplies by 100. A zero baseline leaves the percentage blank. Missing or invalid measures have an explanation and blank values.
+
+**Service definition.** This table covers stops with boarding or alighting on **any active service date** in each feed, including weekends and exceptions. The weekday stop report and optional map still use the selected weekday. Configure internal route exclusions in the profile. The runner calls the [base demographics script](scripts/service_coverage/gtfs_service_demographics_gpd.py) once per network through its `analyze_network` function. Both calls use the same projected Census layer. The function dissolves overlapping buffers and weights each block by its covered fraction. The runner compares the results before the standalone script rounds them for Excel. A resident within reach of several routes counts once. The radius comes from `--buffer-miles`, then `coverage_miles`, then 0.25 miles. These estimates assume uniform distribution within blocks and do not measure walking access, frequency or actual riders.
+
+**Optional daily minimum.** Leave `min_daily_trips =` blank in `service_standards.txt` to keep only the systemwide comparison. Enter a positive integer to check each stop on each feed's representative `--weekday` (Wednesday by default). A trip counts once per stop where boarding or alighting is allowed, across all passenger routes and directions. The runner never pools different days.
+
+- `daily_trips.csv` lists all stops, trip counts and whether each stop meets the minimum before and after. This check works without Census inputs.
+- With Census inputs, `demographics_min_daily_trips.csv` repeats the same comparison using only qualifying stops. If no stops qualify, known measures are zero. If the weekday cannot be evaluated, the review explains why and omits the daily check.
+- The original systemwide table, Title VI reference and tags, weekday map, PVR and service hours keep their original scope.
+
+**Census inputs.** Use a polygon shapefile, single-shapefile ZIP or single-layer GeoPackage. Include the full service area in both scenarios. Check the reported fraction of each buffer covered by the layer. Partial coverage limits estimates to the overlap. Use consistent data vintages.
+
+| Measure | GeoPandas join | ArcPy join | Source |
+| --- | --- | --- | --- |
+| Population | `total_pop` | `POP_TOT` | Census population |
+| Minority population | `minority` | `MINOR_CNT` | P9 total minus non-Hispanic White alone |
+| Households | `total_hh` | `HH_TOT` | Block-level H9 occupied units |
+| Low-income households | `low_income` | `HH_LOWINC` | ACS B19001 |
+| Jobs | `tot_empl` | `EMP_TOT` | LODES workplace jobs |
+
+The GeoPandas join records `hh_source` on new layers. When any intersecting block uses `HOUSING20`, the runner withholds the household estimate because vacant units are included. Check older layers for that fallback. Income bands can also use housing units as allocation weights. Check the join's geographic scope and allocation warnings before citing results.
+
+**Optional agency settings.** Uncomment only adopted values in `agency_settings.txt`. The following example counts households earning strictly less than $50,000 and uses an agency polygon as a fixed benchmark.
+
+```text
+low_income_cutoff = 50000
+title_vi_service_area = ../data/adopted_area.gpkg
+title_vi_geography = block_group
+```
+
+Omit the cutoff to use the source's precomputed low-income count. The repository join uses under $60,000. To change it, use `low_income_cutoff` or override it for a run with `--low-income-cutoff`. Allowed B19001 boundaries in dollars are 10000, 15000, 20000, 25000, 30000, 35000, 40000, 45000, 50000, 60000, 75000, 100000, 125000, 150000 and 200000. All lower block-allocated bands must be present, starting with `sub_10k`, `10k_15k` and so on. Rebuild older layers for the upper bands. The runner never prorates a partial income band.
+
+**Title VI monitoring.** Include `GEOID20` or `FIPS` and the population and P9 minority counts. The [existing classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) compares each block group, tract or block (`block_group`, `tract` or `block`) with the minority share of the same reference area in both runs. Supply an adopted polygon relative to the settings folder, or the runner uses the before network's dissolved buffer. The reference area only sets the classification benchmark.
+
+Routes qualify when at least one-third of trip-weighted revenue miles cross areas above the benchmark. The classifier counts each scheduled trip once across active service IDs. Stops use the classifier's surrounding-area test. The review skips classification for frequency templates. Read `title_vi/before` and `title_vi/after` for source tables, methods, maps and logs.
+
+Filter `title_vi_routes.csv` or `title_vi_stops.csv` on `impacted_minority` to find changed features that qualified in either feed. Route changes follow the route workbook, including rekeys. Stops use the selected stop key, inventory changes, weekday service changes and changes to the set of routes across all service days. A blank classification means no active service on that side. The paired tables mark features outside Census coverage as unclassified. These are screening groups for monitoring. A formal equity analysis also needs the agency's policies, affected users and impact tests.
+
+### Optional agency rules and operating checks
+
+Create a profile with `python run_planning_tools.py --init` or use an existing one. The pre-check reads `agency_settings.txt`, `service_standards.txt`, the two non-revenue route lists and optional Census inputs. The feeds still come from the command line. Use `--primary-stop-key` to override the profile's `stop_key`.
+
+```shell
+python run_pre_service_change.py --before current.zip --after proposal.zip --out planning_runs/review --settings-dir planning_settings
+```
+
+List all internal routes in `non_revenue_routes.txt`. The runner removes their trips from the passenger comparisons and coverage while keeping the full physical stop inventory. Repeat only actual operating work in `operating_non_revenue_routes.txt` to count it in peak vehicle requirement (PVR) and scheduled trip hours. Test routes belong only on the first list. A route may exist in just one feed. The runner uses the profile's `route_key` and records resolved IDs and effective rules in the run logs.
+
+The new rules in [agency_settings.txt](planning_settings_example/agency_settings.txt) and [service_standards.txt](planning_settings_example/service_standards.txt) are optional. Existing profiles work unchanged. Copy the lines you need into older profiles. Remove the leading `#` from a commented example to enable it.
+
+| File | Setting | How the runner uses it |
+| --- | --- | --- |
+| `agency_settings.txt` | `fiscal_year_start_month` | Omit to keep calendar dates only. Set 1–12 to add `fiscal_year` to `operating_days.csv`, labeled by ending year. With 7, July 1, 2026 through June 30, 2027 fall in FY2027. Dates, hours and PVR stay unchanged. |
+| `agency_settings.txt` | `spare_ratio_pct` | Leave unset for raw PVR alone. With a value, spares equal PVR times the percent divided by 100, rounded up. Estimated fleet equals PVR plus spares. Zero explicitly requests no spares. |
+| `agency_settings.txt` | `layover_in_revenue_hours` | Defaults to `true`. Set to `false` to omit same-place layover from vehicle revenue hours in both the pre-check and the batch hours report. |
+| `service_standards.txt` | `min_daily_trips` | Blank by default. A positive integer enables the [per-stop minimum and additional coverage comparison](#systemwide-demographics-and-title-vi). |
+| `service_standards.txt` | `min_layover_minutes`, `min_interline_minutes` | Separate minimums for same-route and route-changing turns. Each applies only when supplied. |
+| `service_standards.txt` | `recovery_basis` | `running_time` (default) divides the layover by the preceding trip duration. `cycle_time` divides by that duration plus layover. Multiply by 100 to get percent. |
+| `service_standards.txt` | `min_recovery_pct`, `target_recovery_pct`, `max_recovery_pct` | Set any combination in increasing or equal order. The target has its own comparison. Unset rules leave checks blank. |
+
+Open `operating_days.csv` for each active service date, including weekends and calendar exceptions. PVR counts simultaneous block spans from first departure to last arrival. A block ending as another starts counts once. Scheduled trip hours include designated internal trips. Vehicle revenue hours exclude those trips. Blocks can include long gaps, and GTFS may omit garage movements. Use the standalone PVR and hours reports with TODS for detailed movement analysis.
+
+Open `layovers.csv` for consecutive passenger trips on the same block. Each combination of active service IDs is evaluated once per feed. Join on `feed` and `service_ids` to identify the dates. Only a common stop ID or identical coordinates establish a layover. Other gaps remain unresolved. These checks screen the vehicle schedule and cannot establish operator break compliance.
+
+The review explains skipped checks. Frequency templates prevent operating estimates for the affected feed. Missing blocks, overlapping trips, shared internal blocks and discontinuous internal work prevent estimates for the affected service pattern. Passenger results remain available.
+
+## Service change post-check
+
+Use `run_post_service_change.py` for observed stop ridership. Supply one `--period LABEL STOPS WORKBOOK` per period in chronological order. Labels must be unique and contain only letters, digits, underscores or hyphens, starting with a letter or digit. Use comparable workbooks with the same units, day types, duration and route scope. The runner sums the supplied counts without adjusting for reporting days.
+
+```shell
+python run_post_service_change.py --period spring old.zip spring.xlsx --period summer new.zip summer.xlsx --out planning_runs/observed
+```
+
+Use a new or empty output folder and install the GeoPandas and Excel dependencies. Each stops input can be the applicable GTFS ZIP, a feed directory, `stops.txt` or a point layer. The workbook columns default to `STOP_ID`, `ROUTE_NAME`, `XBOARDINGS` and `XALIGHTINGS`. Match workbook IDs to GTFS `stop_code` by default, to `stop_key` from `--settings-dir`, or explicitly via `--primary-stop-key stop_id`. The profile supplies the GTFS key only. Point layers use the joiner's `StopId` and `StopNum` fields. Route labels are matched as trimmed text. Check changed identifiers before drawing conclusions.
+
+- Open `review.md` for matched boardings and the number of comparable stops. Each pair can have different matched stops. These estimates cover observed stops and cannot establish causation or changes in unique riders.
+- Check `periods/<label>/` for reconciliation, unmatched rows and count issues. The [stop ridership joiner](scripts/ridership_tools/stops_ridership_joiner_gpd.py) prepares each workbook once. Its cell policies still apply. By default a blank count cell on an observed row counts as zero and malformed values stop the run. A missing observation or inventory match at either endpoint leaves the change blank.
+- `overall/` compares the first and last periods. With three or more inputs, `pairs/01/`, `pairs/02/` and so on compare each consecutive pair. Tables show boardings, alightings and combined activity, with net and percent changes. Percentages require a positive baseline. The CSV retains unlocated rows. Maps use the latest usable location. Moves over 75 feet between successive available locations are flagged by default. Use `--move-threshold-ft` to adjust the distance.
+- Use `--no-split-by-route` to omit route-stop tables or `--no-gpkg` to omit maps. The standalone joiner still accepts `PERIOD_INPUTS` for its original first-to-last report.
+
+The current post-check covers ridership workbooks. [Delivery checks](https://github.com/fraction-owl/transit_planning_with_python/issues/473) and [observed operating performance](https://github.com/fraction-owl/transit_planning_with_python/issues/474) remain separate follow-ups.
+
 ## Check a historical archive
 
 Set `gtfs_current` to the current feed or a folder with exactly one feed. The existing `gtfs` setting still works. Set `gtfs_historical` to a separate folder of prior ZIPs or extracted feeds to enable the history profile. The archive compares complete schedules, including internal routes. Set `archive_operating_days` to seven flags starting with Monday, for example `1111100` for weekday service.
