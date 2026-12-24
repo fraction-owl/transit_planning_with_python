@@ -15,8 +15,8 @@ Prepare the input folder:
        boardings for the row) and DAYS (service days covered by the row).
     4. Remove report titles, repeated headers, footer calculations, subtotals,
        grand totals and duplicate records. Keep separate schedule rows covering
-       different days. The script adds their boardings and days. It rejects
-       repeated detail rows and route totals over the month's calendar days.
+       different days. A route up to 0.05 service day over the calendar month
+       triggers a warning. Larger overages and duplicate rows stop the run.
        Rows with only one populated cell or a ROUTE_NAME of Total, Subtotal
        or Grand Total are skipped with a warning. Blank rows are ignored.
 
@@ -211,6 +211,7 @@ REQUIRE_RUN_LOG: bool = True
 
 # Required columns for this simplified workflow.
 REQUIRED_COLS: Final[list[str]] = ["ROUTE_NAME", "SERVICE_PERIOD", "MTH_BOARD", "DAYS"]
+SERVICE_DAY_TOLERANCE: Final[float] = 0.05
 
 # Month-token lookup (full names and 3-letter abbreviations -> month number),
 # plus a regex that finds any of them as a whole word, longest-first.
@@ -493,7 +494,21 @@ def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
     month = parse_month(period)
     limit = calendar.monthrange(month.year, month.month)[1]
     days = out.loc[detail].groupby("ROUTE_NAME")["DAYS"].sum(min_count=1)
-    excessive = days[days > limit]
+    # Compare at fixed precision so floating-point noise cannot move the cutoff.
+    overage = (days - limit).round(9)
+    minor = days[(overage > 0) & (overage <= SERVICE_DAY_TOLERANCE)]
+    if not minor.empty:
+        details = ", ".join(f"{route} ({total:g} days)" for route, total in minor.items())
+        logging.warning(
+            "%s: %s has %d calendar days. Check DAYS for routes %s. "
+            "Overage within %g day. Using reported DAYS unchanged.",
+            path.name,
+            period,
+            limit,
+            details,
+            SERVICE_DAY_TOLERANCE,
+        )
+    excessive = days[overage > SERVICE_DAY_TOLERANCE]
     if not excessive.empty:
         for route, total in excessive.items():
             logging.error(
