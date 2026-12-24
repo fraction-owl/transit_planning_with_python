@@ -1178,7 +1178,8 @@ def compute_route_change(
             sys_yoy = monthly_yoy_pct(systemwide_by_sp[sp], expected_months)
             out[f"{spl}_sys_rolling_pct"] = rolling_mean_yoy(sys_yoy)
 
-    out = out.reset_index(names="period_dt")
+    # ArcGIS Pro can ship pandas versions older than 1.5, which lack reset_index(names=...).
+    out = out.rename_axis("period_dt").reset_index()
     out.insert(0, "route", route)
     out.insert(2, "period", out["period_dt"].apply(format_month))
     return out
