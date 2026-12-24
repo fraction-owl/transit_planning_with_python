@@ -236,6 +236,24 @@ def _weekday_rows(rows: list[tuple[str, float | None, float | None]]) -> pd.Data
     return df
 
 
+def test_empty_routes_exports_every_route_but_totals_and_blanks() -> None:
+    raw = _weekday_rows([(r, 100, 20) for r in ("202", "101", "TOTAL", "NAN", "")])
+
+    with patch.object(mod, "ROUTES", []), patch.object(mod, "SERVICE_PERIODS", ["Weekday"]):
+        assert mod.resolve_routes(raw) == ["101", "202"]
+        assert mod.resolve_routes(raw.iloc[0:0]) == []
+        monthly_long, _ = mod.aggregate_monthly_long(raw, [datetime(2026, 1, 1)])
+
+    assert monthly_long["route"].tolist() == ["101", "202"]
+
+
+def test_listed_routes_are_used_as_given() -> None:
+    raw = _weekday_rows([("101", 100, 20), ("TOTAL", 100, 20)])
+
+    with patch.object(mod, "ROUTES", ["TOTAL", "999"]):
+        assert mod.resolve_routes(raw) == ["TOTAL", "999"]
+
+
 def test_aggregate_monthly_long_keeps_all_blank_entry_blank() -> None:
     dt = datetime(2026, 1, 1)
     raw = _weekday_rows([("101", None, None), ("101", None, None)])

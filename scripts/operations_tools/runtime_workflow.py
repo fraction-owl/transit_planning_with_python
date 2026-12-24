@@ -79,7 +79,10 @@ GTFS_SERVICE_DATE = "2025-11-10"
 RUNTIME_PATH = PROJECT_DIR + r"\raw_data\runtime_prepared.csv"
 TIMEPOINT_PATH = PROJECT_DIR + r"\output_clean_data\timepoint_prepared.xlsx"
 OUTPUT_DIR = PROJECT_DIR + r"\output"
-ROUTES = ("798", "983", "952", "RIBS4")  # RIB4 is normalized to RIBS4 in every input.
+# Routes to analyze, by route_short_name or route_id. Empty: every route in the inputs
+# of the selected STAGES. A listed route that GTFS cannot supply cleanly stops the
+# GTFS stage; with no list, such a route is left out of GTFS output with a warning.
+ROUTES: tuple[str, ...] = ()  # e.g. ("101", "202")
 STAGES = (1, 2, 3, 4)  # Set (1,) to export GTFS only; no CLEVER files are needed.
 DATE_START = ""
 DATE_END = ""
@@ -564,13 +567,14 @@ def load_clever(path: Path, cfg: Settings, required: Sequence[str]) -> pd.DataFr
     frame = _prepared_table(path, PREPARED_SHEET, cfg.output_dir / "input_cache")
     _check_columns(frame, ["date", "route", "direction", "trip_id", *required], "CLEVER", path)
     frame["route"] = frame.route.map(route_label)
-    frame = frame.loc[frame.route.isin({route_label(r) for r in cfg.routes})].copy()
+    if cfg.routes:
+        frame = frame.loc[frame.route.isin({route_label(r) for r in cfg.routes})].copy()
     frame["direction"] = frame.direction.str.upper().str.strip()
     frame["date"] = parse_datetimes(frame.date).dt.normalize()
-    bad = frame.date.isna() | frame.trip_id.eq("") | frame.direction.eq("")
+    bad = frame.date.isna() | frame.route.eq("") | frame.trip_id.eq("") | frame.direction.eq("")
     if bad.any():
         logging.warning(
-            "%s: excluded %d rows with invalid dates or blank trip/direction keys.",
+            "%s: excluded %d rows with invalid dates or blank route/trip/direction keys.",
             path.name,
             int(bad.sum()),
         )
@@ -591,7 +595,12 @@ def load_clever(path: Path, cfg: Settings, required: Sequence[str]) -> pd.DataFr
         np.where(frame.date.dt.dayofweek.eq(5), "Saturday", "Sunday"),
     )
     frame = frame.drop_duplicates().reset_index(drop=True)
-    logging.info("%s: selected %d rows for %s.", path.name, len(frame), ", ".join(cfg.routes))
+    logging.info(
+        "%s: selected %d rows for %s.",
+        path.name,
+        len(frame),
+        ", ".join(cfg.routes) or "all routes",
+    )
     return frame
 
 
@@ -790,7 +799,12 @@ def clock(value: str) -> float:
 
 
 def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
-    """Build the reference timetable and full-system block order for one service date."""
+    """Build the reference timetable and full-system block order for one service date.
+
+    With routes listed in ``cfg.routes``, a problem in one of them raises
+    ValueError. With none listed, every route running that date is read and a
+    route with a problem is left out with a warning.
+    """
     tables = {
         name: read_table(
             cfg.gtfs_path, name + ".txt", name not in ("calendar", "calendar_dates", "frequencies")
@@ -832,8 +846,26 @@ def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
     routes["label"] = routes.label.map(route_label)
     # Accept either an agency route_id or its public route_short_name.
     requested = {route_label(r) for r in cfg.routes}
+
+    def reject(bad_routes: Iterable[str], problem: str) -> None:
+        """Stop on a problem in a listed route; without a list, leave the routes out."""
+        dropped = requested.intersection(bad_routes)
+        if not dropped:
+            return
+        if cfg.routes:
+            raise ValueError(problem)
+        logging.warning("GTFS: left out route(s) %s. %s", ", ".join(sorted(dropped)), problem)
+        requested.difference_update(dropped)
+
     selected_ids = {}
-    for label in requested:
+    if not cfg.routes:
+        running = routes.loc[routes.route_id.isin(trips.route_id)]
+        requested.update(running.label)
+        reject(
+            running.loc[running.label.duplicated(keep=False), "label"],
+            "Several route_ids share the name; list the route_id in ROUTES to export one.",
+        )
+    for label in sorted(requested) if cfg.routes else ():
         selected = routes.loc[routes.label.eq(label) | routes.route_id.map(route_label).eq(label)]
         if len(selected) != 1:
             raise ValueError(f"Route {label} must identify exactly one GTFS route.")
@@ -844,8 +876,10 @@ def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
     trips["block"] = trips.get("block_id", pd.Series("", index=trips.index))
     trips["headsign"] = trips.get("trip_headsign", pd.Series("", index=trips.index))
     frequency_ids = set(tables["frequencies"].trip_id) if not tables["frequencies"].empty else set()
-    if trips.loc[trips.route.isin(requested), "trip_id"].isin(frequency_ids).any():
-        raise ValueError("Selected routes use frequencies.txt; expand those trips before export.")
+    reject(
+        trips.loc[trips.trip_id.isin(frequency_ids), "route"],
+        "Selected routes use frequencies.txt; expand those trips before export.",
+    )
     times = tables["stop_times"].loc[tables["stop_times"].trip_id.isin(trips.trip_id)].copy()
     times["sequence"] = pd.to_numeric(times.stop_sequence, errors="coerce")
     invalid_ids = set(
@@ -884,9 +918,11 @@ def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
                 trips.loc[current.Index, "layover_status"] = (
                     "Different stops: deadhead split unknown"
                 )
+    reject(
+        trips.loc[trips.bad, "route"],
+        "Selected GTFS trips have invalid endpoints or stop sequences.",
+    )
     trips = trips.loc[trips.route.isin(requested)].copy()
-    if trips.bad.any():
-        raise ValueError("Selected GTFS trips have invalid endpoints or stop sequences.")
     times = times.loc[times.trip_id.isin(trips.trip_id)].copy()
     edges = times.groupby("trip_id").cumcount().eq(0) | times.groupby("trip_id").cumcount(
         ascending=False
@@ -895,12 +931,16 @@ def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
     # Retain a scheduled dwell stop even if it is not a GTFS timepoint.
     times = times.loc[edges | exact | times.departure.gt(times.arrival)].copy()
     times["holding"] = times.departure - times.arrival
-    if (
-        (~np.isfinite(times[["arrival", "departure"]]).all(axis=1)).any()
-        or times.holding.lt(0).any()
-        or times.arrival.lt(times.groupby("trip_id").departure.shift()).any()
-    ):
-        raise ValueError("GTFS timepoints have missing, negative or nonmonotonic times.")
+    trip_routes = trips.set_index("trip_id").route
+    bad_times = (
+        ~np.isfinite(times[["arrival", "departure"]]).all(axis=1)
+        | times.holding.lt(0)
+        | times.arrival.lt(times.groupby("trip_id").departure.shift())
+    )
+    reject(
+        times.loc[bad_times, "trip_id"].map(trip_routes),
+        "GTFS timepoints have missing, negative or nonmonotonic times.",
+    )
     times["seq"] = times.groupby("trip_id").cumcount() + 1
     times["count"] = times.groupby("trip_id").stop_id.transform("size")
     stops = tables["stops"].copy()
@@ -911,12 +951,18 @@ def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
         how="left",
         validate="many_to_one",
     )
-    if times.stop_name.isna().any():
-        raise ValueError("GTFS stop_times references an unknown stop.")
+    reject(
+        times.loc[times.stop_name.isna(), "trip_id"].map(trip_routes),
+        "GTFS stop_times references an unknown stop.",
+    )
     paths = times.groupby("trip_id").stop_id.agg(tuple)
     trips["point_ids"] = trips.trip_id.map(paths)
-    if trips.point_ids.isna().any() or trips.point_ids.map(len).lt(2).any():
-        raise ValueError("Every selected trip needs at least two scheduled timepoints.")
+    too_few = ~trips.point_ids.map(lambda ids: isinstance(ids, tuple) and len(ids) > 1).astype(bool)
+    reject(
+        trips.loc[too_few, "route"], "Every selected trip needs at least two scheduled timepoints."
+    )
+    trips = trips.loc[trips.route.isin(requested)].copy()
+    times = times.loc[times.trip_id.isin(trips.trip_id)].copy()
     trips["pattern"] = ""
     for _, group in trips.groupby(["route", "direction"]):
         patterns = {path: "P" + str(i + 1) for i, path in enumerate(sorted(set(group.point_ids)))}
@@ -968,12 +1014,29 @@ def build_gtfs_sheets(schedule: dict[str, pd.DataFrame], route: str) -> list[She
     return sheets
 
 
+class PointLookup(NamedTuple):
+    """Schedule points indexed once, because matching looks them up for every observed trip."""
+
+    codes: set[str]
+    by_trip: dict[Any, pd.DataFrame]
+
+
+def point_lookup(schedule: dict[str, pd.DataFrame] | None) -> PointLookup:
+    """Index the stop identifiers and the points of each trip in the schedule."""
+    if schedule is None:
+        return PointLookup(set(), {})
+    points = schedule["points"]
+    codes = (set(points.stop_id) | set(points.stop_code)) - {""}
+    return PointLookup(codes, dict(list(points.groupby("trip_id"))))
+
+
 def match_points(
     schedule: dict[str, pd.DataFrame] | None,
     route: str,
     scheduled: list[float],
     source_codes: list[str],
     tolerance: float,
+    points: PointLookup,
     require_terminal: bool = True,
 ) -> pd.DataFrame | None:
     """Optionally enrich one CLEVER trip using a unique timetable/ordered-stop match.
@@ -984,8 +1047,6 @@ def match_points(
     if schedule is None or len(scheduled) < 2 or not np.isfinite(scheduled).all():
         return None
     roster = schedule["trips"]
-    known_codes = set(schedule["points"].stop_id) | set(schedule["points"].stop_code)
-    known_codes.discard("")
     candidates = roster.loc[
         roster.route.eq(route) & roster.start.sub(scheduled[0]).abs().le(tolerance)
     ]
@@ -993,14 +1054,14 @@ def match_points(
         candidates = candidates.loc[candidates.end.sub(scheduled[-1]).abs().le(tolerance)]
     solutions = []
     for trip in candidates.itertuples():
-        target = schedule["points"].loc[schedule["points"].trip_id.eq(trip.trip_id)].copy()
+        target = points.by_trip[trip.trip_id].copy()
         paths = [[]]
         for i, (minute, code) in enumerate(zip(scheduled, source_codes)):
             allowed = target.arrival.sub(minute).abs().le(tolerance) | target.departure.sub(
                 minute
             ).abs().le(tolerance)
             direct = target.stop_id.eq(code) | target.stop_code.eq(code)
-            if code in known_codes:
+            if code in points.codes:
                 allowed &= direct
             if i == 0:
                 allowed &= target.seq.eq(1)
@@ -1162,6 +1223,7 @@ def build_observations(
         if runtime is not None and not runtime.empty
         else {}
     )
+    points = point_lookup(schedule)
     rows, matched_count, source_count = [], 0, 0
     groups = frame.groupby(["date", "route", "direction", "day_type", "trip_id"], sort=False)
     for key, group in groups:
@@ -1188,7 +1250,13 @@ def build_observations(
         source_codes = [row["timepoint_id"] for row in data]
         raw_minutes = [service_minute(value, date) for value in scheduled]
         enriched = match_points(
-            schedule, route, raw_minutes, source_codes, cfg.match_tolerance, require_terminal=False
+            schedule,
+            route,
+            raw_minutes,
+            source_codes,
+            cfg.match_tolerance,
+            points,
+            require_terminal=False,
         )
         schedule_basis = (
             "GTFS" if enriched is not None else "CLEVER passing times (verify event meaning)"
@@ -1844,12 +1912,27 @@ def direction_partitions(
                 if not roster.empty
                 else roster
             )
-            sub_schedule = {"trips": selected, "points": schedule["points"]}
+            points = schedule["points"]
+            if not selected.empty:
+                points = points.loc[points.trip_id.isin(selected.trip_id)]
+            sub_schedule = {"trips": selected, "points": points}
         selected_frames = [
             frame.loc[frame._book_direction.eq(direction)].drop(columns="_book_direction")
             for frame in frames
         ]
         yield direction, sub_schedule, selected_frames[0], selected_frames[1]
+
+
+def file_labels(routes: Iterable[str]) -> dict[str, str]:
+    """Map each route to a distinct label that is safe in a workbook file name."""
+    labels: dict[str, str] = {}
+    for route in routes:
+        base = "".join(c if c.isalnum() or c in "_-" else "_" for c in route)
+        label, number = base, 2
+        while label in labels.values():
+            label, number = f"{base}_{number}", number + 1
+        labels[route] = label
+    return labels
 
 
 def run(cfg: Settings) -> dict[str, object]:
@@ -1881,7 +1964,10 @@ def run(cfg: Settings) -> dict[str, object]:
     tables: dict[str, list[pd.DataFrame]] = {}
     try:
         logging.info(
-            "Routes: %s | stages %s | trim %.0f%% each tail.", routes, cfg.stages, cfg.trim * 100
+            "Routes: %s | stages %s | trim %.0f%% each tail.",
+            ", ".join(routes) or "all",
+            cfg.stages,
+            cfg.trim * 100,
         )
         logging.warning(
             "Use observation dates representative of the timetable, season and day type."
@@ -1918,6 +2004,17 @@ def run(cfg: Settings) -> dict[str, object]:
                 logging.exception("Segment calculation failed.")
                 for stage in set(cfg.stages) & {3, 4}:
                     status[stage] = "FAILED: " + str(exc)
+        if not routes:
+            sources = [trips, segments]
+            if schedule is not None and 1 in cfg.stages:
+                sources.append(schedule["trips"])
+            routes = tuple(
+                sorted({name for table in sources if not table.empty for name in table.route})
+            )
+            if not routes:
+                raise ValueError("ROUTES is empty and the selected stages found no routes.")
+            logging.info("Exporting %d route(s): %s", len(routes), ", ".join(routes))
+        labels = file_labels(routes)
         for route, direction, selected_schedule, selected_trips, selected_segments in (
             (name, *partition)
             for name in routes
@@ -1952,7 +2049,7 @@ def run(cfg: Settings) -> dict[str, object]:
             elif 3 in cfg.stages and not route_status.get(3, "").startswith("FAILED"):
                 route_status[3] = "No selected segments"
             sheets.append(notes(cfg, route, direction, route_status))
-            path = output / f"route_{route}_{direction}_runtime.xlsx"
+            path = output / f"route_{labels[route]}_{direction}_runtime.xlsx"
             write_book(path, sheets)
             files.append(path)
             logging.info("Wrote %s", path)

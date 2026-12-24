@@ -1,10 +1,10 @@
-"""Subset and summarize NTD monthly ridership for selected routes (config-driven).
+"""Summarize NTD monthly ridership for all or selected routes (config-driven).
 
 Workbooks are discovered by scanning DATA_ROOT (matching ntd_anchor_builder.py): each
 file is assumed to hold a single worksheet, and its month/year are parsed from the
 filename (full or 3-letter month, 4-digit year, in any order or separator). The script
-filters to configured routes and exports per-route monthly Weekday/Saturday/Sunday
-totals and per-day averages, with trend plots.
+exports per-route monthly Weekday/Saturday/Sunday totals and per-day averages, with
+trend plots.
 
 It logs warnings for a requested month with no workbook, a missing workbook file, a
 missing or partly blank route-month-service period (its totals understate the month),
@@ -92,8 +92,9 @@ WORKBOOK_GLOB: Final[str] = "*.xlsx"
 START_MONTH: Final[str] = ""
 END_MONTH: Final[str] = ""
 
-# Route subset.
-ROUTES: Final[list[str]] = ["101", "202", "303"]
+# Routes to export (empty exports every route found in the workbooks, except
+# rows matching SYSTEMWIDE_EXCLUDE_ROUTES_REGEX and rows with no route name).
+ROUTES: Final[list[str]] = []  # e.g. ["101", "202"]
 
 # Service periods expected.
 SERVICE_PERIODS: Final[list[str]] = ["Weekday", "Saturday", "Sunday"]
@@ -151,8 +152,9 @@ SYSTEMWIDE_BAND_PCT: Final[float] = 10.0
 
 # Routes whose normalised name matches this (case-insensitive) regex are dropped
 # before the systemwide aggregation, guarding against subtotal / grand-total /
-# non-fixed-route rows that would otherwise double-count. The per-route subset is
-# unaffected (it is filtered to ROUTES). Set to "" to disable the guard.
+# non-fixed-route rows that would otherwise double-count. When ROUTES is empty they
+# get no per-route outputs either; a route listed in ROUTES is always exported.
+# Set to "" to disable the guard.
 SYSTEMWIDE_EXCLUDE_ROUTES_REGEX: Final[str] = r"^(TOTAL|TOTALS|SYSTEM|SYSTEMWIDE|ALL|GRANDTOTAL)$"
 
 # Weekday holidays to subtract from the WEEKDAY service-day count before its YoY is
@@ -453,6 +455,24 @@ def load_raw(workbooks: dict[str, Path], periods: list[str]) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True)
 
 
+def resolve_routes(raw: pd.DataFrame) -> list[str]:
+    """Return the routes to export: ROUTES, or every route in ``raw`` if it is empty.
+
+    When ROUTES is empty, names matching SYSTEMWIDE_EXCLUDE_ROUTES_REGEX and
+    blank names (which :func:`normalise_route` turns into "" or "NAN") are left
+    out, since they are not routes.
+    """
+    if ROUTES:
+        return list(ROUTES)
+    if raw.empty:
+        return []
+    names = set(raw["ROUTE_NAME"].dropna().astype(str)) - {"", "NAN"}
+    if SYSTEMWIDE_EXCLUDE_ROUTES_REGEX.strip():
+        pat = re.compile(SYSTEMWIDE_EXCLUDE_ROUTES_REGEX, re.IGNORECASE)
+        names = {name for name in names if not pat.fullmatch(name)}
+    return sorted(names)
+
+
 def load_service_change_dates(
     path: Path | None, first_month: datetime, last_month: datetime
 ) -> list[datetime]:
@@ -576,9 +596,10 @@ def aggregate_monthly_long(
         monthly_long: one row per (route, period_dt, service_period)
         observed_keys: set of (route, period_dt, service_period) observed in raw aggregates
     """
+    routes = resolve_routes(raw)
     if raw.empty:
         idx = pd.MultiIndex.from_product(
-            [ROUTES, expected_months, SERVICE_PERIODS],
+            [routes, expected_months, SERVICE_PERIODS],
             names=["route", "period_dt", "service_period"],
         )
         monthly_long = idx.to_frame(index=False)
@@ -597,7 +618,7 @@ def aggregate_monthly_long(
     )
 
     idx = pd.MultiIndex.from_product(
-        [ROUTES, expected_months, SERVICE_PERIODS],
+        [routes, expected_months, SERVICE_PERIODS],
         names=["route", "period_dt", "service_period"],
     )
     monthly_long = (
@@ -1565,7 +1586,12 @@ def main() -> int:
     # Read every route once; the route subset and the systemwide comparison are
     # both derived from this single read.
     raw_all = load_raw(workbooks, periods)
-    raw = raw_all[raw_all["ROUTE_NAME"].isin(set(ROUTES))].copy()
+    routes = resolve_routes(raw_all)
+    if not routes:
+        logging.error("ROUTES is empty and no routes were found in the workbooks.")
+        return 1
+    logging.info("Exporting %d route(s).", len(routes))
+    raw = raw_all[raw_all["ROUTE_NAME"].isin(set(routes))].copy()
 
     monthly_long, observed_keys = aggregate_monthly_long(raw, expected_months)
     flags = flag_outages(monthly_long, expected_months, observed_keys, available_months)
@@ -1603,12 +1629,12 @@ def main() -> int:
             systemwide_by_sp = compute_systemwide_perday_by_sp(
                 raw_all, holiday_counts, monthly_long[is_fixed]
             )
-        for route in ROUTES:
+        for route in routes:
             change_by_route[route] = compute_route_change(
                 route, cleaned_long, systemwide_by_sp, expected_months, holiday_counts
             )
 
-    for route in ROUTES:
+    for route in routes:
         export_route(route, monthly_long, wide, flags, change_by_route.get(route), change_dates)
 
     combined_dir = OUTPUT_ROOT / "_combined"

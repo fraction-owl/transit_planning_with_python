@@ -207,6 +207,49 @@ def test_run_by_route_skips_route_without_service(
     assert "Skipping route 202" in caplog.text
 
 
+def test_routes_to_run_defaults_to_every_named_route(
+    mod: types.ModuleType, feed: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (feed / "routes.txt").write_text("route_id,route_short_name\nR2,202\nR1,101\nR3,\n")
+    with caplog.at_level(logging.WARNING):
+        assert mod._routes_to_run(str(feed), []) == ["101", "202"]
+        assert mod._routes_to_run(str(feed), None) == ["101", "202"]
+    assert "1 route(s) with no route_short_name" in caplog.text
+    assert mod._routes_to_run(str(feed), ["202"]) == ["202"]
+
+    (feed / "routes.txt").write_text("route_id,route_short_name\nR1,\n")
+    with pytest.raises(ValueError, match="needs route_short_name"):
+        mod._routes_to_run(str(feed), [])
+
+
+def test_route_without_any_trips_is_skippable(mod: types.ModuleType, feed: Path) -> None:
+    (feed / "routes.txt").write_text("route_id,route_short_name\nR1,101\nR9,909\n")
+    with pytest.raises(mod.RoutesNotInServiceError, match="909"):
+        _stop_ids(mod, feed, ["909"], [])
+
+
+def test_main_runs_every_route_when_none_are_listed(
+    mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch, feed: Path
+) -> None:
+    log_path = _configure_full_run(mod, monkeypatch, feed)
+    monkeypatch.setattr(mod, "GTFS_ROUTE_SHORT_NAMES", [])
+    ran: list[list[str]] = []
+
+    def fake_run(
+        folder: str, routes: list[str], service_ids: list[str], **kwargs: object
+    ) -> pd.DataFrame:
+        ran.append(routes)
+        return pd.DataFrame({"route_short_name": ["101"], "total_pop": [5]})
+
+    monkeypatch.setattr(mod, "_run_by_route", fake_run)
+    assert mod.main() == 0
+    assert ran == [["101", "202"]]
+    runlog = log_path.read_text(encoding="utf-8")
+    assert re.search(r"^Routes:\s+all$", runlog, re.M)
+    assert re.search(r"^Routes with results:\s+1 of 2$", runlog, re.M)
+    assert re.search(r"^Routes skipped:\s+202$", runlog, re.M)
+
+
 # ---------------------------------------------------------------------------
 # Projected buffer location
 # ---------------------------------------------------------------------------
