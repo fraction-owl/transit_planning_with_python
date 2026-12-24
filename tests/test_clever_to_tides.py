@@ -133,6 +133,9 @@ def test_runtime_only_and_missing_vehicle(tmp_path: Path, feed: Path) -> None:
     args = ["--folder", str(raw), "--gtfs", str(feed), "--output", str(dest)]
     assert conversion.main(args) == 0
     assert pd.read_csv(dest / "source_files.csv").vehicle_blank_in_window.sum() == 1
+    rejects = pd.read_csv(dest / "rejected_runtime.csv")
+    assert rejects.reason.tolist() == ["missing_vehicle"]
+    assert "Operator" not in rejects
     assert len(pd.read_csv(dest / "trips_performed.csv")) == 1
     assert not (dest / "stop_visits.csv").exists()
 
@@ -240,3 +243,80 @@ def test_missing_split_directory(tmp_path: Path) -> None:
     (tmp_path / "runtime").mkdir()
     with pytest.raises(ValueError, match="stop_events"):
         conversion.load(tmp_path, tmp_path, [], split_folders=True)
+
+
+@pytest.mark.parametrize("selection", ["both", "visits", "runtime"])
+@pytest.mark.parametrize("formats", ["csv", "parquet", "both"])
+@pytest.mark.parametrize("with_gtfs", [True, False])
+def test_table_and_format_choices(
+    tmp_path: Path, feed: Path, selection: str, formats: str, with_gtfs: bool
+) -> None:
+    if formats != "csv":
+        pytest.importorskip("pyarrow")
+    raw = tmp_path / "inputs"
+    raw.mkdir()
+    out = tmp_path / "outputs"
+    args = ["--folder", str(raw), "--output", str(out), "--no-run-log", "--no-diagnostics"]
+    if with_gtfs:
+        args += ["--gtfs", str(feed)]
+    if formats != "csv":
+        args += ["--parquet"]
+    if formats == "parquet":
+        args += ["--no-csv"]
+    names = []
+    if selection != "visits":
+        runtime().iloc[[1]].to_csv(raw / "runs.csv", index=False)
+        names.append("trips_performed")
+    else:
+        args += ["--no-trips-performed"]
+    if selection != "runtime":
+        (raw / "visits.csv").write_text(
+            "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,"
+            "Scheduled Passing Time\n"
+            "1/5/2026,09:10 200,B,02,1,005,1/5/2026 09:12,1/5/2026 09:10\n"
+        )
+        names.append("stop_visits")
+    else:
+        args += ["--no-stop-visits"]
+    assert conversion.main(args) == 0
+    suffixes = ["csv", "parquet"] if formats == "both" else [formats]
+    assert {p.name for p in out.iterdir()} == {f"{n}.{ext}" for n in names for ext in suffixes}
+    for path in out.iterdir():
+        data = pd.read_csv(path, dtype=str) if path.suffix == ".csv" else pd.read_parquet(path)
+        assert data.vehicle_id.tolist() == ["02"]
+        assert data.trip_id_performed.tolist() == [
+            "perf_" + conversion.stable_id("2026-01-05", "200", "02")
+        ]
+        if path.stem == "trips_performed":
+            assert data.trip_id_scheduled.fillna("").tolist() == ["002" if with_gtfs else ""]
+        else:
+            assert data.stop_id.tolist() == ["005"]
+
+
+def test_zip_directory_overlap(tmp_path: Path, feed: Path) -> None:
+    from zipfile import ZipFile
+
+    folder = tmp_path / "feeds"
+    folder.mkdir()
+    for name in ["one.zip", "two.ZIP"]:
+        with ZipFile(folder / name, "w") as z:
+            for f in feed.iterdir():
+                z.write(f, f.name)
+    days = {"2026-01-05", "2026-01-06"}
+    first, second = conversion.active_schedules(folder, days, {"B"}, None)
+    assert first[2].trip_id.tolist() == ["002"]
+    assert second[2].empty
+    with ZipFile(folder / "new.zip", "w") as z:
+        for f in feed.iterdir():
+            z.writestr(f.name, f.read_text().replace("loop", "other"))
+    with pytest.raises(ValueError, match="Conflicting GTFS schedules"):
+        list(conversion.active_schedules(folder, days, {"B"}, None))
+
+
+def test_codec_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def write(self: pd.DataFrame, path: object, **kwargs: object) -> None:
+        if kwargs["compression"] == "zstd":
+            raise NotImplementedError("ZSTD codec support not built")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", write)
+    assert conversion.parquet_compression() == "snappy"
