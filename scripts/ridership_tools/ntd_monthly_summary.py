@@ -27,18 +27,26 @@ Typical usage:
         import ntd_monthly_summary as ntd
         ntd.main(r"C:\reports\ntd_monthly_config.txt")
 
-Prepare each configured worksheet:
+Prepare one workbook per month:
+    Copy the combined monthly detail as values into a new single-sheet .xlsx file.
+    In [periods], use MMM-YYYY = filename.xlsx | worksheet name. The name must
+    match the only worksheet. Extra sheets, including hidden ones, stop the run.
     Put the column names in row 1 and keep only monthly detail rows. Remove report
     titles, repeated headers, totals and footer calculations. If the sheet already
     combines Weekday, Saturday and Sunday, do not append those rows again.
     Keep distinct schedules that cover different days. The analysis stops for
     duplicate detail rows or when a route's DAYS exceed the month's calendar days.
+    Use Weekday, Saturday or Sunday for SERVICE_PERIOD. Other values are logged
+    and skipped. A month with no usable detail rows stops the run.
 
 Notes:
     Blank, zero and negative values are flagged by the rules of
     ntd_monthly_trends_export.py. Rows are summed to one entry per route, month and
     service period, and an entry is flagged when a row lacks MTH_BOARD or DAYS,
     DAYS is 0, boardings are 0 on service days, or either value is negative.
+    On service days, provide finite positive MTH_REV_HOURS, ASCH_TRIPS and
+    REV_MILES, and finite nonnegative MTH_PASS_MILES. An invalid value in
+    any schedule flags the entire route, month and service period.
     Flagged entries stay in the detailed CSVs and monthly workbook, named in their
     DATA_FLAGS column, and are listed in outage_flags.csv. They are left out of the
     route and service-type summaries, the service-day counts and the trend flags.
@@ -405,9 +413,18 @@ def parse_config(
                 f"unknown settings={sorted(actual - expected)}."
             )
 
+    data_root = config_path(parser.get("paths", "data_root"), base_dir or source_path.parent)
     periods: dict[str, PeriodSpec] = {}
+    workbook_months: dict[Path, str] = {}
     for label, value in sorted(parser.items("periods"), key=lambda item: parse_period(item[0])):
         filename, sheet = split_pair(value, f"[periods] {label}")
+        path = (data_root / filename).resolve()
+        if path in workbook_months:
+            raise ConfigError(
+                f"[periods] assigns {filename!r} to both {workbook_months[path]} and {label}. "
+                "Use a separate single-sheet workbook for each month."
+            )
+        workbook_months[path] = label
         periods[label] = PeriodSpec(filename, sheet)
     if not periods:
         raise ConfigError("[periods]: configure at least one workbook.")
@@ -481,7 +498,7 @@ def parse_config(
     return AppConfig(
         source_path=source_path,
         source_text=source_text,
-        data_root=config_path(parser.get("paths", "data_root"), base_dir or source_path.parent),
+        data_root=data_root,
         output_dir=config_path(parser.get("paths", "output_dir"), base_dir or source_path.parent),
         periods=periods,
         time_windows=windows,
@@ -579,7 +596,19 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
 
         # --- load ---------------------------------------------------------- #
         try:
-            df = pd.read_excel(path, sheet_name=spec.sheet)
+            with pd.ExcelFile(path) as book:
+                if len(book.sheet_names) != 1:
+                    raise ValueError(
+                        f"Found {len(book.sheet_names)} worksheets. Copy the combined monthly "
+                        "detail as values into a single-sheet .xlsx file. Leave out summaries "
+                        "and totals."
+                    )
+                if book.sheet_names[0] != spec.sheet:
+                    raise ValueError(
+                        f"The only worksheet is {book.sheet_names[0]!r}. "
+                        "Update [periods] or rename the worksheet to match."
+                    )
+                df = pd.read_excel(book, sheet_name=0)
         except ValueError as exc:
             raise ValueError(
                 f"{period}: cannot read {spec.filename!r}, sheet {spec.sheet!r}: {exc}"
@@ -598,12 +627,27 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         # --- cleansing ----------------------------------------------------- #
         # Rows with blank, zero or negative values are kept and flagged later
         # (see flag_entries), as ntd_monthly_trends_export.py does.
+        source = f"{period}: {spec.filename!r}, sheet {spec.sheet!r}"
         df = df.dropna(subset=["ROUTE_NAME"])
-        df = df[df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)].copy()
+        valid = df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)
+        if not valid.all():
+            skipped = df.loc[~valid, "SERVICE_PERIOD"].fillna("<blank>")
+            examples = ", ".join(
+                f"{i + 2} ({value!r})" for i, value in skipped.head(MAX_LOGGED_ENTRIES).items()
+            )
+            logging.warning(
+                "%s skipped %d rows with unrecognized SERVICE_PERIOD. Excel rows include %s. "
+                "Use Weekday, Saturday or Sunday and rerun to include these rows.",
+                source,
+                len(skipped),
+                examples,
+            )
+        df = df[valid].copy()
+        if df.empty:
+            raise ValueError(f"{source} has no detail rows with a route and valid SERVICE_PERIOD.")
         # Compare whole rows before conversion, including any schedule columns.
         # Filtering keeps the original index, so row 0 is still Excel row 2.
         repeated = df.duplicated(keep=False)
-        source = f"{period}: {spec.filename!r}, sheet {spec.sheet!r}"
         if repeated.any():
             rows = ", ".join(str(i + 2) for i in df.index[repeated])
             raise ValueError(
@@ -633,7 +677,7 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
 
 
 # =============================================================================
-# DATA-QUALITY FLAGS (same rules as ntd_monthly_trends_export.py)
+# DATA-QUALITY FLAGS (shared ridership checks plus summary measures)
 # =============================================================================
 
 
@@ -712,11 +756,29 @@ def find_reporting_gaps(entries: pd.DataFrame) -> pd.DataFrame:
     return gaps.loc[gaps["gap"], ["route", "service_period", "period_dt"]]
 
 
+def summary_metric_flags(raw: pd.DataFrame) -> dict[tuple[str, datetime, str], list[str]]:
+    """Check individual schedules before sums can hide missing or invalid measures."""
+    flags: dict[tuple[str, datetime, str], list[str]] = {}
+    keys = ["ROUTE_NAME", "period_dt", "SERVICE_PERIOD"]
+    for col in ("MTH_REV_HOURS", "ASCH_TRIPS", "REV_MILES", "MTH_PASS_MILES"):
+        if col not in raw:  # Boardings-only callers of flag_entries omit these fields.
+            continue
+        values = pd.to_numeric(raw[col], errors="coerce")
+        invalid = ~values.map(math.isfinite) | values.lt(0)
+        if col != "MTH_PASS_MILES":
+            invalid |= values.eq(0)
+        affected = raw.loc[raw["DAYS"].gt(0) & invalid, keys].drop_duplicates()
+        for key in affected.itertuples(index=False, name=None):
+            flags.setdefault(key, []).append(f"invalid_{col.lower()}")
+    return flags
+
+
 def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
     """List the flagged route-month-service period entries, one row per flag.
 
     Rows are summed to entries with :func:`aggregate_entries` and checked with
-    :func:`entry_flags`. Months a route skipped between months it reported
+    :func:`entry_flags`. Each schedule also passes through :func:`summary_metric_flags`.
+    Months a route skipped between months it reported
     (:func:`find_reporting_gaps`) are added as ``missing_service_period`` with
     blank values. The columns are those of the outage_flags.csv written by
     ntd_monthly_trends_export.py; ``mth_board`` and ``days`` are the entry's sums.
@@ -724,7 +786,9 @@ def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
     """
     if all_data.empty:
         return pd.DataFrame(columns=FLAG_COLUMNS)
-    entries = aggregate_entries(all_data.assign(period_dt=all_data["period"].map(parse_period)))
+    raw = all_data.assign(period_dt=all_data["period"].map(parse_period))
+    entries = aggregate_entries(raw)
+    metric_flags = summary_metric_flags(raw)
     rows = [
         {
             "route": route,
@@ -743,6 +807,7 @@ def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
             entries["missing_value_rows"],
         )
         for flag in entry_flags(board, days, missing_rows)
+        + metric_flags.get((route, period_dt, service_period), [])
     ]
     gaps = find_reporting_gaps(entries)
     rows += [
@@ -1363,9 +1428,8 @@ def run_analysis(config: AppConfig) -> int:
     if all_data.empty:
         raise ValueError("No rows remain after the original workbook filters.")
 
-    # Flag blank, zero and negative entries by the rules of
-    # ntd_monthly_trends_export.py. Flagged entries stay in the detailed outputs,
-    # named in DATA_FLAGS, and are left out of the summaries and trend flags.
+    # Keep flagged entries in the detailed outputs with DATA_FLAGS, and leave
+    # them out of the summaries and trend flags.
     outage_flags = flag_entries(all_data)
     outage_flags.to_csv(config.output_dir / FLAGS_FILENAME, index=False)
     log_flags(outage_flags)

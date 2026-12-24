@@ -467,16 +467,59 @@ def test_service_days_use_configured_month_and_normalized_route(
         mod.read_excel_data(_with_periods(config, ["Feb-2025"], data_root=tmp_path))
 
 
-def test_selected_sheet_keeps_distinct_schedules_and_weights_by_days(
+@pytest.mark.parametrize("hidden", [False, True])
+def test_rejects_extra_sheet_even_when_configured_sheet_exists(
+    tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame, hidden: bool
+) -> None:
+    with pd.ExcelWriter(tmp_path / "Jul-2024.xlsx", engine="openpyxl") as writer:
+        minimal_ntd_df.to_excel(writer, sheet_name="Sheet1", index=False)
+        minimal_ntd_df.to_excel(writer, sheet_name="Other", index=False)
+        if hidden:
+            writer.sheets["Other"].sheet_state = "hidden"
+    with pytest.raises(ValueError, match=r"Jul-2024.xlsx.*2 worksheets.*single-sheet"):
+        mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+
+
+def test_only_sheet_must_match_config(
+    tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame
+) -> None:
+    minimal_ntd_df.to_excel(tmp_path / "Jul-2024.xlsx", sheet_name="Detail", index=False)
+    with pytest.raises(ValueError, match=r"Sheet1.*only worksheet is 'Detail'.*\[periods\]"):
+        mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+
+
+def test_warns_for_unrecognized_service_periods_and_rejects_empty_month(
+    tmp_path: Path,
+    config: mod.AppConfig,
+    minimal_ntd_df: pd.DataFrame,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = _with_periods(config, ["Jul-2024"], data_root=tmp_path)
+    path = tmp_path / "Jul-2024.xlsx"
+    rows = minimal_ntd_df.iloc[:3].copy()
+    rows["SERVICE_PERIOD"] = ["Weekday", "Special", None]
+    rows.to_excel(path, index=False)
+    with caplog.at_level(logging.WARNING):
+        data = mod.read_excel_data(config)
+    assert data["Jul-2024"]["SERVICE_PERIOD"].tolist() == ["Weekday"]
+    assert "Jul-2024.xlsx" in caplog.text
+    assert "skipped 2 rows" in caplog.text
+    assert "3 ('Special'), 4 (" in caplog.text
+    assert "Weekday, Saturday or Sunday" in caplog.text
+
+    rows.iloc[1:].to_excel(path, index=False)
+    with pytest.raises(ValueError, match="no detail rows"):
+        mod.read_excel_data(config)
+
+
+def test_single_sheet_keeps_distinct_schedules_and_weights_by_days(
     tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame
 ) -> None:
     rows = minimal_ntd_df.iloc[[0, 0, 0]].copy()
     rows["SCHEDULE_NAME"] = ["First", "Second", "Third"]
     rows["DAYS"] = [5, 5, 10]
     rows["MTH_BOARD"] = [50, 50, 300]
-    with pd.ExcelWriter(tmp_path / "Jul-2024.xlsx", engine="openpyxl") as writer:
-        pd.concat([rows, rows]).to_excel(writer, sheet_name="Other", index=False)
-        rows.to_excel(writer, sheet_name="Sheet1", index=False)
+    rows.to_excel(tmp_path / "Jul-2024.xlsx", sheet_name="Sheet1", index=False)
     data = mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
     assert len(data["Jul-2024"]) == 3
     detail = mod.calculate_derived_columns(data["Jul-2024"].assign(service_type="local"))
@@ -1538,6 +1581,63 @@ def test_main_replays_run_log_into_new_folder(tmp_path: Path, restore_root_log_l
         pd.read_csv(out / "DetailedAllPeriods_for_plotting.csv"),
     )
     assert _run_log_text(out) == original_log
+
+
+@pytest.mark.parametrize("sheet", ["Sheet1", "Other"])
+def test_rejects_workbook_assigned_to_two_months(tmp_path: Path, sheet: str) -> None:
+    path = _write_project(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("aug.xlsx | Sheet1", f"./jul.xlsx | {sheet}"), encoding="utf-8")
+    with pytest.raises(mod.ConfigError, match=r"jul.xlsx.*Jul-2024 and Aug-2024.*separate"):
+        mod.load_config(path)
+    assert mod.main(path, validate_only=True) == 2
+    assert not (tmp_path / "out").exists()
+
+
+def test_bad_schedule_measures_flag_whole_entry_once(minimal_ntd_df: pd.DataFrame) -> None:
+    rows = minimal_ntd_df.iloc[[0, 0, 0, 1]].copy()
+    rows["DAYS"] = [5, 5, 10, 4]
+    rows["MTH_REV_HOURS"] = [0, -1, 40, 10]
+    rows["ASCH_TRIPS"] = [3, 0, 3, 3]
+    rows["REV_MILES"] = [float("inf"), 2, 2, 2]
+    rows["MTH_PASS_MILES"] = [None, 10, 10, 0]
+    flags = mod.flag_entries(rows)
+    assert len(flags) == 4
+    assert set(flags["flag"]) == {
+        "invalid_mth_rev_hours",
+        "invalid_asch_trips",
+        "invalid_rev_miles",
+        "invalid_mth_pass_miles",
+    }
+    assert set(flags["days"]) == {20}
+    marked = mod.mark_flagged_rows(rows, flags)
+    assert marked[mod.DATA_FLAGS_COLUMN].ne("").tolist() == [True, True, True, False]
+
+
+def test_main_reports_invalid_measures_and_excludes_them_from_summaries(
+    tmp_path: Path, restore_root_log_level: None
+) -> None:
+    config_path = _write_project(tmp_path)
+    path = tmp_path / "workbooks" / "aug.xlsx"
+    rows = pd.read_excel(path, dtype=object)
+    rows.loc[0, "MTH_REV_HOURS"] = "unknown"
+    rows.loc[1, "MTH_PASS_MILES"] = -1
+    rows.loc[2, "REV_MILES"] = 0
+    rows.loc[3, "ASCH_TRIPS"] = None
+    rows.to_excel(path, index=False)
+    assert mod.main(config_path) == 0
+    out = tmp_path / "out"
+    flags = pd.read_csv(out / mod.FLAGS_FILENAME, dtype={"route": str})
+    assert _flag_set(flags) == {
+        ("101", "Aug-2024", "Weekday", "invalid_mth_rev_hours"),
+        ("101", "Aug-2024", "Saturday", "invalid_mth_pass_miles"),
+        ("101", "Aug-2024", "Sunday", "invalid_rev_miles"),
+        ("202", "Aug-2024", "Weekday", "invalid_asch_trips"),
+    }
+    detail = pd.read_csv(out / "DetailedAllPeriods_for_plotting.csv")
+    assert detail[mod.DATA_FLAGS_COLUMN].notna().sum() == 4
+    weekday = pd.read_excel(out / "RouteLevelSummary_Weekday.xlsx")
+    assert weekday["DAYS"].tolist() == [22, 22]
 
 
 def test_main_stops_before_reports_on_repeated_paste(
