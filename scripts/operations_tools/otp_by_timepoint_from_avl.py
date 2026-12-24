@@ -108,7 +108,7 @@ PLOT_DPI: int = 160
 
 # TIDES-specific configuration
 OTP_EARLY_MIN: int = -1
-OTP_LATE_MIN: int = 6
+OTP_LATE_MIN: int = 5  # Inclusive, consistent with otp_runtime_from_tides.py
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 
@@ -684,17 +684,18 @@ def preprocess_tides_data(df: pd.DataFrame) -> pd.DataFrame:
     """Convert TIDES operational data (trips+stops) into the internal analysis format.
 
     Performs the following:
-      1. Filters out 'Canceled' trips.
+      1. Keeps scheduled visits.
       2. Keeps only timepoint visits (``timepoint`` TRUE) when the column is present.
-      3. Calculates deviations from scheduled vs actual departure times.
+      3. Scores departures with arrival fallback for missing times.
       4. Classifies each stop visit as On Time, Early, or Late based on OTP thresholds.
       5. Maps TIDES columns to the script's expected internal column names.
     """
     logging.info("Detected TIDES input format. Preprocessing...")
 
-    # Filter out canceled trips if column exists
+    # Match the TIDES runtime report for unmarked and non-scheduled visits.
     if "schedule_relationship" in df.columns:
-        df = df[df["schedule_relationship"].fillna("Scheduled") != "Canceled"].copy()
+        rel = df["schedule_relationship"].astype("string").fillna("").str.strip().str.casefold()
+        df = df.loc[rel.isin(["", "scheduled"])].copy()
 
     # Score timepoints only; ordinary stops would otherwise enter the timepoint report.
     if "timepoint" in df.columns:
@@ -711,6 +712,9 @@ def preprocess_tides_data(df: pd.DataFrame) -> pd.DataFrame:
     # Ensure required date/time columns are parsed
     for col in ["schedule_departure_time", "actual_departure_time"]:
         df[col] = pd.to_datetime(df[col], errors="coerce")
+        arrival = col.replace("departure", "arrival")
+        if arrival in df:
+            df[col] = df[col].fillna(pd.to_datetime(df[arrival], errors="coerce"))
 
     # Calculate deviation in minutes (Actual - Scheduled)
     dev_minutes = (

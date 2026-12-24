@@ -2,7 +2,7 @@
 
 Inputs
 ------
-Revenue trips and optional stop visits, one optional fixed-schedule GTFS feed,
+Revenue trips and optional stop visits, optional fixed-schedule GTFS feeds,
 and optional rejected visits from CLEVER. A trip match audit can stand in for
 the trip table for a schedule-only review. Never use a missing row as proof
 that a trip was canceled.
@@ -15,7 +15,7 @@ The run log records the period, input paths, thresholds and counting rules.
 
 Limitations
 -----------
-Uses service-local times as written. Requires one feed covering the requested
+Uses service-local times as written. Requires feed coverage for the requested
 period for schedule comparisons. Timepoint counts compare explicit GTFS
 timepoints with scorable visit counts, without assuming equal stop identifiers.
 This is a planning diagnostic, not a certification of schema compliance.
@@ -50,7 +50,7 @@ from typing import Any, Iterator, List, NamedTuple, Optional, Sequence
 DATA_FOLDER = r""  # A run_... folder, its clever folder or a TIDES folder.
 TRIPS_PERFORMED = r""  # Optional explicit file paths override discovery.
 STOP_VISITS = r""
-GTFS = r""  # Single ZIP or extracted feed. Optional for native TIDES.
+GTFS = r""  # ZIP, extracted feed or dated signup CSV. Optional for native TIDES.
 UNMATCHED_VISITS = r""
 CROSSWALK = r""  # Optional crosswalk for blank-vehicle hashes.
 OUTPUT_DIR = r""  # Blank creates a new timestamped folder beside the inputs.
@@ -249,6 +249,43 @@ def calendar(gtfs: Path, dates: list[str]) -> dict[str, set[str]]:
     if not bounds or min(bounds) > dates[0] or max(bounds) < dates[-1]:
         raise ValueError("GTFS does not span the period. Supply the governing feed or omit GTFS.")
     return active
+
+
+def load_schedule(gtfs: Path, routes: set[str], dates: list[str]) -> dict[Key, Slot]:
+    """Apply the CLEVER converter's inclusive signup windows before loading GTFS.
+
+    A service date must have exactly one feed. Each feed's calendar decides
+    which trips should run, including exceptions and trips after midnight.
+    """
+    if gtfs.is_dir() or gtfs.suffix.casefold() != ".csv":
+        return load_feed(gtfs, routes, dates)
+    windows = sorted(read(gtfs, "signup start_date end_date gtfs"), key=lambda r: r["start_date"])
+    seen: set[str] = set()
+    remaining = set(dates)
+    previous = ""
+    selected: dict[Path, list[str]] = defaultdict(list)
+    for row in windows:
+        label = row["signup"]
+        if not label or label in seen or not row["gtfs"]:
+            raise ValueError("Each signup needs a unique name and a GTFS path.")
+        seen.add(label)
+        start, end = row["start_date"], row["end_date"]
+        if day(start) != start or day(end) != end:
+            raise ValueError("Use YYYY-MM-DD for GTFS signup dates.")
+        if start > end or start <= previous:
+            raise ValueError(f"Reversed or overlapping signup dates at {label}")
+        previous = end
+        chosen = [d for d in dates if start <= d <= end]
+        if chosen:
+            selected[gtfs.parent / row["gtfs"]].extend(chosen)
+            remaining.difference_update(chosen)
+            LOG.info("GTFS signup %s covers %s through %s", label, chosen[0], chosen[-1])
+    if remaining:
+        raise ValueError(f"No GTFS signup covers service date {min(remaining)}")
+    slots: dict[Key, Slot] = {}
+    for path, subset in selected.items():
+        slots.update(load_feed(path, routes, subset))
+    return slots
 
 
 def load_feed(gtfs: Path, routes: set[str], dates: list[str]) -> dict[Key, Slot]:
@@ -607,7 +644,7 @@ def analyze(args: argparse.Namespace, out: Path) -> None:
     start = date.fromisoformat(args.start_date)
     days = (date.fromisoformat(args.end_date) - start).days + 1
     dates = [(start + timedelta(days=i)).isoformat() for i in range(days)]
-    slots = load_feed(Path(args.gtfs), set(args.routes), dates) if args.gtfs else {}
+    slots = load_schedule(Path(args.gtfs), set(args.routes), dates) if args.gtfs else {}
     routes = set(args.routes) | {r["route_id"] for r in data} | {s.route for s in slots.values()}
     if not routes:
         raise ValueError("No in-scope routes. Check dates, route IDs and input files.")
@@ -1038,7 +1075,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("data-folder", DATA_FOLDER, "Run folder or TIDES directory"),
         ("trips-performed", TRIPS_PERFORMED, "Trip CSV, Parquet or converter match audit"),
         ("stop-visits", STOP_VISITS, "Visit CSV or Parquet"),
-        ("gtfs", GTFS, "GTFS zip or folder"),
+        ("gtfs", GTFS, "GTFS ZIP, folder or signup CSV (signup,start_date,end_date,gtfs)"),
         ("unmatched-visits", UNMATCHED_VISITS, "Optional converter rejects"),
         ("crosswalk", CROSSWALK, "Optional trip crosswalk"),
         ("start-date", START_DATE, "First service date"),
