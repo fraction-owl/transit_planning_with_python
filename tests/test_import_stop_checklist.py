@@ -106,3 +106,17 @@ def test_partial_and_repeat(tmp_path: Path) -> None:
     convert(feed, form, repeat, out / source.name)
     assert (repeat / source.name).read_bytes() == (out / source.name).read_bytes()
     assert not {"added", "changed"} & {r["result"] for r in report(repeat)}
+
+
+def test_completed_checklist_example(tmp_path: Path) -> None:
+    """Keep the documented workbook and both expected outputs in sync."""
+    example = FIXTURES / "stop_amenities"
+    convert(
+        FIXTURES / "gtfs" / "gtfs_basic",
+        example / "completed_checklist.xlsx",
+        tmp_path,
+        example / "stop_amenities.txt",
+    )
+    assert records(tmp_path) == records(example / "expected_stop_amenities.txt")
+    with (example / "expected_review.csv").open(encoding="utf-8-sig", newline="") as stream:
+        assert report(tmp_path) == list(csv.DictReader(stream))
