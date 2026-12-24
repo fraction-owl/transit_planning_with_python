@@ -36,8 +36,9 @@ Prepare one workbook per month:
     combines Weekday, Saturday and Sunday, do not append those rows again.
     Rows with only one populated cell or a ROUTE_NAME of Total, Subtotal
     or Grand Total are skipped with a warning. Blank rows are ignored.
-    Keep distinct schedules that cover different days. The analysis stops for
-    duplicate detail rows or when a route's DAYS exceed the month's calendar days.
+    Keep distinct schedules that cover different days. A route up to 0.05 service
+    day over the calendar month triggers a warning. Larger overages and duplicate
+    rows stop the run.
     Use Weekday, Saturday or Sunday for SERVICE_PERIOD. Other values are logged
     and skipped. A month with no usable detail rows stops the run.
 
@@ -98,6 +99,7 @@ REQUIRED_NUMERIC_COLS: Final[list[str]] = [
     "REV_MILES",
 ]
 SERVICE_PERIODS: Final[list[str]] = ["Weekday", "Saturday", "Sunday"]
+SERVICE_DAY_TOLERANCE: Final[float] = 0.05
 MONTH_NAMES: Final[tuple[str, ...]] = (
     "Jan",
     "Feb",
@@ -685,7 +687,21 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         month = parse_period(period)
         limit = calendar.monthrange(month.year, month.month)[1]
         days = df.groupby("ROUTE_NAME")["DAYS"].sum(min_count=1)
-        excessive = days[days > limit]
+        # Compare at fixed precision so floating-point noise cannot move the cutoff.
+        overage = (days - limit).round(9)
+        minor = days[(overage > 0) & (overage <= SERVICE_DAY_TOLERANCE)]
+        if not minor.empty:
+            details = ", ".join(f"{route} ({total:g} days)" for route, total in minor.items())
+            logging.warning(
+                "%s: %s has %d calendar days. Check DAYS for routes %s. "
+                "Overage within %g day. Using reported DAYS unchanged.",
+                spec.filename,
+                period,
+                limit,
+                details,
+                SERVICE_DAY_TOLERANCE,
+            )
+        excessive = days[overage > SERVICE_DAY_TOLERANCE]
         if not excessive.empty:
             routes = ", ".join(f"{route} ({total:g} days)" for route, total in excessive.items())
             raise ValueError(
@@ -1212,7 +1228,7 @@ def summarize_service_days(
             # to whichever route happens to be listed first.
             counts = days.value_counts()
             modal = counts[counts == counts.max()].index
-            row[service_period] = int(modal.max()) if not days.empty else 0
+            row[service_period] = float(modal.max()) if not days.empty else 0
         row["Holidays"] = int((holiday_counts or {}).get(period, 0))
         rows.append(row)
     return pd.DataFrame(rows, columns=pd.Index(["period", *SERVICE_PERIODS, "Holidays"]))
