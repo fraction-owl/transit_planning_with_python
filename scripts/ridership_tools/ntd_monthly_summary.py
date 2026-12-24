@@ -632,9 +632,8 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         valid = df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)
         if not valid.all():
             skipped = df.loc[~valid, "SERVICE_PERIOD"].fillna("<blank>")
-            examples = ", ".join(
-                f"{i + 2} ({value!r})" for i, value in skipped.head(MAX_LOGGED_ENTRIES).items()
-            )
+            sample = skipped.head(MAX_LOGGED_ENTRIES)
+            examples = ", ".join(f"{i + 2} ({value!r})" for i, value in zip(sample.index, sample))
             logging.warning(
                 "%s skipped %d rows with unrecognized SERVICE_PERIOD. Excel rows include %s. "
                 "Use Weekday, Saturday or Sunday and rerun to include these rows.",
