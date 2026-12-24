@@ -31,7 +31,8 @@ def survey(path: Path, key: str, *rows: tuple) -> None:
 
 def records(path: Path) -> dict:
     """Check structural validity and uniqueness."""
-    assert (path / "stop_amenities.txt").read_text().splitlines()[0] == (
+    source = path / "stop_amenities.txt" if path.is_dir() else path
+    assert source.read_text(encoding="utf-8-sig").splitlines()[0] == (
         "stop_id,amenity_type,amenity_status"
     )
     data, issues = read_stop_amenities(path)
@@ -94,7 +95,7 @@ def test_partial_and_repeat(tmp_path: Path) -> None:
         ("S10", "unknown", "", "✓", ""),
     )
     convert(feed, form, out)
-    expected = records(source.parent)
+    expected = records(source)
     expected["S1", "seating"] = "2"
     expected["S10", "shelter"] = "0"
     assert records(out) == expected
@@ -166,7 +167,7 @@ def test_zip_and_explicit_inventory(tmp_path: Path, wrapper: str) -> None:
     before = {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in (archive, form)}
     out = tmp_path / "out"
     convert(archive, form, out)
-    assert records(out) == {**records(INVENTORY.parent), ("S10", "shelter"): "1"}
+    assert records(out) == {**records(INVENTORY), ("S10", "shelter"): "1"}
     assert [r["row"] for r in report(out)] == ["3", "4"]
     override = tmp_path / "prior.txt"
     override.write_text("stop_id,amenity_type,amenity_status\nS1,restrooms,0\nS1,restrooms,0\n")
@@ -189,7 +190,7 @@ def test_unresolved_visits_and_blank_statuses(tmp_path: Path) -> None:
     )
     out = tmp_path / "out"
     convert(BASIC, form, out, INVENTORY)
-    assert records(out) == records(INVENTORY.parent)
+    assert records(out) == records(INVENTORY)
     assert [(r["row"], r["result"], r["notes"]) for r in report(out)] == [
         ("3", "invalid checked", "not checked"),
         ("5", "missing stop", "code missing"),
@@ -276,3 +277,17 @@ def test_invalid_header_or_missing_inventory(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         convert(BASIC, form, out, tmp_path / "missing.txt")
     assert not out.exists()
+
+
+def test_completed_checklist_example(tmp_path: Path) -> None:
+    """Keep the documented workbook and both expected outputs in sync."""
+    example = FIXTURES / "stop_amenities"
+    convert(
+        FIXTURES / "gtfs" / "gtfs_basic",
+        example / "completed_checklist.xlsx",
+        tmp_path,
+        example / "stop_amenities.txt",
+    )
+    assert records(tmp_path) == records(example / "expected_stop_amenities.txt")
+    with (example / "expected_review.csv").open(encoding="utf-8-sig", newline="") as stream:
+        assert report(tmp_path) == list(csv.DictReader(stream))
