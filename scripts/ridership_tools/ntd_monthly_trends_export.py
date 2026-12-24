@@ -1,10 +1,24 @@
 """Summarize NTD monthly ridership for all or selected routes (config-driven).
 
-Workbooks are discovered by scanning DATA_ROOT (matching ntd_anchor_builder.py): each
-file is assumed to hold a single worksheet, and its month/year are parsed from the
-filename (full or 3-letter month, 4-digit year, in any order or separator). The script
-exports per-route monthly Weekday/Saturday/Sunday totals and per-day averages, with
-trend plots.
+The script exports monthly totals, per-day averages and trend plots by route and
+service period. It reads the reporting month from each workbook's filename.
+
+Prepare the input folder:
+    1. Work on copies. Keep one approved .xlsx file per month in DATA_ROOT.
+       Include one full or abbreviated month and a four-digit year in the name
+       (for example, September 2031.xlsx or Sep 2031.xlsx).
+    2. Paste the monthly detail as values into one worksheet. If the source has
+       separate day types, stack their rows under one header. If it already has
+       a combined table, use that table alone.
+    3. Put column names in row 1. Rename equivalent fields to ROUTE_NAME (route
+       ID), SERVICE_PERIOD (Weekday, Saturday or Sunday), MTH_BOARD (total
+       boardings for the row) and DAYS (service days covered by the row).
+    4. Remove report titles, repeated headers, footer calculations, subtotals,
+       grand totals and duplicate records. Keep separate schedule rows covering
+       different days. The script adds their boardings and days. It rejects
+       repeated detail rows and route totals over the month's calendar days.
+       Rows with only one populated cell or a ROUTE_NAME of Total, Subtotal
+       or Grand Total are skipped with a warning. Blank rows are ignored.
 
 It logs warnings for a requested month with no workbook, a missing workbook file, a
 missing or partly blank route-month-service period (its totals understate the month),
@@ -331,41 +345,38 @@ def parse_filename_period(filename: str) -> str | None:
     return datetime(int(years[0]), month_num, 1).strftime("%b-%Y")
 
 
-def discover_workbooks(data_root: Path) -> dict[str, Path]:
-    """Scan ``data_root`` and map each ``Mon-YYYY`` period to its workbook.
-
-    Skips Excel lock files (``~$*``), warns on filenames whose month/year cannot
-    be parsed, and warns on (then ignores) any second file that maps to a period
-    already claimed, keeping the first by sorted name.
-
-    Args:
-        data_root: Folder to scan using :data:`WORKBOOK_GLOB`.
-
-    Returns:
-        Mapping of period key -> workbook path.
-    """
-    found: dict[str, Path] = {}
+def discover_workbooks(data_root: Path) -> dict[str, Path | None]:
+    """Map each month to one workbook. Keep ambiguous months in the index as None."""
+    candidates: dict[str, list[Path]] = {}
     for path in sorted(data_root.glob(WORKBOOK_GLOB)):
         if path.name.startswith("~$"):
             continue
         period = parse_filename_period(path.name)
         if period is None:
-            logging.warning("Could not parse month/year from filename: %s", path.name)
-            continue
-        if period in found:
             logging.warning(
-                "Duplicate workbook for %s: keeping '%s', ignoring '%s'.",
-                period,
-                found[period].name,
+                "Skipping '%s'. Use one month and one four-digit year in the filename "
+                "(for example, Sep 2031.xlsx).",
                 path.name,
             )
             continue
-        found[period] = path
+        candidates.setdefault(period, []).append(path)
+
+    found: dict[str, Path | None] = {}
+    for period, paths in candidates.items():
+        if len(paths) > 1:
+            logging.warning(
+                "Multiple workbooks for %s: %s. Keep only the approved copy in DATA_ROOT.",
+                period,
+                ", ".join(p.name for p in paths),
+            )
+            found[period] = None
+        else:
+            found[period] = paths[0]
     return found
 
 
 def periods_in_range(
-    workbooks: dict[str, Path],
+    workbooks: dict[str, Path | None],
     start: datetime | None,
     end: datetime | None,
 ) -> list[str]:
@@ -389,45 +400,119 @@ def periods_in_range(
 # =============================================================================
 
 
+def skip_report_rows(df: pd.DataFrame, source: str) -> pd.DataFrame:
+    """Warn and skip one-cell rows and labeled totals before filtering route detail."""
+    present = df.apply(lambda col: col.astype("string").str.contains(r"\S", na=False))
+    populated = present.sum(axis=1)
+    routes = df["ROUTE_NAME"].astype("string").str.replace(r"\s+", "", regex=True).str.upper()
+    totals = routes.str.fullmatch(r"(?:SUB|GRAND)?TOTALS?:?", na=False)
+    single = populated.eq(1) & ~totals
+    for mask, reason in ((totals, "total or subtotal label"), (single, "only one populated cell")):
+        if mask.any():
+            rows = ", ".join(str(i + 2) for i in df.index[mask])
+            logging.warning(
+                "%s skipped Excel rows %s (%s). Remove report rows or complete missing detail "
+                "and rerun.",
+                source,
+                rows,
+                reason,
+            )
+    # Keep original indices for any later Excel row numbers. Blank rows are harmless.
+    return df.loc[populated.gt(1) & ~totals]
+
+
 def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
-    """Read one workbook's only sheet and return normalized rows (unfiltered)."""
+    """Read the only worksheet and return normalized detail rows for all routes."""
     if not path.exists():
         logging.warning("Workbook missing on disk: %s (period=%s)", path, period)
         return pd.DataFrame()
 
     try:
-        # sheet_name=0 reads the single worksheet regardless of its name.
-        df = pd.read_excel(path, sheet_name=0)
+        with pd.ExcelFile(path) as book:
+            if len(book.sheet_names) != 1:
+                logging.error(
+                    "'%s' has %d worksheets. Copy the combined monthly detail into a "
+                    "single-sheet .xlsx file. Leave out summaries and totals.",
+                    path.name,
+                    len(book.sheet_names),
+                )
+                return pd.DataFrame()
+            df = pd.read_excel(book, sheet_name=0)
     except Exception:
-        logging.exception("Failed to read workbook: %s (period=%s)", path, period)
+        logging.exception(
+            "Cannot read '%s' for %s. Check file access and save a readable .xlsx copy.",
+            path.name,
+            period,
+        )
         return pd.DataFrame()
 
     df = normalise_columns(df)
 
     missing = [c for c in REQUIRED_COLS if c not in df.columns]
     if missing:
-        logging.warning(
-            "Workbook missing required columns (period=%s file=%s): %s",
-            period,
+        logging.error(
+            "'%s' is missing columns in row 1: %s. Remove report titles above the "
+            "header and rename equivalent columns to the listed names.",
             path.name,
             ", ".join(missing),
         )
+        return pd.DataFrame()
+    df = skip_report_rows(df, f"{period}: {path.name!r}")
+    if df.empty:
+        logging.error("'%s' has no detail rows. Add route detail starting in row 2.", path.name)
         return pd.DataFrame()
 
     out = df.copy()
     out["ROUTE_NAME"] = out["ROUTE_NAME"].apply(normalise_route)
     out["SERVICE_PERIOD"] = out["SERVICE_PERIOD"].apply(normalise_service_period)
+    # Compare all source columns before numeric conversion. Separate schedules can
+    # legitimately have the same route, service period, boardings and days.
+    detail = (
+        df["ROUTE_NAME"].notna()
+        & out["ROUTE_NAME"].ne("")
+        & out["SERVICE_PERIOD"].isin(SERVICE_PERIODS)
+    )
+    repeated = df.duplicated(keep=False) & detail
+    if repeated.any():
+        # Row 1 contains the headers and the DataFrame index starts at zero.
+        rows = ", ".join(str(i + 2) for i in df.index[repeated])
+        logging.error(
+            "'%s' has duplicate detail records in Excel rows %s. Check for a repeated "
+            "paste and keep one copy of each record.",
+            path.name,
+            rows,
+        )
+        return pd.DataFrame()
+
     # Converted after normalise_columns so a "Mth Board" header is caught too;
     # text such as "1,234" becomes a number and anything unparseable is blank.
     for col in ("MTH_BOARD", "DAYS"):
         out[col] = out[col].map(safe_float).astype(float)
 
+    # Count operating days per route across schedules and service periods.
+    month = parse_month(period)
+    limit = calendar.monthrange(month.year, month.month)[1]
+    days = out.loc[detail].groupby("ROUTE_NAME")["DAYS"].sum(min_count=1)
+    excessive = days[days > limit]
+    if not excessive.empty:
+        for route, total in excessive.items():
+            logging.error(
+                "'%s': route %s has %g service days, but %s has only %d calendar days. "
+                "Check DAYS for duplicate or overlapping schedules.",
+                path.name,
+                route,
+                total,
+                period,
+                limit,
+            )
+        return pd.DataFrame()
+
     out["period"] = period
-    out["period_dt"] = parse_month(period)
+    out["period_dt"] = month
     return out
 
 
-def load_raw(workbooks: dict[str, Path], periods: list[str]) -> pd.DataFrame:
+def load_raw(workbooks: dict[str, Path | None], periods: list[str]) -> pd.DataFrame:
     """Load all months in `periods`, filtered to configured service periods.
 
     Every route is retained (not just ROUTES) so the systemwide comparison can
@@ -445,6 +530,13 @@ def load_raw(workbooks: dict[str, Path], periods: list[str]) -> pd.DataFrame:
             continue
 
         df = df[df["SERVICE_PERIOD"].isin(sp_set)].copy()
+        if df.empty:
+            logging.error(
+                "'%s' has no matching rows. Check SERVICE_PERIOD against %s.",
+                path.name,
+                ", ".join(SERVICE_PERIODS),
+            )
+            continue
 
         frames.append(df)
         logging.info("Loaded %s: %d rows kept", period, len(df))
@@ -1178,7 +1270,8 @@ def compute_route_change(
             sys_yoy = monthly_yoy_pct(systemwide_by_sp[sp], expected_months)
             out[f"{spl}_sys_rolling_pct"] = rolling_mean_yoy(sys_yoy)
 
-    out = out.reset_index(names="period_dt")
+    # ArcGIS Pro can ship pandas versions older than 1.5, which lack reset_index(names=...).
+    out = out.rename_axis("period_dt").reset_index()
     out.insert(0, "route", route)
     out.insert(2, "period", out["period_dt"].apply(format_month))
     return out
@@ -1557,7 +1650,7 @@ def main() -> int:
     if not workbooks:
         logging.warning("No workbooks matched '%s' under %s.", WORKBOOK_GLOB, DATA_ROOT)
     else:
-        logging.info("Discovered %d workbook(s).", len(workbooks))
+        logging.info("Discovered %d month(s).", len(workbooks))
 
     available_months = {parse_month(k) for k in workbooks}
 
@@ -1586,6 +1679,15 @@ def main() -> int:
     # Read every route once; the route subset and the systemwide comparison are
     # both derived from this single read.
     raw_all = load_raw(workbooks, periods)
+    loaded = set(raw_all["period"])
+    rejected = [period for period in periods if period not in loaded]
+    if rejected or not loaded:
+        logging.error(
+            "No new trends written. Unloaded months: %s. Fix the issues above and rerun. "
+            "See 'Prepare the input folder' at the top of this script.",
+            ", ".join(rejected) or "no files in range",
+        )
+        return 1
     routes = resolve_routes(raw_all)
     if not routes:
         logging.error("ROUTES is empty and no routes were found in the workbooks.")

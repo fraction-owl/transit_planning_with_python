@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 from datetime import date, datetime
 from pathlib import Path
@@ -774,6 +776,31 @@ def test_systemwide_perday_sums_schedule_rows_before_counting_service_days() -> 
     )
     result = mod.compute_systemwide_perday_by_sp(raw, {})
     assert result["Weekday"][datetime(2024, 7, 1)] == pytest.approx(3300 / 22)
+
+
+def test_compute_route_change_with_legacy_reset_index() -> None:
+    months = mod.month_range(datetime(2030, 1, 1), datetime(2031, 1, 1))
+    data = pd.DataFrame(
+        {
+            "route": ["R7", "R7"],
+            "period_dt": [months[0], months[-1]],
+            "service_period": ["Weekday", "Weekday"],
+            "daily_avg": [48.0, 60.0],
+        }
+    )
+    # Exercise the pre-1.5 API even when CI runs a newer pandas.
+    reset = pd.DataFrame.reset_index
+
+    def legacy_reset(frame: pd.DataFrame) -> pd.DataFrame:
+        return reset(frame)
+
+    with patch.object(pd.DataFrame, "reset_index", legacy_reset):
+        result = mod.compute_route_change("R7", data, None, months, {})
+
+    assert list(result.columns[:3]) == ["route", "period_dt", "period"]
+    assert result["period_dt"].tolist() == months
+    assert result["period"].iloc[-1] == "Jan-2031"
+    assert result["weekday_yoy_pct"].iloc[-1] == pytest.approx(25.0)
 
 
 # ---------------------------------------------------------------------------
