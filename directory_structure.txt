@@ -115,6 +115,7 @@ transit_planning_with_python/
 │   ├── field_tools/
 │   │   ├── gtfs_route_summary.py
 │   │   ├── gtfs_service_change_dates.py
+│   │   ├── import_stop_checklist.py
 │   │   ├── pattern_map_exporter_gpd.py
 │   │   └── printable_block_schedules.py
 │   ├── gbfs_tools/
@@ -401,6 +402,7 @@ transit_planning_with_python/
 │   ├── test_gtfs_to_shapefile_arcpy.py
 │   ├── test_gtfs_to_shapefile_gpd.py
 │   ├── test_headway_span_exporter.py
+│   ├── test_import_stop_checklist.py
 │   ├── test_interlined_routes_exporter.py
 │   ├── test_land_use_intensity_gpd.py
 │   ├── test_load_factor_monitor.py

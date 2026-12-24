@@ -109,6 +109,22 @@ You do not need to use the batch runner for every question. Browse the `scripts/
 
 See [Getting Started](GETTING_STARTED.md) for setting up Python, Jupyter, and required libraries, including guidance for ArcGIS Pro users.
 
+#### Import a completed bus stop checklist
+
+Use [import_stop_checklist.py](scripts/field_tools/import_stop_checklist.py) to prepare a draft `stop_amenities.txt` for staff review. Enter observations directly in Excel or transcribe paper forms into the first worksheet. Use this column order, with `stop_id` or `stop_code` stored as text and one column per surveyed amenity.
+
+| stop_code | stop_name | X | Y | shelter | seating | waste-containers | lighting | checked | notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0042 | Main St & 3rd Ave | -77.0365 | 38.8977 | Y | N | | nearby | X | Bench removed |
+
+Mark each visit with an `X` in `checked`. The importer skips unchecked rows, including prefilled marks. Enter `Y` for present, **`N` for confirmed absence or removal**, `nearby` for nearby, or `unknown` to record uncertainty. A blank keeps the existing record or leaves it out if none exists. Clearing a prefilled `Y` flags it for review.
+
+```bash
+python scripts/field_tools/import_stop_checklist.py --gtfs-path feed.zip --checklist visits.xlsx --output-dir candidate
+```
+
+Use the same GTFS folder or ZIP and inventory that supplied the prefilled marks. Pass `--inventory path/to/stop_amenities.txt` for a separate draft inventory. A first survey can start without one. Check `candidate/review.csv` for worksheet rows, notes, changes and unresolved observations. Correct the workbook and rerun before publishing `candidate/stop_amenities.txt`. The source feed stays untouched.
+
 ### Optional: Command-line use
 
 For users comfortable with a terminal, the planning runner can also be started directly.
