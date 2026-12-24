@@ -106,9 +106,10 @@ STOPS_FEATURE_CLASS: str = r""
 # For "gtfs" mode: the GTFS feed folder or .zip
 GTFS_PATH: str = r"Path\To\Your\GTFS_Folder"
 
-# Optional: filter GTFS to the following route_short_name values.
-# Example: ["101", "202"]. Leave as [] or None to include all routes (network run).
-GTFS_ROUTE_SHORT_NAMES: Optional[Sequence[str]] = ["101", "202"]
+# Optional: filter GTFS to the following route_short_name values. Leave as [] or None
+# to include all routes, in every OUTPUT_MODE. A per-route run processes one route at a
+# time, so list routes here to shorten it on a large feed.
+GTFS_ROUTE_SHORT_NAMES: Optional[Sequence[str]] = []  # e.g. ["101", "202"]
 
 # Service day(s) to analyze, by GTFS service_id ("gtfs" mode only). The default "4" is
 # the typical weekday service_id in the source agency's GTFS; other feeds use other
@@ -672,7 +673,7 @@ def _filter_gtfs_stops_by_route_short_name(
         route_ids = set(routes_sel["route_id"].astype(str))
         trips = trips[trips["route_id"].astype(str).isin(route_ids)]
         if trips.empty:
-            raise ValueError("Routes matched, but no trips found for the selected routes.")
+            raise RoutesNotInServiceError(f"Route(s) {sorted(target)} have no trips in trips.txt.")
 
     if service:
         trips = trips[trips["service_id"].astype(str).str.strip().isin(service)]
@@ -691,6 +692,28 @@ def _filter_gtfs_stops_by_route_short_name(
     if out.empty:
         raise ValueError("Filtering produced zero stops. Verify stop_times and stops tables.")
     return out
+
+
+def _routes_to_run(gtfs_folder: str, route_short_names: Optional[Sequence[str]]) -> List[str]:
+    """Return the routes of a per-route run: those listed, or all in routes.txt.
+
+    Raises:
+        ValueError: No route is listed and routes.txt has no route_short_name.
+    """
+    if route_short_names:
+        return [str(name) for name in route_short_names]
+    routes = load_gtfs_data(gtfs_folder, files=("routes.txt",), dtype=str)["routes"]
+    if "route_short_name" not in routes.columns:
+        raise ValueError("Per-route output needs route_short_name in routes.txt.")
+    names = routes["route_short_name"].fillna("")
+    blank = names.str.strip().eq("")
+    if blank.any():
+        logging.warning(
+            "Per-route output leaves out %d route(s) with no route_short_name.", int(blank.sum())
+        )
+    if blank.all():
+        raise ValueError("Per-route output needs route_short_name in routes.txt.")
+    return sorted(names[~blank].unique())
 
 
 def _points_layer_from_stops_df(stops_df: pd.DataFrame, layer_name: str = "gtfs_stops") -> str:
@@ -756,6 +779,10 @@ def _points_layer_from_stops_df(stops_df: pd.DataFrame, layer_name: str = "gtfs_
     return str(lyr_result)
 
 
+# GTFS files needed to find the stops a route serves on a service day.
+_STOP_FILTER_FILES: Tuple[str, ...] = ("stops.txt", "routes.txt", "trips.txt", "stop_times.txt")
+
+
 def make_stops_layer(
     mode: str,
     shapefile_fc: Optional[str] = None,
@@ -763,11 +790,13 @@ def make_stops_layer(
     route_short_names: Optional[Sequence[str]] = None,
     service_ids: Optional[Sequence[str]] = None,
     layer_name: str = "stops",
+    gtfs: Optional[dict[str, pd.DataFrame]] = None,
 ) -> str:
     """Create a feature layer of stops for downstream processing.
 
     In "gtfs" mode, keeps the stops served by *route_short_names* on *service_ids*
-    (either empty or ``None``: no filter on it).
+    (either empty or ``None``: no filter on it). *gtfs* supplies tables already
+    read from *gtfs_folder*, so a per-route run reads the feed once.
     """
     m = mode.strip().lower()
     if m not in {"shapefile", "gtfs"}:
@@ -782,11 +811,8 @@ def make_stops_layer(
     if not gtfs_folder or not os.path.exists(gtfs_folder):
         raise FileNotFoundError(f"GTFS feed not found: {gtfs_folder}")
 
-    gtfs = load_gtfs_data(
-        gtfs_folder,
-        files=("stops.txt", "routes.txt", "trips.txt", "stop_times.txt"),
-        dtype=str,
-    )
+    if gtfs is None:
+        gtfs = load_gtfs_data(gtfs_folder, files=_STOP_FILTER_FILES, dtype=str)
     stops_df = _filter_gtfs_stops_by_route_short_name(gtfs, route_short_names, service_ids)
     return _points_layer_from_stops_df(stops_df, layer_name=layer_name)
 
@@ -2004,12 +2030,15 @@ def write_run_log(
         return False
 
 
-def write_run_record(by_route: Optional[pd.DataFrame] = None) -> bool:
+def write_run_record(
+    by_route: Optional[pd.DataFrame] = None, requested: Sequence[str] = ()
+) -> bool:
     """Write this run's log beside its outputs; return whether it was written.
 
     Args:
-        by_route: The per-route results, when per-route output ran; used to
-            record which requested routes produced results.
+        by_route: The per-route results, when per-route output ran.
+        requested: The routes that per-route output was run for; used to record
+            which of them produced results.
 
     Returns:
         ``True`` if the run log was written, ``False`` otherwise.
@@ -2042,7 +2071,6 @@ def write_run_record(by_route: Optional[pd.DataFrame] = None) -> bool:
         ("Output fields", ", ".join(resolved_clipped_fields(DEMOGRAPHICS_FC))),
     ]
     if by_route is not None:
-        requested = [str(r) for r in GTFS_ROUTE_SHORT_NAMES or []]
         done = (
             set(by_route["route_short_name"].astype(str))
             if "route_short_name" in by_route.columns
@@ -2295,6 +2323,7 @@ def _run_by_route(
     the working copy *demographics_fc*, and collects totals. A route with no trips
     on *service_ids* is skipped with a warning.
     """
+    gtfs = load_gtfs_data(gtfs_folder, files=_STOP_FILTER_FILES, dtype=str)
     results: List[Dict[str, int | str]] = []
     for route_sn in route_short_names:
         tag = f"{RUN_TAG}_route_{_sanitize_name(route_sn)}"
@@ -2308,6 +2337,7 @@ def _run_by_route(
                 route_short_names=[route_sn],
                 service_ids=service_ids,
                 layer_name=f"stops_{_sanitize_name(route_sn)}",
+                gtfs=gtfs,
             )
         except RoutesNotInServiceError as exc:
             logging.warning("Skipping route %s: %s", route_sn, exc)
@@ -2329,6 +2359,9 @@ def _run_by_route(
         if BY_ROUTE_EXPORT_FEATURES and exported:
             logging.info("  Exported per-route features: %s", exported)
 
+    if not results:
+        logging.warning("No route produced per-route results.")
+        return pd.DataFrame()
     df = pd.DataFrame(results).sort_values("route_short_name").reset_index(drop=True)
 
     # CSV output adjacent to the target (folder or alongside GDB)
@@ -2416,17 +2449,15 @@ def main() -> int:
 
     run_by_route = mode in {"by_route", "both"}
     run_network = mode in {"network", "both"}
+    routes_to_run: List[str] = []
     if run_by_route:
         if STOPS_INPUT_MODE.lower() != "gtfs":
             raise RuntimeError(
                 "Per-route output requires STOPS_INPUT_MODE='gtfs' so that "
                 "stops can be reconstructed by route_short_name."
             )
-        if not list(GTFS_ROUTE_SHORT_NAMES or []):
-            # Guardrail: avoid accidental 'all routes' on very large feeds.
-            raise ValueError(
-                "GTFS_ROUTE_SHORT_NAMES is empty; populate it to enable per-route processing."
-            )
+        routes_to_run = _routes_to_run(GTFS_PATH, GTFS_ROUTE_SHORT_NAMES)
+        logging.info("Per-route output: %d route(s) to process.", len(routes_to_run))
 
     working_fc: Optional[str] = None
     by_route_df: Optional[pd.DataFrame] = None
@@ -2440,7 +2471,7 @@ def main() -> int:
                 if run_by_route:
                     by_route_df = _run_by_route(
                         GTFS_PATH,
-                        list(GTFS_ROUTE_SHORT_NAMES or []),
+                        routes_to_run,
                         SERVICE_IDS_TO_INCLUDE,
                         demographics_fc=working_fc,
                     )
@@ -2456,7 +2487,7 @@ def main() -> int:
         logging.exception("ArcGIS coverage failed: %s", arcpy.GetMessages(2))
         return 1
 
-    if not write_run_record(by_route_df) and REQUIRE_RUN_LOG:
+    if not write_run_record(by_route_df, routes_to_run) and REQUIRE_RUN_LOG:
         logging.error(
             "Run log could not be written to '%s', so this run's outputs have no "
             "configuration record. Set REQUIRE_RUN_LOG = False to suppress this error "
