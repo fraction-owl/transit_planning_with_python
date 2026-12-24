@@ -34,6 +34,8 @@ Prepare one workbook per month:
     Put the column names in row 1 and keep only monthly detail rows. Remove report
     titles, repeated headers, totals and footer calculations. If the sheet already
     combines Weekday, Saturday and Sunday, do not append those rows again.
+    Rows with only one populated cell or a ROUTE_NAME of Total, Subtotal
+    or Grand Total are skipped with a warning. Blank rows are ignored.
     Keep distinct schedules that cover different days. The analysis stops for
     duplicate detail rows or when a route's DAYS exceed the month's calendar days.
     Use Weekday, Saturday or Sunday for SERVICE_PERIOD. Other values are logged
@@ -585,6 +587,27 @@ def normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def skip_report_rows(df: pd.DataFrame, source: str) -> pd.DataFrame:
+    """Warn and skip one-cell rows and labeled totals before filtering route detail."""
+    present = df.apply(lambda col: col.astype("string").str.contains(r"\S", na=False))
+    populated = present.sum(axis=1)
+    routes = df["ROUTE_NAME"].astype("string").str.replace(r"\s+", "", regex=True).str.upper()
+    totals = routes.str.fullmatch(r"(?:SUB|GRAND)?TOTALS?:?", na=False)
+    single = populated.eq(1) & ~totals
+    for mask, reason in ((totals, "total or subtotal label"), (single, "only one populated cell")):
+        if mask.any():
+            rows = ", ".join(str(i + 2) for i in df.index[mask])
+            logging.warning(
+                "%s skipped Excel rows %s (%s). Remove report rows or complete missing detail "
+                "and rerun.",
+                source,
+                rows,
+                reason,
+            )
+    # Keep original indices for any later Excel row numbers. Blank rows are harmless.
+    return df.loc[populated.gt(1) & ~totals]
+
+
 def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
     """Load, clean, and filter every monthly workbook."""
     data: dict[str, pd.DataFrame] = {}
@@ -628,6 +651,7 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         # Rows with blank, zero or negative values are kept and flagged later
         # (see flag_entries), as ntd_monthly_trends_export.py does.
         source = f"{period}: {spec.filename!r}, sheet {spec.sheet!r}"
+        df = skip_report_rows(df, source)
         df = df.dropna(subset=["ROUTE_NAME"])
         valid = df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)
         if not valid.all():
