@@ -164,7 +164,6 @@ transit_planning_with_python/
 │   │   ├── district_ridership_share_arcpy.py
 │   │   ├── district_ridership_share_gpd.py
 │   │   ├── load_factor_monitor.py
-│   │   ├── ntd_anchor_builder.py
 │   │   ├── ntd_monthly_summary.py
 │   │   ├── ntd_monthly_trends_export.py
 │   │   ├── ridership_by_hour.py
@@ -411,7 +410,6 @@ transit_planning_with_python/
 │   ├── test_mock_tides_dc.py
 │   ├── test_mock_tods_dc.py
 │   ├── test_network_helpers.py
-│   ├── test_ntd_anchor_builder.py
 │   ├── test_ntd_monthly_summary.py
 │   ├── test_ntd_monthly_trends_export.py
 │   ├── test_open_gtfs_file.py

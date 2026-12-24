@@ -1,9 +1,9 @@
 """Generate monthly NTD ridership-by-route workbooks for Mock DC Transit.
 
 Writes one workbook per month in the route-level layout that
-``ntd_monthly_summary.py``, ``ntd_monthly_trends_export.py`` and
-``ntd_anchor_builder.py`` read: one row per route and service period (Weekday,
-Saturday, Sunday), with monthly totals and per-service-day averages.
+``ntd_monthly_summary.py`` and ``ntd_monthly_trends_export.py`` read. Each row covers
+one route and service period (Weekday, Saturday, Sunday), with monthly totals
+and per-service-day averages.
 ``ROUTE_NAME`` holds the GTFS ``route_id``.
 
 Service supplied comes from the mock GTFS editions in
@@ -132,8 +132,7 @@ RIDERSHIP_CHANGES: Final[tuple[tuple[str, tuple[int, int], float], ...]] = (
 )
 # (route_id, service period, (year, month)) reported with zero boardings while its
 # service days, trips, hours and miles stand, as when no boardings were counted.
-# ntd_monthly_trends_export.py flags it as zero_ridership_nonzero_days, and
-# ntd_anchor_builder.py --grain panel drops that route and month.
+# Both NTD scripts flag it as zero_ridership_nonzero_days.
 OUTAGES: Final[frozenset[tuple[str, str, tuple[int, int]]]] = frozenset(
     {("DC_R20", "Weekday", (2025, 6))}
 )

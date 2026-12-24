@@ -4,12 +4,12 @@ Several contracts in this repo are maintained as verbatim copies so each script
 stays self-contained (runnable in a bare ArcGIS Pro / notebook environment with
 no project on sys.path):
 
-    - ``normalise_route``: the NTD-side route-token folding shared by the NTD
-      ridership scripts.
+    - ``normalize_route`` and ``normalise_route`` standardize route IDs in the
+      NTD summary and trends scripts.
     - ``extract_config_block``: the run-log helper whose canonical version lives
       in ``utils/run_log.py``.
 
-The ``normalise_route`` copies are checked behaviorally against each other; the
+The route helpers are checked behaviorally against each other; the
 run-log copies are checked behaviorally against the canonical, since they
 legitimately differ in structure.
 """
@@ -21,17 +21,11 @@ from pathlib import Path
 
 import pytest
 
-import scripts.ridership_tools.ntd_anchor_builder as nab
+import scripts.ridership_tools.ntd_monthly_summary as summary
 import scripts.ridership_tools.ntd_monthly_trends_export as trends
 from utils import run_log
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-NORMALISE_ROUTE_FILES = [
-    "scripts/ridership_tools/ntd_anchor_builder.py",
-    "scripts/ridership_tools/ntd_monthly_trends_export.py",
-]
-
 
 # ---------------------------------------------------------------------------
 # normalise_route: the NTD-side copies must behave identically
@@ -42,7 +36,7 @@ ROUTE_TOKEN_SAMPLES = ["  rt 5 ", "Rt 5", "RT5", "101", "101.0", 610.0, " A-12 "
 
 @pytest.mark.parametrize("value", ROUTE_TOKEN_SAMPLES)
 def test_normalise_route_copies_behave_identically(value: object) -> None:
-    assert nab.normalise_route(value) == trends.normalise_route(value)
+    assert summary.normalize_route(str(value)) == trends.normalise_route(value)
 
 
 # ---------------------------------------------------------------------------

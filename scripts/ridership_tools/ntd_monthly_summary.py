@@ -27,6 +27,13 @@ Typical usage:
         import ntd_monthly_summary as ntd
         ntd.main(r"C:\reports\ntd_monthly_config.txt")
 
+Prepare each configured worksheet:
+    Put the column names in row 1 and keep only monthly detail rows. Remove report
+    titles, repeated headers, totals and footer calculations. If the sheet already
+    combines Weekday, Saturday and Sunday, do not append those rows again.
+    Keep distinct schedules that cover different days. The analysis stops for
+    duplicate detail rows or when a route's DAYS exceed the month's calendar days.
+
 Notes:
     Blank, zero and negative values are flagged by the rules of
     ntd_monthly_trends_export.py. Rows are summed to one entry per route, month and
@@ -563,8 +570,6 @@ def normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
     """Load, clean, and filter every monthly workbook."""
-    # Cast converters to Any to bypass MyPy strictness on Mapping/Dict variance
-    converters: Any = {col: safe_float for col in REQUIRED_NUMERIC_COLS}
     data: dict[str, pd.DataFrame] = {}
 
     for period in config.ordered_periods:
@@ -574,7 +579,7 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
 
         # --- load ---------------------------------------------------------- #
         try:
-            df = pd.read_excel(path, sheet_name=spec.sheet, converters=converters)
+            df = pd.read_excel(path, sheet_name=spec.sheet)
         except ValueError as exc:
             raise ValueError(
                 f"{period}: cannot read {spec.filename!r}, sheet {spec.sheet!r}: {exc}"
@@ -595,14 +600,31 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         # (see flag_entries), as ntd_monthly_trends_export.py does.
         df = df.dropna(subset=["ROUTE_NAME"])
         df = df[df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)].copy()
-        df["ROUTE_NAME"] = (
-            df["ROUTE_NAME"]
-            .astype(str)
-            .str.strip()
-            .str.upper()
-            .str.replace(" ", "", regex=False)
-            .apply(lambda x: re.sub(r"\.0$", "", x))
-        )
+        # Compare whole rows before conversion, including any schedule columns.
+        # Filtering keeps the original index, so row 0 is still Excel row 2.
+        repeated = df.duplicated(keep=False)
+        source = f"{period}: {spec.filename!r}, sheet {spec.sheet!r}"
+        if repeated.any():
+            rows = ", ".join(str(i + 2) for i in df.index[repeated])
+            raise ValueError(
+                f"{source} has duplicate detail records in Excel rows {rows}. "
+                "Check for a repeated paste and keep one copy of each record."
+            )
+
+        df["ROUTE_NAME"] = df["ROUTE_NAME"].astype(str).map(normalize_route)
+        for col in REQUIRED_NUMERIC_COLS:
+            df[col] = df[col].map(safe_float).astype(float)
+
+        month = parse_period(period)
+        limit = calendar.monthrange(month.year, month.month)[1]
+        days = df.groupby("ROUTE_NAME")["DAYS"].sum(min_count=1)
+        excessive = days[days > limit]
+        if not excessive.empty:
+            routes = ", ".join(f"{route} ({total:g} days)" for route, total in excessive.items())
+            raise ValueError(
+                f"{source} exceeds the {limit} calendar days in {period} for routes "
+                f"{routes}. Check DAYS for duplicate or overlapping schedules."
+            )
 
         data[period] = df
         logging.info("%d rows", len(df))
@@ -1313,7 +1335,12 @@ def run_analysis(config: AppConfig) -> int:
 
     # === STEP 1: READ EXCEL FILES ============================================
     logging.info("=== STEP 1: READ EXCEL FILES ===")
-    data_dict = read_excel_data(config)
+    try:
+        data_dict = read_excel_data(config)
+    except (KeyError, ValueError) as exc:
+        logging.error("No new reports written. %s", exc)
+        write_run_log(config, status=f"failed: {exc}")
+        return 1
 
     # === STEP 2: CLASSIFY & DERIVE ===========================================
     logging.info("\n=== STEP 2: CLASSIFY & DERIVE ===")
