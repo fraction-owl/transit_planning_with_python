@@ -15,7 +15,8 @@ Prepare the input folder:
        boardings for the row) and DAYS (service days covered by the row).
     4. Remove report titles, repeated headers, footer calculations, subtotals,
        grand totals and duplicate records. Keep separate schedule rows covering
-       different days. The script adds their boardings and days.
+       different days. The script adds their boardings and days. It rejects
+       repeated detail rows and route totals over the month's calendar days.
 
 It logs warnings for a requested month with no workbook, a missing workbook file, a
 missing or partly blank route-month-service period (its totals understate the month),
@@ -440,13 +441,50 @@ def read_month_workbook(period: str, path: Path) -> pd.DataFrame:
     out = df.copy()
     out["ROUTE_NAME"] = out["ROUTE_NAME"].apply(normalise_route)
     out["SERVICE_PERIOD"] = out["SERVICE_PERIOD"].apply(normalise_service_period)
+    # Compare all source columns before numeric conversion. Separate schedules can
+    # legitimately have the same route, service period, boardings and days.
+    detail = (
+        df["ROUTE_NAME"].notna()
+        & out["ROUTE_NAME"].ne("")
+        & out["SERVICE_PERIOD"].isin(SERVICE_PERIODS)
+    )
+    repeated = df.duplicated(keep=False) & detail
+    if repeated.any():
+        # Row 1 contains the headers and the DataFrame index starts at zero.
+        rows = ", ".join(str(i + 2) for i in df.index[repeated])
+        logging.error(
+            "'%s' has duplicate detail records in Excel rows %s. Check for a repeated "
+            "paste and keep one copy of each record.",
+            path.name,
+            rows,
+        )
+        return pd.DataFrame()
+
     # Converted after normalise_columns so a "Mth Board" header is caught too;
     # text such as "1,234" becomes a number and anything unparseable is blank.
     for col in ("MTH_BOARD", "DAYS"):
         out[col] = out[col].map(safe_float).astype(float)
 
+    # Count operating days per route across schedules and service periods.
+    month = parse_month(period)
+    limit = calendar.monthrange(month.year, month.month)[1]
+    days = out.loc[detail].groupby("ROUTE_NAME")["DAYS"].sum(min_count=1)
+    excessive = days[days > limit]
+    if not excessive.empty:
+        for route, total in excessive.items():
+            logging.error(
+                "'%s': route %s has %g service days, but %s has only %d calendar days. "
+                "Check DAYS for duplicate or overlapping schedules.",
+                path.name,
+                route,
+                total,
+                period,
+                limit,
+            )
+        return pd.DataFrame()
+
     out["period"] = period
-    out["period_dt"] = parse_month(period)
+    out["period_dt"] = month
     return out
 
 
