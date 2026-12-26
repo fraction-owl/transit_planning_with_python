@@ -323,7 +323,9 @@ def test_flag_outages_zero_days(fixture_df: pd.DataFrame) -> None:
     )
 
 
-def test_flag_outages_missing_service_period() -> None:
+def test_flag_outages_keeps_unserved_weekends_in_csv_without_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     dt = datetime(2026, 1, 1)
     raw = pd.DataFrame(
         {
@@ -347,6 +349,30 @@ def test_flag_outages_missing_service_period() -> None:
     missing_sps = set(zip(missing["route"], missing["service_period"]))
     assert ("101", "Saturday") in missing_sps
     assert ("101", "Sunday") in missing_sps
+    assert not caplog.records
+
+
+def test_review_only_warns_between_observations_for_the_same_day_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    months = mod.month_range(datetime(2031, 1, 1), datetime(2031, 6, 1))
+    raw = pd.concat(
+        [
+            _raw_rows("Feb-2031", [("A", "Weekday", 100, 10), ("A", "Saturday", 20, 2)]),
+            _raw_rows("May-2031", [("A", "Weekday", 120, 12)]),
+        ]
+    )
+    available = set(months) - {datetime(2031, 4, 1)}
+    with patch.object(mod, "ROUTES", ["A"]):
+        monthly, observed = mod.aggregate_monthly_long(raw, months)
+        flags = mod.flag_outages(monthly, months, observed, available)
+    review = mod.flags_for_review(flags, observed, available)
+    assert review[["period", "service_period"]].to_numpy().tolist() == [["Mar-2031", "Weekday"]]
+    assert len(flags) == 15  # The CSV retains all missing combinations.
+    assert caplog.text.count("missing_service_period") == 1
+    assert caplog.text.count("Apr-2031") == 1
+    assert "A Mar-2031 Weekday" in caplog.text
+    assert "Saturday" not in caplog.text and "Sunday" not in caplog.text
 
 
 def test_flag_outages_clean_data_no_flags() -> None:
@@ -627,13 +653,15 @@ def test_systemwide_perday_tie_in_service_days_goes_to_larger_count() -> None:
     assert result["Weekday"][datetime(2024, 7, 1)] == pytest.approx(3000 / 20)
 
 
-def test_systemwide_perday_excludes_total_rows() -> None:
+def test_systemwide_perday_excludes_total_rows_and_blank_routes() -> None:
     raw = _raw_rows(
         "Jul-2024",
         [
             ("101", "Weekday", 2000.0, 20.0),
             ("202", "Weekday", 4000.0, 20.0),
             ("TOTAL", "Weekday", 6000.0, 20.0),
+            ("", "Weekday", 6000.0, 20.0),
+            ("NAN", "Weekday", 6000.0, 20.0),
         ],
     )
     result = mod.compute_systemwide_perday_by_sp(raw, {})
@@ -961,6 +989,7 @@ def test_main_integration(fixture_df: pd.DataFrame, tmp_path: Path) -> None:
     with (
         patch.object(mod, "SERVICE_CHANGES_CSV", changes_csv),
         patch.object(mod, "draw_service_changes", wraps=mod.draw_service_changes) as draw,
+        patch.object(mod, "flag_outages", wraps=mod.flag_outages) as flagger,
         patch.object(mod, "discover_workbooks", return_value=test_workbooks),
         patch.object(mod, "START_MONTH", "Dec-2025"),
         patch.object(mod, "END_MONTH", "Feb-2026"),
@@ -971,8 +1000,9 @@ def test_main_integration(fixture_df: pd.DataFrame, tmp_path: Path) -> None:
     ):
         assert mod.main() == 0
 
-    # Totals and averages plots for both routes marked the change date.
-    assert draw.call_count == 4
+    assert flagger.call_count == 1
+    # Both routes and the systemwide totals and averages mark the change date.
+    assert draw.call_count == 6
     assert all(list(call.args[1]) == [datetime(2026, 1, 12)] for call in draw.call_args_list)
 
     # Only configured routes get output directories
@@ -999,3 +1029,71 @@ def test_main_integration(fixture_df: pd.DataFrame, tmp_path: Path) -> None:
     assert (combined / "all_routes_monthly_long.csv").exists()
     assert (combined / "all_routes_monthly_wide.csv").exists()
     assert (combined / "all_routes_outage_flags.csv").exists()
+    assert (combined / "plots" / "monthly_totals.png").exists()
+    assert (combined / "plots" / "daily_averages.png").exists()
+    assert not (combined / "plots" / "yoy_percent_change.png").exists()
+
+
+def test_systemwide_plots_use_all_routes_and_corrected_values(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    workbooks = {}
+    for month in pd.date_range("2030-01-01", periods=13, freq="MS"):
+        period = month.strftime("%b-%Y")
+        workbooks[period] = tmp_path / f"{period}.xlsx"
+        # A is corrected in the last month. B is outside the individual export.
+        board = 0 if month.year == 2031 else 1000
+        rows = [("A", "Weekday", board, 20), ("B", "Weekday", 3000, 20)]
+        _raw_rows(period, rows).drop(columns=["period_dt", "period"]).to_excel(
+            workbooks[period], index=False
+        )
+    with (
+        patch.object(mod, "discover_workbooks", return_value=workbooks),
+        patch.object(mod, "DATA_ROOT", tmp_path),
+        patch.object(mod, "OUTPUT_ROOT", tmp_path),
+        patch.object(mod, "START_MONTH", ""),
+        patch.object(mod, "END_MONTH", ""),
+        patch.object(mod, "ROUTES", ["A"]),
+        patch.object(mod, "PROMPT_FOR_FIXES", True),
+        patch("builtins.input", side_effect=["2000"]) as prompt,
+        patch.object(mod, "plot_route_change", wraps=mod.plot_route_change) as change,
+        patch.object(mod, "plot_route_totals", wraps=mod.plot_route_totals) as totals,
+    ):
+        assert mod.main() == 0
+    assert prompt.call_count == 1
+    assert "missing_service_period" not in caplog.text
+    assert "Flag: route=" not in caplog.text
+    assert not (tmp_path / "route_B").exists()
+    combined = tmp_path / "_combined"
+    for name in ("monthly_totals", "daily_averages", "yoy_percent_change"):
+        assert (combined / "plots" / f"{name}.png").stat().st_size > 0
+    wide = next(c.args[2] for c in totals.call_args_list if c.args[0] == combined)
+    assert wide.iloc[-1]["weekday_total"] == 5000
+    assert wide.iloc[-1]["weekday_avg"] == 250
+    system = next(c.args[2] for c in change.call_args_list if c.args[0] == combined)
+    assert system.iloc[-1]["weekday_yoy_pct"] == pytest.approx(25)
+    assert "weekday_sys_rolling_pct" not in system
+    route = pd.read_csv(tmp_path / "route_A" / "yoy_percent_change.csv")
+    assert route.iloc[-1]["weekday_sys_rolling_pct"] == pytest.approx(25)
+    assert route.iloc[-1]["weekday_yoy_pct"] == pytest.approx(100)
+
+
+def test_systemwide_keeps_missing_month_blank_and_clears_disabled_change_plot(
+    tmp_path: Path,
+) -> None:
+    months = mod.month_range(datetime(2030, 1, 1), datetime(2030, 3, 1))
+    raw = pd.concat([_raw_rows(m, [("A", "Weekday", 900, 20)]) for m in ("Jan-2030", "Mar-2030")])
+    stale = tmp_path / "plots" / "yoy_percent_change.png"
+    stale.parent.mkdir()
+    stale.touch()
+    with (
+        patch.object(mod, "EXPORT_CHANGE_CHARTS", False),
+        patch.object(mod, "plot_route_totals") as totals,
+        patch.object(mod, "plot_route_avgs"),
+    ):
+        mod.plot_systemwide(tmp_path, mod.systemwide_monthly(raw), months, {}, [])
+    assert not stale.exists()
+    wide = totals.call_args.args[2]
+    assert wide["period_dt"].tolist() == months
+    assert pd.isna(wide.iloc[1]["weekday_total"])
+    assert pd.isna(wide.iloc[1]["weekday_avg"])
