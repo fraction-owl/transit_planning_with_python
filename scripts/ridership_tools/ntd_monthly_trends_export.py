@@ -20,10 +20,10 @@ Prepare the input folder:
        Rows with only one populated cell or a ROUTE_NAME of Total, Subtotal
        or Grand Total are skipped with a warning. Blank rows are ignored.
 
-It logs warnings for a requested month with no workbook, a missing workbook file, a
-missing or partly blank route-month-service period (its totals understate the month),
-ridership of 0 while DAYS > 0 (possible localized outage), and negative MTH_BOARD or
-DAYS. It can optionally prompt for manual fixes to MTH_BOARD and/or DAYS.
+The console summarizes reported problems and gaps between the first and last
+months a route reports each service period. The flag CSVs retain every missing
+combination, including day types a route never reports. Missing workbooks are
+reported separately. Optional manual corrections use the same scope as warnings.
 
 Inputs:
     - DATA_ROOT: monthly NTD ridership workbooks with ROUTE_NAME,
@@ -46,6 +46,10 @@ Outputs:
     Combined (folder: OUTPUT_ROOT/_combined/): all_routes_monthly_long.csv,
     all_routes_monthly_wide.csv, all_routes_outage_flags.csv and
     all_routes_yoy_percent_change.csv, the per-route tables stacked across routes.
+
+    Systemwide (folder OUTPUT_ROOT/_combined/plots/): monthly_totals.png,
+    daily_averages.png and, when enabled and comparable, yoy_percent_change.png.
+    These use all eligible routes, even when ROUTES limits individual exports.
 
     Plus ntd_route_trends_runlog.txt in OUTPUT_ROOT: a run-log sidecar
     capturing the verbatim CONFIGURATION block.
@@ -120,7 +124,7 @@ PROMPT_FOR_FIXES: Final[bool] = False
 #  Percent-change ("trend") charts
 # -----------------------------------------------------------------------------
 
-# Export the per-route percent-change chart in addition to the totals/averages
+# Export the route and systemwide percent-change charts in addition to the totals/averages
 # plots. The chart is a stack of small multiples, one panel per service period
 # (Weekday / Saturday / Sunday), so routes that run only part of the week simply
 # show fewer panels. Within each panel:
@@ -733,6 +737,8 @@ def flag_outages(
     expected_months: list[datetime],
     observed_keys: set[tuple[str, datetime, str]],
     available_months: set[datetime],
+    *,
+    log_warnings: bool = True,
 ) -> pd.DataFrame:
     """Flag missing/zero/suspicious values, and log warnings.
 
@@ -743,15 +749,9 @@ def flag_outages(
         available_months: Month-starts for which a workbook was discovered on
             disk; an expected month not in this set is flagged as having no
             workbook.
+        log_warnings: Suppress preliminary output while collecting manual fixes.
     """
     flags: list[dict[str, Any]] = []
-
-    expected_month_set = set(expected_months)
-
-    # Expected months with no discovered workbook on disk.
-    for m in sorted(expected_month_set):
-        if m not in available_months:
-            logging.warning("No workbook discovered for expected month: %s", format_month(m))
 
     # Row-level flags
     for _, r in monthly_long.iterrows():
@@ -798,18 +798,56 @@ def flag_outages(
     else:
         out = pd.DataFrame(flags).drop_duplicates(ignore_index=True)
 
-    for _, f in out.iterrows():
-        logging.warning(
-            "Flag: route=%s period=%s service_period=%s flag=%s boards=%s days=%s",
-            f["route"],
-            f["period"],
-            f["service_period"],
-            f["flag"],
-            f["mth_board"],
-            f["days"],
-        )
-
+    if log_warnings:
+        review = flags_for_review(out, observed_keys, available_months)
+        log_outage_summary(review, expected_months, available_months)
     return out
+
+
+def flags_for_review(
+    flags: pd.DataFrame,
+    observed_keys: set[tuple[str, datetime, str]],
+    available_months: set[datetime],
+) -> pd.DataFrame:
+    """Keep reported problems and interior gaps, leaving the complete CSV intact."""
+    bounds: dict[tuple[str, str], tuple[datetime, datetime]] = {}
+    for route, dt, sp in observed_keys:
+        first, last = bounds.get((route, sp), (dt, dt))
+        bounds[route, sp] = min(first, dt), max(last, dt)
+
+    # A missing workbook warrants a single warning, not one per route and day type.
+    months = {format_month(dt): dt for dt in available_months}
+
+    def interior(route: str, period: str, sp: str) -> bool:
+        span = bounds.get((route, sp))
+        return span is not None and period in months and span[0] < months[period] < span[1]
+
+    keep = [
+        flag != "missing_service_period" or interior(route, period, sp)
+        for route, period, sp, flag in flags[
+            ["route", "period", "service_period", "flag"]
+        ].itertuples(index=False, name=None)
+    ]
+    return flags.loc[keep]
+
+
+def log_outage_summary(
+    review: pd.DataFrame, expected_months: list[datetime], available_months: set[datetime]
+) -> None:
+    """Summarize the final flags once, with a few examples and the full report location."""
+    missing = [format_month(dt) for dt in expected_months if dt not in available_months]
+    if missing:
+        logging.warning("No workbook for expected months: %s", ", ".join(missing))
+    for flag, group in review.groupby("flag", sort=False):
+        examples = group[["route", "period", "service_period"]].head(3)
+        logging.warning(
+            "%s (entries=%d, routes=%d): %s%s. See _combined/all_routes_outage_flags.csv.",
+            flag,
+            len(group),
+            group["route"].nunique(),
+            ", ".join(f"{r} {m} {sp}" for r, m, sp in examples.itertuples(index=False)),
+            " and more" if len(group) > len(examples) else "",
+        )
 
 
 def apply_manual_fixes(
@@ -1109,12 +1147,10 @@ def find_reporting_gaps(entries: pd.DataFrame) -> pd.DataFrame:
     return gaps.loc[gaps["gap"], ["route", "service_period", "period_dt"]]
 
 
-def compute_systemwide_perday_by_sp(
-    raw_all: pd.DataFrame,
-    holiday_counts: dict[str, int],
-    fixed_entries: pd.DataFrame | None = None,
-) -> dict[str, pd.Series]:
-    """Per-service-period systemwide per-day average over all routes on disk.
+def systemwide_monthly(
+    raw_all: pd.DataFrame, fixed_entries: pd.DataFrame | None = None
+) -> pd.DataFrame:
+    """Build totals and daily averages over all eligible routes, before holiday adjustments.
 
     Rows are first summed to one entry per route, month, and service period, as
     for the route tables (:func:`aggregate_entries`), and ``fixed_entries`` (rows
@@ -1129,20 +1165,18 @@ def compute_systemwide_perday_by_sp(
     skipped.
 
     An entry carrying an :func:`entry_flags` flag is left out of the total, as
-    it is from the route YoY math. The month is still computed, but a warning
-    names those routes, plus any route that has entries for that service period
-    in earlier and later months but none in this one, since the total likely
-    understates that month. A second warning follows when those routes carried
+    it is from the route YoY math. A warning summarizes possible undercounts
+    by service period, with examples of flagged entries and reporting gaps
+    between observed months. A second warning follows when omitted routes carried
     at least SYSTEMWIDE_MISSING_SHARE_WARN_PCT of the service period's
     boardings in the nearest months they reported (see :func:`_nearby_share`).
-    When ``holiday_counts`` is non-empty, the month's weekday holidays are
-    subtracted once from the Weekday service days, matching the route series.
-    Returns ``{service_period: Series indexed by month-start}``.
     """
     if raw_all.empty:
-        return {}
+        return pd.DataFrame()
     keys = ["route", "period_dt", "service_period"]
     entries = aggregate_entries(raw_all)
+    # Match the blank names skipped by resolve_routes, independent of ROUTES.
+    entries = entries[~entries["route"].isin(["", "NAN"])]
     if fixed_entries is not None and not fixed_entries.empty:
         fixes = fixed_entries[[*keys, "mth_board", "days"]].assign(missing_value_rows=0)
         entries = pd.concat([entries, fixes], ignore_index=True).drop_duplicates(keys, keep="last")
@@ -1159,7 +1193,7 @@ def compute_systemwide_perday_by_sp(
             )
         entries = entries[~excluded]
     if entries.empty:
-        return {}
+        return pd.DataFrame()
 
     no_service = (entries["days"] == 0) & entries["mth_board"].fillna(0).eq(0)
     reasons = pd.Series(
@@ -1193,13 +1227,23 @@ def compute_systemwide_perday_by_sp(
             frame["route"], frame["service_period"], frame["period_dt"], frame["reason"]
         ):
             missing.setdefault((sp, dt), []).append((r, why))
-    for (sp, dt), routes in sorted(missing.items()):
+    for sp in SERVICE_PERIODS:
+        affected = sorted(dt for day, dt in missing if day == sp)
+        if not affected:
+            continue
+        examples = []
+        for dt in affected[:3]:
+            omitted = sorted(missing[sp, dt])
+            names = ", ".join(f"{r} ({why})" for r, why in omitted[:3])
+            examples.append(f"{format_month(dt)}: {names}" + (", ..." if len(omitted) > 3 else ""))
         logging.warning(
-            "Systemwide %s %s may understate ridership; routes missing from the total: %s",
+            "Systemwide %s %s. Ridership may be understated in %d %s.",
             sp,
-            format_month(dt),
-            "; ".join(f"{r} ({why})" for r, why in sorted(routes)),
+            "; ".join(examples),
+            len(affected),
+            "month" if len(affected) == 1 else "months",
         )
+    for (sp, dt), routes in sorted(missing.items()):
         shares = {r: _nearby_share(share_history.get((r, sp)), dt) for r, _ in sorted(routes)}
         known = {r: s for r, s in shares.items() if s is not None}
         pct = 100 * sum(known.values())
@@ -1218,19 +1262,42 @@ def compute_systemwide_perday_by_sp(
                 pct / ROLLING_WINDOW_MONTHS,
             )
 
-    g = valid.groupby(["service_period", "period_dt"]).agg(
-        b=("mth_board", "sum"), dd=("days", month_service_days)
+    if valid.empty:
+        return pd.DataFrame()
+    totals = valid.groupby(["service_period", "period_dt"], as_index=False).agg(
+        mth_board=("mth_board", "sum"), days=("days", month_service_days)
     )
-    if holiday_counts:
-        holidays = [
-            holiday_counts.get(format_month(dt), 0) if sp == "Weekday" else 0 for sp, dt in g.index
-        ]
-        g["dd"] = g["dd"] - holidays
-    perday = g["b"] / g["dd"].where(g["dd"] > 0)
-    return {
-        sp: perday.xs(sp, level="service_period")
-        for sp in perday.index.get_level_values("service_period").unique()
-    }
+    totals["daily_avg"] = totals["mth_board"] / totals["days"]
+    totals["period"] = totals["period_dt"].map(format_month)
+    totals["route"] = "SYSTEMWIDE"
+    return totals
+
+
+def daily_levels_by_sp(
+    monthly: pd.DataFrame, holiday_counts: dict[str, int]
+) -> dict[str, pd.Series]:
+    """Return the daily levels used by both the systemwide chart and route comparisons."""
+    if monthly.empty:
+        return {}
+    levels: dict[str, pd.Series] = {}
+    for sp in SERVICE_PERIODS:
+        part = monthly[monthly["service_period"] == sp].set_index("period_dt")
+        if not part.empty:
+            levels[sp] = (
+                weekday_holiday_free_level(part, holiday_counts)
+                if sp == "Weekday" and holiday_counts
+                else part["daily_avg"]
+            )
+    return levels
+
+
+def compute_systemwide_perday_by_sp(
+    raw_all: pd.DataFrame,
+    holiday_counts: dict[str, int],
+    fixed_entries: pd.DataFrame | None = None,
+) -> dict[str, pd.Series]:
+    """Compute holiday-adjusted systemwide daily levels from raw workbooks."""
+    return daily_levels_by_sp(systemwide_monthly(raw_all, fixed_entries), holiday_counts)
 
 
 def compute_route_change(
@@ -1254,15 +1321,10 @@ def compute_route_change(
     idx = pd.DatetimeIndex(expected_months)
     out = pd.DataFrame(index=idx)
 
-    sub = cleaned_long[cleaned_long["route"] == route]
+    levels = daily_levels_by_sp(cleaned_long[cleaned_long["route"] == route], holiday_counts)
     for sp in SERVICE_PERIODS:
         spl = sp.lower()
-        df_sp = sub[sub["service_period"] == sp].set_index("period_dt")
-        if sp == "Weekday" and holiday_counts:
-            level = weekday_holiday_free_level(df_sp, holiday_counts)
-        else:
-            level = df_sp["daily_avg"]
-        yoy = monthly_yoy_pct(level, expected_months)
+        yoy = monthly_yoy_pct(levels.get(sp, pd.Series(dtype=float)), expected_months)
         out[f"{spl}_yoy_pct"] = yoy
         out[f"{spl}_yoy_rolling_pct"] = rolling_mean_yoy(yoy)
 
@@ -1295,6 +1357,11 @@ def draw_service_changes(ax: Axes, change_dates: Sequence[datetime]) -> None:
         )
 
 
+def chart_subject(route: str) -> str:
+    """Label the whole system without presenting it as a route."""
+    return "Systemwide" if route == "SYSTEMWIDE" else f"Route {route}"
+
+
 def plot_route_totals(
     route_dir: Path, route: str, wide: pd.DataFrame, change_dates: Sequence[datetime] = ()
 ) -> None:
@@ -1310,19 +1377,21 @@ def plot_route_totals(
     plt.figure(figsize=PLOT_STYLE["figsize"])
     x = df["period_dt"]
 
-    for col in ["weekday_total", "saturday_total", "sunday_total"]:
+    for sp in SERVICE_PERIODS:
+        col = f"{sp.lower()}_total"
         if col in df.columns:
             plt.plot(
                 x,
                 df[col],
                 marker=PLOT_STYLE["marker"],
                 linestyle=PLOT_STYLE["linestyle"],
-                label=col,
+                label=sp,
+                color=_SP_STYLE[sp]["color"],
             )
 
     draw_service_changes(plt.gca(), change_dates)
 
-    plt.title(f"Monthly Ridership Totals – Route {route}")
+    plt.title(f"Monthly Ridership Totals – {chart_subject(route)}")
     plt.xlabel("Month")
     plt.ylabel("Boardings (Monthly Total)")
     plt.grid(PLOT_STYLE["grid"])
@@ -1350,19 +1419,21 @@ def plot_route_avgs(
     plt.figure(figsize=PLOT_STYLE["figsize"])
     x = df["period_dt"]
 
-    for col in ["weekday_avg", "saturday_avg", "sunday_avg"]:
+    for sp in SERVICE_PERIODS:
+        col = f"{sp.lower()}_avg"
         if col in df.columns:
             plt.plot(
                 x,
                 df[col],
                 marker=PLOT_STYLE["marker"],
                 linestyle=PLOT_STYLE["linestyle"],
-                label=col,
+                label=sp,
+                color=_SP_STYLE[sp]["color"],
             )
 
     draw_service_changes(plt.gca(), change_dates)
 
-    plt.title(f"Per-Day Ridership Averages – Route {route}")
+    plt.title(f"Per-Day Ridership Averages – {chart_subject(route)}")
     plt.xlabel("Month")
     plt.ylabel("Boardings (Per Day Average)")
     plt.grid(PLOT_STYLE["grid"])
@@ -1401,7 +1472,7 @@ def plot_route_change(
     out_path = route_dir / "plots" / "yoy_percent_change.png"
     panels = _panels_with_data(change)
     if not panels:
-        logging.info("No YoY data to plot for route %s; skipping change chart.", route)
+        logging.info("No YoY data to plot for %s. Skipping change chart.", chart_subject(route))
         out_path.unlink(missing_ok=True)
         return
 
@@ -1478,10 +1549,36 @@ def plot_route_change(
     bottom.xaxis.set_major_locator(mdates.MonthLocator(interval=1))
     plt.setp(bottom.get_xticklabels(), rotation=PLOT_STYLE["rotation"], ha="right")
 
-    fig.suptitle(f"Year-over-Year % Change – Route {route}")
+    fig.suptitle(f"Year-over-Year % Change – {chart_subject(route)}")
     fig.tight_layout()
     fig.savefig(out_path, dpi=PLOT_STYLE["dpi"])
     plt.close(fig)
+
+
+def plot_systemwide(
+    combined_dir: Path,
+    monthly: pd.DataFrame,
+    expected_months: list[datetime],
+    holiday_counts: dict[str, int],
+    change_dates: Sequence[datetime],
+) -> None:
+    """Mirror route charts without a comparison band or gaps joined across missing months."""
+    if monthly.empty:
+        logging.warning("No eligible systemwide data. Skipping systemwide charts.")
+        for name in ("monthly_totals", "daily_averages", "yoy_percent_change"):
+            (combined_dir / "plots" / f"{name}.png").unlink(missing_ok=True)
+        return
+
+    # Keep absent months blank so a line cannot bridge a missing workbook.
+    wide = to_wide(monthly).set_index("period_dt").reindex(expected_months).reset_index()
+    wide["route"] = "SYSTEMWIDE"
+    plot_route_totals(combined_dir, "SYSTEMWIDE", wide, change_dates)
+    plot_route_avgs(combined_dir, "SYSTEMWIDE", wide, change_dates)
+    if EXPORT_CHANGE_CHARTS:
+        change = compute_route_change("SYSTEMWIDE", monthly, None, expected_months, holiday_counts)
+        plot_route_change(combined_dir, "SYSTEMWIDE", change, change_dates)
+    else:
+        (combined_dir / "plots" / "yoy_percent_change.png").unlink(missing_ok=True)
 
 
 def export_route(
@@ -1696,24 +1793,36 @@ def main() -> int:
     raw = raw_all[raw_all["ROUTE_NAME"].isin(set(routes))].copy()
 
     monthly_long, observed_keys = aggregate_monthly_long(raw, expected_months)
-    flags = flag_outages(monthly_long, expected_months, observed_keys, available_months)
-
-    monthly_long, fixed_keys = apply_manual_fixes(monthly_long, flags)
-
-    # Recompute flags after manual edits (so exports reflect final used values).
-    # Entries the user filled in count as observed, so they are not flagged
-    # missing again and excluded from the YoY math.
     flags = flag_outages(
-        monthly_long, expected_months, observed_keys | fixed_keys, available_months
+        monthly_long, expected_months, observed_keys, available_months, log_warnings=False
     )
+    review = flags_for_review(flags, observed_keys, available_months)
+    fixed_keys: set[tuple[str, datetime, str]] = set()
+    if PROMPT_FOR_FIXES and not review.empty:
+        updated, fixed_keys = apply_manual_fixes(monthly_long, review)
+        if fixed_keys or not updated.equals(monthly_long):
+            monthly_long = updated
+            observed_keys |= fixed_keys
+            flags = flag_outages(
+                monthly_long, expected_months, observed_keys, available_months, log_warnings=False
+            )
+            review = flags_for_review(flags, observed_keys, available_months)
+    log_outage_summary(review, expected_months, available_months)
 
     wide = to_wide(monthly_long)
+
+    # Build the system once from every route, including corrections to selected routes.
+    fixes = None
+    if fixed_keys:
+        keys = zip(monthly_long["route"], monthly_long["period_dt"], monthly_long["service_period"])
+        fixes = monthly_long.loc[[key in fixed_keys for key in keys]]
+    system = systemwide_monthly(raw_all, fixes)
+    holiday_counts = weekday_holiday_counts(HOLIDAYS) if EXPORT_CHANGE_CHARTS else {}
 
     # Percent-change analytics (per-day-average basis, per service period).
     change_by_route: dict[str, pd.DataFrame] = {}
     if EXPORT_CHANGE_CHARTS:
         cleaned_long = clean_daily_avg(monthly_long, flags)
-        holiday_counts = weekday_holiday_counts(HOLIDAYS)
         if holiday_counts:
             logging.info(
                 "Weekday holidays removed from the day count for %d month(s); "
@@ -1722,15 +1831,7 @@ def main() -> int:
             )
         systemwide_by_sp: dict[str, pd.Series] | None = None
         if INCLUDE_SYSTEMWIDE_COMPARISON:
-            is_fixed = [
-                key in fixed_keys
-                for key in zip(
-                    monthly_long["route"], monthly_long["period_dt"], monthly_long["service_period"]
-                )
-            ]
-            systemwide_by_sp = compute_systemwide_perday_by_sp(
-                raw_all, holiday_counts, monthly_long[is_fixed]
-            )
+            systemwide_by_sp = daily_levels_by_sp(system, holiday_counts)
         for route in routes:
             change_by_route[route] = compute_route_change(
                 route, cleaned_long, systemwide_by_sp, expected_months, holiday_counts
@@ -1741,6 +1842,7 @@ def main() -> int:
 
     combined_dir = OUTPUT_ROOT / "_combined"
     combined_dir.mkdir(parents=True, exist_ok=True)
+    plot_systemwide(combined_dir, system, expected_months, holiday_counts, change_dates)
     monthly_long.to_csv(combined_dir / "all_routes_monthly_long.csv", index=False)
     wide.to_csv(combined_dir / "all_routes_monthly_wide.csv", index=False)
     flags.to_csv(combined_dir / "all_routes_outage_flags.csv", index=False)
