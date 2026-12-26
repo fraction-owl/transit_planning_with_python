@@ -1,10 +1,9 @@
-r"""Analyze NTD monthly ridership using a plain-text config or a previous run log.
+r"""Analyze NTD monthly ridership with in-script settings, a text config or a previous run log.
 
-The config uses INI sections, read by Python's standard-library configparser.
-No configuration content is executed. Requires Python 3.9+, pandas, and an
-Excel engine such as openpyxl.
-Relative paths resolve against the configuration file's directory. Replaying a
-run log retains that original directory, even if the log has been moved.
+External files use INI sections, read as data by Python's configparser.
+Requires Python 3.9+, pandas and an Excel engine such as openpyxl.
+Relative paths use the working directory in manual mode and the config file's
+directory in file mode. Replay retains that directory even if the log moves.
 Run-log input creates a new timestamped output folder beside the recorded output
 folder, preserving the earlier results. The workbooks themselves must still exist.
 
@@ -17,7 +16,11 @@ Outputs:
     garage assignments add metadata to detailed data and route summaries.
 
 Typical usage:
-    Set CONFIG_PATH below, then run from a notebook, IDE, or shell:
+    In MANUAL mode, set DATA_ROOT and OUTPUT_DIR below. Use filenames with
+    one English month (full or abbreviated) and year, e.g. August 2030.xlsx.
+    Set CONFIG_MODE to FILE or RUN_LOG to use CONFIG_PATH. An explicit path
+    passed to main() or --config overrides the mode and accepts either format.
+
         python ntd_monthly_summary.py
         python ntd_monthly_summary.py --config "C:\\reports\\ntd_monthly_config.txt"
         python ntd_monthly_summary.py --config "C:\\reports\\ntd_monthly_summary_runlog.txt"
@@ -29,8 +32,9 @@ Typical usage:
 
 Prepare one workbook per month:
     Copy the combined monthly detail as values into a new single-sheet .xlsx file.
-    In [periods], use MMM-YYYY = filename.xlsx | worksheet name. The name must
-    match the only worksheet. Extra sheets, including hidden ones, stop the run.
+    In a config file, use MMM-YYYY = filename.xlsx | worksheet name in [periods].
+    Use * for the sole worksheet regardless of its name. Extra sheets, including
+    hidden ones, stop the run in every mode.
     Put the column names in row 1 and keep only monthly detail rows. Remove report
     titles, repeated headers, totals and footer calculations. If the sheet already
     combines Weekday, Saturday and Sunday, do not append those rows again.
@@ -69,6 +73,7 @@ import re
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime
+from io import StringIO
 from pathlib import Path, PureWindowsPath
 from typing import Any, Final, Iterable
 
@@ -79,9 +84,33 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 
-# Full config OR previous run-log location. Join filenames with /.
-# A UNC path starts with exactly two backslashes. No __file__ is needed in notebooks.
+# MANUAL uses the settings below. FILE reads an INI-style .txt file.
+# RUN_LOG replays an earlier summary log into a new timestamped folder.
+CONFIG_MODE: Final[str] = "MANUAL"
 CONFIG_PATH: Final[Path] = Path(r"Path\To\Your\Config_Folder") / "ntd_monthly_config.txt"
+
+# MANUAL quick start: set these two folders and run. Keep one cleaned .xlsx
+# per month in DATA_ROOT. Filenames such as "NTD Aug 2030.xlsx" work.
+DATA_ROOT: Final[Path] = Path(r"Path\To\Your\Input_Folder")
+OUTPUT_DIR: Final[Path] = Path(r"Path\To\Your\Output_Folder")
+
+# Optional inclusive discovery bounds, e.g. "Jul-2030". Blank means unbounded.
+START_MONTH: Final[str] = ""
+END_MONTH: Final[str] = ""
+
+# Optional report settings. Use complete months for time windows.
+TIME_WINDOWS: Final[dict[str, str]] = {}  # {"FY31": "2030-07-01 | 2031-06-30"}
+HOLIDAYS: Final[list[str]] = []  # ["2030-01-01"]
+SERVICE_TYPES: Final[dict[str, str]] = {}  # {"local": "A1, A2"}
+CORRIDORS: Final[dict[str, str]] = {}  # {"River": "A1, B1"}
+GARAGE_ASSIGNMENTS: Final[dict[str, str]] = {}  # {"North": "A1, A2"}
+EXCLUDE_DATA: Final[dict[str, str]] = {}  # {"Aug-2030": "A1, A2"} or {"Aug-2030": "*"}
+ROLLING_WINDOW: Final[int] = 12
+MIN_COVERAGE: Final[float] = 0.75
+DECLINE_THRESH_PCT: Final[float] = 10.0
+REQUIRE_TWO_MONTHS: Final[bool] = True
+LOG_LEVEL: Final[str] = "INFO"
+REQUIRE_RUN_LOG: Final[bool] = True
 
 # === END CONFIG ===
 
@@ -167,6 +196,7 @@ class AppConfig:
     log_level: int
     require_run_log: bool
     from_run_log: bool = False
+    from_manual: bool = False
     config_base_dir: Path | None = None
     ignored_sections: tuple[str, ...] = ()
 
@@ -180,8 +210,13 @@ class AppConfig:
         """Keep absent catalogue months as gaps, not compressed time."""
         start = parse_period(self.ordered_periods[0])
         end = parse_period(self.ordered_periods[-1])
-        months = pd.date_range(start, end, freq="MS")
-        return [f"{MONTH_NAMES[d.month - 1]}-{d.year:04d}" for d in months]
+        return month_labels(start, end)
+
+
+def month_labels(start: datetime, end: datetime) -> list[str]:
+    """Return every calendar month in an inclusive range, using English labels."""
+    months = pd.date_range(start, end, freq="MS")
+    return [f"{MONTH_NAMES[d.month - 1]}-{d.year:04d}" for d in months]
 
 
 class ConfigError(ValueError):
@@ -354,27 +389,128 @@ def replay_base_directory(metadata: dict[str, str]) -> Path:
     raise ConfigError("Run log is missing the original absolute Config file path.")
 
 
-def load_config(path: str | Path) -> AppConfig:
-    """Load and validate all settings without opening Excel files or writing output."""
-    source_path = Path(path).expanduser().resolve()
+def discover_periods(data_root: Path, start_month: str, end_month: str) -> dict[str, str]:
+    """Build a fixed workbook list from month and year tokens without opening Excel."""
+    start = parse_period(start_month) if start_month else None
+    end = parse_period(end_month) if end_month else None
+    if start and end and start > end:
+        raise ConfigError("START_MONTH must be on or before END_MONTH.")
+    if not data_root.is_dir():
+        raise ConfigError(f"Set DATA_ROOT to an existing workbook folder. Cannot find {data_root}.")
+
+    # Keep English month matching independent of the user's locale.
+    names = "January February March April May June July August September October November December"
+    months: dict[str, str] = {name.lower(): name[:3] for name in names.split()}
+    months.update({name.lower(): name for name in MONTH_NAMES})
+    files: dict[str, str] = {}
+    for path in sorted(data_root.iterdir()):
+        if path.suffix.lower() != ".xlsx" or path.name.startswith("~$") or not path.is_file():
+            continue
+        tokens = re.split(r"[^a-z0-9]+", path.stem.lower())
+        matches = [months[t] for t in tokens if t in months]
+        years = [t for t in tokens if re.fullmatch(r"20\d{2}", t)]
+        if len(matches) != 1 or len(years) != 1:
+            logging.warning(
+                "Skipping %r. Use one month and one year in the filename, e.g. Aug 2030.xlsx.",
+                path.name,
+            )
+            continue
+        label = f"{matches[0]}-{years[0]}"
+        dt = parse_period(label)
+        if (start and dt < start) or (end and dt > end):
+            continue
+        if label in files:
+            raise ConfigError(
+                f"Multiple workbooks for {label}: {files[label]!r} and {path.name!r}. "
+                "Keep only the approved copy in DATA_ROOT."
+            )
+        files[label] = path.name
+    if not files:
+        raise ConfigError(
+            f"No monthly .xlsx files found in {data_root} for the requested range. "
+            "Check START_MONTH, END_MONTH and filenames, e.g. Aug 2030.xlsx."
+        )
+    ordered = sorted(files, key=parse_period)
+    first = start or parse_period(ordered[0])
+    last = end or parse_period(ordered[-1])
+    missing = [label for label in month_labels(first, last) if label not in files]
+    if missing:
+        logging.warning(
+            "No workbook found for %s. Check filenames and coverage.", ", ".join(missing)
+        )
+    return {label: f"{files[label]} | *" for label in ordered}
+
+
+def config_parser() -> CasePreservingConfigParser:
+    """Use the same INI rules for manual settings, files and run logs."""
+    return CasePreservingConfigParser(
+        interpolation=None,
+        delimiters=("=",),
+        strict=True,
+        inline_comment_prefixes=None,
+        empty_lines_in_values=False,
+    )
+
+
+def manual_config_text(base: Path) -> str:
+    """Freeze discovered filenames and editable settings in the replay format."""
+    periods = discover_periods(config_path(str(DATA_ROOT), base), START_MONTH, END_MONTH)
+    parser = config_parser()
+    parser.read_dict(
+        {
+            "paths": {"data_root": str(DATA_ROOT), "output_dir": str(OUTPUT_DIR)},
+            "periods": periods,
+            "time_windows": TIME_WINDOWS,
+            "holidays": {"dates": ", ".join(HOLIDAYS)},
+            "service_types": SERVICE_TYPES,
+            "corridors": CORRIDORS,
+            "garage_assignments": GARAGE_ASSIGNMENTS,
+            "exclude_data": EXCLUDE_DATA,
+            "trend": {
+                "rolling_window": str(ROLLING_WINDOW),
+                "min_coverage": str(MIN_COVERAGE),
+                "decline_thresh_pct": str(DECLINE_THRESH_PCT),
+                "require_two_months": str(REQUIRE_TWO_MONTHS),
+            },
+            "logging": {"level": LOG_LEVEL, "require_run_log": str(REQUIRE_RUN_LOG)},
+        }
+    )
+    text = StringIO()
+    parser.write(text)
+    return text.getvalue()
+
+
+def load_config(path: str | Path | None = None) -> AppConfig:
+    """Use the configured mode unless a caller supplies a file or run log directly."""
+    mode = CONFIG_MODE.strip().upper() if path is None else "AUTO"
+    if path is None and mode not in {"MANUAL", "FILE", "RUN_LOG"}:
+        raise ConfigError("CONFIG_MODE must be MANUAL, FILE or RUN_LOG.")
+    manual = mode == "MANUAL"
+    source_path = (
+        (resolve_source_file() or Path("<interactive>"))
+        if manual
+        else (Path(path if path is not None else CONFIG_PATH).expanduser().resolve())
+    )
+    base_dir = Path.cwd() if manual else source_path.parent
     try:
-        source_text = source_path.read_text(encoding="utf-8-sig")
+        source_text = (
+            manual_config_text(base_dir) if manual else source_path.read_text(encoding="utf-8-sig")
+        )
         from_run_log = RUN_LOG_TITLE in source_text.splitlines()[:3]
-        base_dir = source_path.parent
+        if mode in {"FILE", "RUN_LOG"} and from_run_log != (mode == "RUN_LOG"):
+            raise ConfigError(
+                f"CONFIG_PATH does not match CONFIG_MODE={mode}. Check both settings."
+            )
         if from_run_log:
             source_text, metadata = extract_replay_config(source_text)
             base_dir = replay_base_directory(metadata)
-        parser = CasePreservingConfigParser(
-            interpolation=None,
-            delimiters=("=",),
-            strict=True,
-            inline_comment_prefixes=None,
-            empty_lines_in_values=False,
-        )
+        parser = config_parser()
         parser.read_string(source_text, source=str(source_path))
         config = parse_config(parser, source_path, source_text, base_dir=base_dir)
-        return replace(config, from_run_log=from_run_log, config_base_dir=base_dir)
-    except (OSError, UnicodeError, configparser.Error, ValueError) as exc:
+        return replace(
+            config, from_run_log=from_run_log, from_manual=manual, config_base_dir=base_dir
+        )
+    except (OSError, configparser.Error, ValueError) as exc:
         raise ConfigError(f"{source_path}: {exc}") from exc
 
 
@@ -628,7 +764,8 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
                         "detail as values into a single-sheet .xlsx file. Leave out summaries "
                         "and totals."
                     )
-                if book.sheet_names[0] != spec.sheet:
+                sheet = book.sheet_names[0]
+                if spec.sheet != "*" and sheet != spec.sheet:
                     raise ValueError(
                         f"The only worksheet is {book.sheet_names[0]!r}. "
                         "Update [periods] or rename the worksheet to match."
@@ -652,7 +789,7 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         # --- cleansing ----------------------------------------------------- #
         # Rows with blank, zero or negative values are kept and flagged later
         # (see flag_entries), as ntd_monthly_trends_export.py does.
-        source = f"{period}: {spec.filename!r}, sheet {spec.sheet!r}"
+        source = f"{period}: {spec.filename!r}, sheet {sheet!r}"
         df = skip_report_rows(df, source)
         df = df.dropna(subset=["ROUTE_NAME"])
         valid = df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)
@@ -1356,7 +1493,7 @@ def write_run_log(
     *,
     status: str = "complete",
 ) -> bool:
-    """Record the loaded external configuration and processing status.
+    """Record the effective configuration and processing status.
 
     If *service_days* is provided (see :func:`summarize_service_days`), a table
     of the number of weekdays, Saturdays, Sundays, and weekday holidays in
@@ -1370,6 +1507,9 @@ def write_run_log(
 
     source_file = resolve_source_file()
     source_display = str(source_file) if source_file else "<interactive>"
+    source_kind = "previous run log" if config.from_run_log else "config file"
+    if config.from_manual:
+        source_kind = "manual settings"
 
     lines: list[str] = [
         "=" * 72,
@@ -1381,7 +1521,7 @@ def write_run_log(
         f"Run status:       {status}",
         f"Config file:      {config.source_path}",
         f"Config base directory: {config.config_base_dir or config.source_path.parent}",
-        f"Configuration source: {'previous run log' if config.from_run_log else 'config file'}",
+        f"Configuration source: {source_kind}",
         f"Input directory:  {config.data_root}",
         f"Period order:     {', '.join(config.ordered_periods)}",
         "",
@@ -1422,7 +1562,7 @@ def write_run_log(
 
 
 def run_analysis(config: AppConfig) -> int:
-    """Execute the original reports using one validated external configuration."""
+    """Execute the original reports using one validated configuration."""
     check_input_files(config)
     if config.from_run_log:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -1611,7 +1751,7 @@ def run_analysis(config: AppConfig) -> int:
     return 0
 
 
-def main(config_file: str | Path = CONFIG_PATH, *, validate_only: bool = False) -> int:
+def main(config_file: str | Path | None = None, *, validate_only: bool = False) -> int:
     """Load a config and run; return 0 on success, 1 on analysis error, 2 on config error."""
     try:
         config = load_config(config_file)
@@ -1636,7 +1776,7 @@ def main(config_file: str | Path = CONFIG_PATH, *, validate_only: bool = False) 
         # print, not logging: the result must show even when [logging] level hides INFO.
         print(  # noqa: T201
             f"Configuration valid: {len(config.periods)} months, "
-            f"{len(config.time_windows)} time windows. No workbook files were checked."
+            f"{len(config.time_windows)} time windows. No workbooks were opened."
         )
         return 0
     try:
@@ -1654,13 +1794,12 @@ def cli() -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=CONFIG_PATH,
-        help="INI-style .txt config or previous run log (default: CONFIG_PATH near the top)",
+        help="Override CONFIG_MODE with an INI-style .txt config or a previous run log",
     )
     parser.add_argument(
         "--validate-config",
         action="store_true",
-        help="Validate settings only; do not access workbooks or create output",
+        help="Check settings and discover manual inputs without opening workbooks or writing files",
     )
     args = parser.parse_args()
     return main(args.config, validate_only=args.validate_config)
@@ -1677,6 +1816,6 @@ if __name__ == "__main__":
     if launched_by_notebook():
         # Kernel arguments (including -f kernel-....json) do not belong to this script.
         # Calling main directly also avoids a SystemExit traceback in a notebook cell.
-        main(CONFIG_PATH)
+        main()
     else:
         raise SystemExit(cli())

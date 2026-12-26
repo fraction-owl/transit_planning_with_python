@@ -478,6 +478,8 @@ def test_rejects_extra_sheet_even_when_configured_sheet_exists(
             writer.sheets["Other"].sheet_state = "hidden"
     with pytest.raises(ValueError, match=r"Jul-2024.xlsx.*2 worksheets.*single-sheet"):
         mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+    with patch.object(mod, "DATA_ROOT", tmp_path), pytest.raises(ValueError, match="2 worksheets"):
+        mod.read_excel_data(mod.load_config())
 
 
 def test_only_sheet_must_match_config(
@@ -1696,3 +1698,132 @@ def test_cli_validate_config_only(
 def test_launched_by_notebook(argv0: str, expected: bool) -> None:
     with patch.object(mod.sys, "argv", [argv0, "-f", "kernel.json"]):
         assert mod.launched_by_notebook() is expected
+
+
+def test_manual_default_discovers_workbooks_and_replays_fixed_months(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_root_log_level: None,
+    minimal_ntd_df: pd.DataFrame,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    root = Path("monthly")
+    root.mkdir()
+    minimal_ntd_df.drop(columns=["period"]).to_excel(
+        root / "NTD_JULY_2030.xlsx", sheet_name="Boarding detail", index=False
+    )
+    _write_workbook(root / "2030-Aug.xlsx", 90)
+    monkeypatch.setattr(mod, "DATA_ROOT", root)
+    monkeypatch.setattr(mod, "OUTPUT_DIR", Path("out"))
+    monkeypatch.setattr(mod.sys, "argv", ["ntd_monthly_summary.py"])
+    assert mod.cli() == 0
+    out = tmp_path / "out"
+    assert "Configuration source: manual settings" in _run_log_text(out)
+    assert (out / "RouteLevelSummary_Combined.xlsx").is_file()
+    moved = tmp_path / "archived.txt"
+    shutil.copy(out / "ntd_monthly_summary_runlog.txt", moved)
+    _write_workbook(root / "Sep 2030.xlsx", 80, weekdays=21)
+    monkeypatch.chdir(out)
+    monkeypatch.setattr(mod, "CONFIG_MODE", "RUN_LOG")
+    monkeypatch.setattr(mod, "CONFIG_PATH", moved)
+    assert mod.load_config().ordered_periods == ["Jul-2030", "Aug-2030"]
+    assert mod.main() == 0
+    (rerun,) = tmp_path.glob("out_rerun_*")
+    name = "DetailedAllPeriods_for_plotting.csv"
+    pd.testing.assert_frame_equal(pd.read_csv(out / name), pd.read_csv(rerun / name))
+
+
+def test_manual_settings_match_file_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_root_log_level: None
+) -> None:
+    path = _write_project(tmp_path)
+    root = tmp_path / "workbooks"
+    for month in ("jul", "aug"):
+        (root / f"{month}.xlsx").rename(root / f"{month} 2024.xlsx")
+    path.write_text(path.read_text().replace(".xlsx |", " 2024.xlsx |"), encoding="utf-8")
+    monkeypatch.setattr(mod, "CONFIG_PATH", path)
+    monkeypatch.setattr(mod, "CONFIG_MODE", "FILE")
+    assert mod.main() == 0
+    monkeypatch.setattr(mod, "CONFIG_MODE", "MANUAL")
+    monkeypatch.setattr(mod, "DATA_ROOT", root)
+    monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "manual")
+    monkeypatch.setattr(mod, "TIME_WINDOWS", {"FY25": "2024-07-01 | 2025-06-30"})
+    monkeypatch.setattr(mod, "HOLIDAYS", ["2024-07-04"])
+    monkeypatch.setattr(mod, "SERVICE_TYPES", {"local": "101, 202"})
+    monkeypatch.setattr(mod, "CORRIDORS", {"main_street": "101"})
+    monkeypatch.setattr(mod, "GARAGE_ASSIGNMENTS", {"north": "101"})
+    assert mod.main() == 0
+    for name in ["RouteLevelSummary_Weekday.xlsx", "FY25/AggByServiceType_FY25.xlsx"]:
+        pd.testing.assert_frame_equal(
+            pd.read_excel(tmp_path / "manual" / name), pd.read_excel(tmp_path / "out" / name)
+        )
+    monkeypatch.setattr(mod, "MIN_COVERAGE", 2)
+    with pytest.raises(mod.ConfigError, match="coverage"):
+        mod.load_config()
+
+
+def test_discovery_checks_months_and_skips_unrelated_files(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    for filename in [
+        "2030_MARCH.XLSX",
+        "Jan-2030.xlsx",
+        "~$Jan-2030.xlsx",
+        "Jan 2031.xls",
+        "Jan Feb 2030.xlsx",
+        "Jan 2030 2031.xlsx",
+        "notes.xlsx",
+        "Jan-2029.xlsx",
+    ]:
+        (tmp_path / filename).touch()
+    assert mod.discover_periods(tmp_path, "Jan-2030", "Mar-2030") == {
+        "Jan-2030": "Jan-2030.xlsx | *",
+        "Mar-2030": "2030_MARCH.XLSX | *",
+    }
+    assert "Jan Feb 2030.xlsx" in caplog.text
+    assert "No workbook found for Feb-2030" in caplog.text
+    assert "Jan 2030 2031.xlsx" in caplog.text
+    assert "notes.xlsx" in caplog.text
+    assert "~$" not in caplog.text
+    with pytest.raises(mod.ConfigError, match="START_MONTH"):
+        mod.discover_periods(tmp_path, "Jul-2030", "Jun-2030")
+    with pytest.raises(mod.ConfigError, match="No monthly"):
+        mod.discover_periods(tmp_path, "Jul-2030", "")
+
+
+def test_manual_validate_only_detects_duplicates_without_opening_excel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    restore_root_log_level: None,
+) -> None:
+    monkeypatch.setattr(mod, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(mod.sys, "argv", ["ntd_monthly_summary.py", "--validate-config"])
+    (tmp_path / "Jan 2030.xlsx").touch()
+    assert mod.cli() == 0
+    (tmp_path / "Revised January 2030.xlsx").touch()
+    assert mod.cli() == 2
+    assert "Multiple workbooks for Jan-2030" in caplog.text
+    assert "Revised January 2030.xlsx" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+def test_explicit_config_overrides_mode_and_wrong_sources_fail(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config: mod.AppConfig,
+) -> None:
+    monkeypatch.setattr(mod, "CONFIG_MODE", "RUN_LOG")
+    monkeypatch.setattr(mod, "CONFIG_PATH", EXAMPLE_CONFIG)
+    with pytest.raises(mod.ConfigError, match="RUN_LOG"):
+        mod.load_config()
+    assert mod.load_config(EXAMPLE_CONFIG) == config
+    assert mod.write_run_log(replace(config, output_dir=tmp_path))
+    monkeypatch.setattr(mod, "CONFIG_MODE", "FILE")
+    monkeypatch.setattr(mod, "CONFIG_PATH", tmp_path / "ntd_monthly_summary_runlog.txt")
+    with pytest.raises(mod.ConfigError, match="FILE"):
+        mod.load_config()
+    monkeypatch.setattr(mod, "CONFIG_MODE", "TYPO")
+    with pytest.raises(mod.ConfigError, match="CONFIG_MODE"):
+        mod.load_config()
