@@ -370,6 +370,7 @@ def test_review_only_warns_between_observations_for_the_same_day_type(
     assert review[["period", "service_period"]].to_numpy().tolist() == [["Mar-2031", "Weekday"]]
     assert len(flags) == 15  # The CSV retains all missing combinations.
     assert caplog.text.count("missing_service_period") == 1
+    assert "missing_service_period (entries=1, routes=1)" in caplog.text
     assert caplog.text.count("Apr-2031") == 1
     assert "A Mar-2031 Weekday" in caplog.text
     assert "Saturday" not in caplog.text and "Sunday" not in caplog.text

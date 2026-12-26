@@ -841,12 +841,12 @@ def log_outage_summary(
     for flag, group in review.groupby("flag", sort=False):
         examples = group[["route", "period", "service_period"]].head(3)
         logging.warning(
-            "%s: %d entries across %d routes (%s%s). See _combined/all_routes_outage_flags.csv.",
+            "%s (entries=%d, routes=%d): %s%s. See _combined/all_routes_outage_flags.csv.",
             flag,
             len(group),
             group["route"].nunique(),
             ", ".join(f"{r} {m} {sp}" for r, m, sp in examples.itertuples(index=False)),
-            ", ..." if len(group) > len(examples) else "",
+            " and more" if len(group) > len(examples) else "",
         )
 
 
