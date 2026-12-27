@@ -695,6 +695,17 @@ def route_matches(entry: str, routes: dict[str, str], key: str) -> set[str]:
     return by_id | by_name
 
 
+def auto_facilities(cfg: dict[str, str]) -> bool:
+    """Select facilities for a separate inventory, stop ridership or in-feed amenities."""
+    if cfg.get("stop_amenities") or cfg.get("stop_ridership"):
+        return True
+    try:
+        return "stop_amenities.txt" in names(Path(cfg["gtfs"]))
+    except ERRORS:
+        # Leave unreadable feeds to inventory() so each job gets a BLOCKED summary row.
+        return False
+
+
 def selection(cfg: dict[str, str], only: str = "") -> list[str]:
     """Select explicitly registered jobs in stable order."""
     profiles = set(split(cfg["profiles"]))
@@ -712,7 +723,7 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("coverage")
         if cfg["proposed_gtfs"]:
             profiles.add("changes")
-        if cfg.get("stop_amenities") or cfg.get("stop_ridership"):
+        if not only and auto_facilities(cfg):
             profiles.add("facilities")
     if "all" in profiles:
         profiles.update(PROFILES)

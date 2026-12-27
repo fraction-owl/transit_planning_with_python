@@ -261,7 +261,7 @@ def test_python_paths_keep_symlinks(tmp_path: Path) -> None:
 
 def edit(folder: Path, name: str, key: str, value: str) -> None:
     path = folder / f"{name}.txt"
-    path.write_text(re.sub(rf"(?m)^{key} = .*$", f"{key} = {value}", path.read_text()))
+    path.write_text(re.sub(rf"(?m)^{key} = .*$", lambda _: f"{key} = {value}", path.read_text()))
 
 
 def tiny_feed(folder: Path) -> Path:
@@ -962,6 +962,7 @@ def test_stop_ridership_must_carry_the_threshold_units(
 def test_missing_inventory_blocks_flags_but_not_survey(tmp_path: Path) -> None:
     cfg = stop_project(tmp_path)
     cfg["stop_amenities"] = ""
+    assert {"stop_survey", "stop_flags"} <= set(runner.selection(cfg))
     inv = runner.inventory(cfg, tmp_path, ["stop_survey", "stop_flags"])
     assert "stop_inventory" in inv.blocked
     assert "stop_inventory" not in runner.JOBS["stop_survey"].needs
@@ -976,6 +977,52 @@ def test_auto_profile_skips_stop_flags_without_ridership(tmp_path: Path) -> None
     rows = summary_rows(tmp_path)
     assert rows["stop_flags"]["status"] == "SKIPPED"
     assert rows["stop_survey"]["status"] == "READY"
+
+
+@pytest.mark.parametrize("layout", ["folder", "zip", "wrapped_zip"])
+def test_auto_profile_finds_in_feed_amenities(tmp_path: Path, layout: str) -> None:
+    runner.templates(tmp_path)
+    feed = tiny_feed(tmp_path)
+    (feed / "stop_amenities.txt").write_text("stop_id,amenity_type,amenity_status\ns1,shelter,1\n")
+    if layout != "folder":
+        prefix = "wrapper/" if layout == "wrapped_zip" else ""
+        archive = tmp_path / "feed.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for path in feed.iterdir():
+                z.write(path, prefix + path.name)
+        feed = archive
+    edit(tmp_path, "input_paths", "gtfs", str(feed))
+
+    assert runner.main(run_args(tmp_path, "--validate-only")) == 0
+    rows = summary_rows(tmp_path)
+    assert rows["stop_survey"]["status"] == "READY"
+    assert "stop_amenities.txt in the GTFS feed" in rows["stop_survey"]["detail"]
+    assert rows["stop_flags"]["status"] == "SKIPPED"
+
+
+def test_in_feed_amenities_respect_explicit_settings(tmp_path: Path) -> None:
+    cfg = stop_project(tmp_path, ridership=False)
+    feed = tiny_feed(tmp_path)
+    (feed / "stop_amenities.txt").write_text("stop_id,amenity_type,amenity_status\ns1,shelter,2\n")
+    cfg["gtfs"] = str(feed)
+    inv = runner.inventory(cfg, tmp_path, ["stop_survey"])
+    _, opts = runner.arguments("stop_survey", cfg, inv, tmp_path, tmp_path, "gpd")
+    assert opts["IMPROVEMENTS_CSV"] == cfg["stop_amenities"]
+
+    cfg["stop_amenities"] = ""
+    assert runner.selection(cfg, "calendar") == ["calendar"]
+    cfg["exclude"] = "stop_survey"
+    assert "stop_survey" not in runner.selection(cfg)
+    cfg.update(profiles="qa", exclude="")
+    assert "stop_survey" not in runner.selection(cfg)
+
+
+def test_auto_profile_reports_unreadable_feed_in_summary(tmp_path: Path) -> None:
+    runner.templates(tmp_path)
+    edit(tmp_path, "input_paths", "gtfs", "bad.zip")
+    (tmp_path / "bad.zip").write_bytes(b"not a zip")
+    assert runner.main(run_args(tmp_path, "--validate-only")) == 2
+    assert summary_rows(tmp_path)["calendar"]["status"] == "BLOCKED"
 
 
 def test_stop_jobs_run_end_to_end_with_snapshot_standards(tmp_path: Path) -> None:
