@@ -5,6 +5,7 @@ starts outside the extracted package. Run the cell once for all configured
 reports. Keep scripts, planning_settings and the individual feed ZIPs on disk.
 Set clever_folder in input_paths.txt to convert nested CLEVER exports before OTP.
 Stop Visit Events enables OTP. Ridership requires separate APC-equipped TIDES.
+Set max_load_workbook for an independent trip load check using express_routes.txt.
 
 Each run has a new output folder. In a notebook, run_folder, run_summary
 and exit_code remain available in later cells. The terminal also supports
@@ -67,9 +68,12 @@ DEFAULTS = {
         "projected_epsg": "2248",
         "stop_key": "stop_code",
         "route_key": "auto",
+        "bus_seats": "39",
     },
     "service_standards": {
         "otp_target_pct": "85",
+        "express_load_factor_limit": "1.00",
+        "local_load_factor_limit": "1.25",
         "min_spacing_ft": "1000",
         "long_spacing_ft": "1500",
         "coverage_miles": "0.25",
@@ -86,6 +90,7 @@ DEFAULTS = {
         "trips_performed": "",
         "clever_folder": "",
         "clever_crosswalk": "",
+        "max_load_workbook": "",
         "demographics": "",
         "census_csv": "",
         "census_shp": "",
@@ -187,7 +192,7 @@ GUIDE = {
 # A group marked "prepared OR raw" takes either option. Fill in one and leave the other blank.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, spatial, coverage, changes, history, facilities
+# qa, scheduled, operations, ridership, crowding, spatial, coverage, changes, history, facilities
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
@@ -201,8 +206,11 @@ GUIDE = {
 """,
     "agency_settings": """# stop_key = stop_code or stop_id. Use a projected EPSG in feet.
 # route_key = auto, route_id or route_short_name sets how route lists are read.
+# bus_seats is the seated capacity for every trip in max_load. Check the example value.
 """,
-    "service_standards": "# Short and long spacing are separate tests. OTP is a percent.\n",
+    "service_standards": """# Short and long spacing are separate tests. OTP is a percent.
+# Load limits are passengers per seat. Routes outside express_routes.txt use the local limit.
+""",
 }
 # Comments written above input_paths keys. Keep them in DEFAULTS key order.
 INPUT_GROUPS = {
@@ -229,6 +237,10 @@ INPUT_GROUPS = {
     "clever_folder": """\
 # Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.
 # clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
+""",
+    "max_load_workbook": """
+# --- Crowding (optional, independent of TIDES) ---
+# One single-sheet Statistics by Route and Trip .xlsx for the reporting period.
 """,
     "demographics": """
 # --- Coverage: prepared demographics OR raw Census ---
@@ -293,6 +305,12 @@ JOBS = {
         "ridership_tools/ridership_from_tides",
         "pandas matplotlib",
         "tides apc holidays exclusions period tides_routes",
+    ),
+    "max_load": Job(
+        "crowding",
+        "ridership_tools/load_factor_monitor",
+        "pandas openpyxl",
+        "max_load exclusions express",
     ),
     "spacing": Job(
         "spatial", "stop_analysis/stop_spacing_flagger_{gis}", needs="shapes exclusions gis spacing"
@@ -380,6 +398,10 @@ min_daily_trips =
 
 # Settings files written before a key existed fall back to its default.
 OPTIONAL_SETTINGS = {
+    "bus_seats",
+    "express_load_factor_limit",
+    "local_load_factor_limit",
+    "max_load_workbook",
     "census_csv",
     "census_shp",
     "allow_unfiltered_census",
@@ -422,7 +444,11 @@ def templates(folder: Path, sample: bool = False) -> None:
         notes = INPUT_GROUPS if name == "input_paths" else {}
         files[name] = GUIDE[name] + "".join(
             notes.get(k, "")
-            + (f'{k} = ""\n' if k.startswith(("clever_", "census_")) and not v else f"{k} = {v}\n")
+            + (
+                f'{k} = ""\n'
+                if k.startswith(("clever_", "census_", "max_load_")) and not v
+                else f"{k} = {v}\n"
+            )
             for k, v in settings.items()
         )
         files[name] += OPTIONAL_PROFILE_GUIDE.get(name, "")
@@ -665,7 +691,14 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         if positive("min_spacing_ft") >= positive("long_spacing_ft"):
             raise ValueError("min_spacing_ft must be below long_spacing_ft.")
 
+    def max_load() -> None:
+        if not cfg["bus_seats"].isdecimal() or int(cfg["bus_seats"]) <= 0:
+            raise ValueError("Set bus_seats to a positive whole number in agency_settings.txt.")
+        positive("express_load_factor_limit")
+        positive("local_load_factor_limit")
+
     checks = {
+        "max_load": max_load,
         "period": period,
         "gis": gis,
         "spacing": spacing,
@@ -719,6 +752,8 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("operations")
         elif cfg["stop_visits"] or cfg["trips_performed"]:
             profiles.update(("operations", "ridership"))
+        if cfg.get("max_load_workbook"):
+            profiles.add("crowding")
         if cfg["demographics"] or raw_census(cfg):
             profiles.add("coverage")
         if cfg["proposed_gtfs"]:
@@ -1318,7 +1353,7 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             except ERRORS as exc:
                 inv.block("holidays", f"holidays.txt: {exc}")
             continue
-        # Express routes feed coverage only. Event routes matter only when excluded.
+        # Express routes feed coverage and load checks. Events matter only when excluded.
         need = "express" if name == "express_routes" else "exclusions"
         if name == OPERATING:
             need = "tods"
@@ -1335,6 +1370,11 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             matches = route_matches(entry, feed.routes, key)
             if not matches:
                 status = "no match"
+                if name == "express_routes" and "max_load" in needed:
+                    inv.block(
+                        "max_load",
+                        f"Check express_routes.txt and route_key. No match for {entry!r}.",
+                    )
                 if name == OPERATING:
                     problems.append(f"{name}.txt: unknown operating route {entry!r}.")
                 feed.notes.append(f"{name}: no {ROUTE_KEYS[key]} matches {entry}")
@@ -1579,6 +1619,8 @@ else:
         if not hasattr(module, key):
             raise ValueError("Script no longer defines " + key)
         setattr(module, key, value)
+    if sys.argv[3:] == ["--check-only"]:
+        raise SystemExit(module.main(validate_only=True))
     raise SystemExit(module.main())
 """
 
@@ -1712,6 +1754,35 @@ def arguments(
             args += ["--routes-include", *tides_routes(cfg, inv)]
         if inv.excluded:
             args += ["--routes-exclude", *inv.excluded]
+    elif name == "max_load":
+        source = Path(cfg["max_load_workbook"])
+        if not source.is_file() or source.suffix.lower() != ".xlsx":
+            raise ValueError(
+                "Set max_load_workbook in input_paths.txt to a Statistics by Route and Trip .xlsx."
+            )
+        express = set(inv.routes["express_routes"]).intersection(eligible)
+        labels = {inv.feed.routes[r] for r in express}
+        local = {inv.feed.routes[r] for r in eligible if r not in express}
+        if "" in labels or labels & local:
+            raise ValueError(
+                "Check express_routes.txt. Use distinct nonblank short names for express and local."
+            )
+        workbook = dest / (source.stem + "_processed.xlsx")
+        opts = dict(
+            INPUT_FILE=str(source),
+            OUTPUT_DIR=out,
+            OUTPUT_FILE=str(workbook),
+            VIOLATION_LOG_FILE=str(dest / "load_flags.txt"),
+            WRITE_VIOLATION_LOG=True,
+            BUS_CAPACITY=int(cfg["bus_seats"]),
+            EXPRESS_ROUTES_FILE="",
+            LOWER_LIMIT_ROUTES=sorted(labels),
+            LOWER_LOAD_FACTOR_LIMIT=float(cfg["express_load_factor_limit"]),
+            HIGHER_LOAD_FACTOR_LIMIT=float(cfg["local_load_factor_limit"]),
+            GTFS_SHORT_NAMES=sorted(set(inv.feed.routes.values())),
+            FILTER_IN_ROUTES=[],
+            FILTER_OUT_ROUTES=excluded_short_names(inv),
+        )
     elif name == "stop_survey":
         opts = dict(
             GTFS_PATH=gtfs,
@@ -1978,8 +2049,21 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
                 "with --current, --feeds-dir and --output-dir or repeat --validate-only."
             )
             return
+        if report.job == "max_load" and result.returncode == 2:
+            report.status = "BLOCKED"
+            report.detail = (
+                log.read_text(encoding="utf-8", errors="replace").strip().rpartition("\n")[2]
+                or "Check max_load/console.log."
+            )
+            return
         if result.returncode:
             raise RuntimeError(f"Child exit {result.returncode}. See {report.job}/console.log")
+        if report.job == "max_load":
+            if cmd[-1] == "--check-only":
+                report.status = "READY"
+                return
+            with (dest / "load_flags.txt").open(encoding="utf-8") as flags:
+                report.detail = flags.readline().strip() + " See max_load/load_flags.txt."
         if report.job == "census" and not complete_shapefile(dest / "joined.shp"):
             raise RuntimeError("Missing joined.shp or its sidecars. Check census/console.log.")
         if not any(
@@ -2241,7 +2325,7 @@ def run_batch(
                         commands[name] = cmd
                     else:
                         commands[name] = command(name, cfg, inv, root, snapshot, run / name)
-                    if name == "archive" and validate:
+                    if name in {"archive", "max_load"} and validate:
                         commands[name].append("--check-only")
                 except (*ERRORS, subprocess.SubprocessError) as exc:
                     issues.append(str(exc))
@@ -2285,8 +2369,8 @@ def run_batch(
         LOG.warning("Unable to write %s", sidecar)
     if validate:
         for report in reports:
-            if report.job == "archive" and report.status == "READY":
-                execute(report, commands["archive"], run / "archive", cfg)
+            if report.job in {"archive", "max_load"} and report.status == "READY":
+                execute(report, commands[report.job], run / report.job, cfg)
                 if report.status == "SUCCESS":
                     report.status = "READY"
     save_summary(summary, reports)
@@ -2334,6 +2418,8 @@ def run_batch(
                     report.warnings,
                     report.seconds,
                 )
+                if report.job == "max_load" and not _PASTED:
+                    LOG.info("max_load | %s", report.detail)
                 save_summary(summary, reports)
     LOG.info("Summary: %s", summary)
     states = {r.status for r in reports}
@@ -2434,6 +2520,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     encoding="utf-8",
                 )
             cfg = settings_from(folder)
+            if args.sample:
+                cfg["max_load_workbook"] = str(
+                    root
+                    / "tests/fixtures/avl_apc_exports/mock_statistics_by_route_and_trip_dc.xlsx"
+                )
             if args.resume_coverage:
                 if args.only and args.only != "coverage":
                     raise ValueError(
@@ -2537,6 +2628,9 @@ def show_notebook_results(folder: Path) -> Any:
     for row in rows:
         if row["status"] in ("FAILED", "BLOCKED"):
             sys.stdout.write(f"{row['job']} {row['status']}. {row['detail']}\n")
+        if row["job"] == "max_load" and row["status"] == "SUCCESS":
+            sys.stdout.write(f"max_load | {row['detail']}\n")
+            continue
         if row["job"] in {"coverage", "census"} and row["folder"]:
             log = folder / row["folder"] / "console.log"
             if row["status"] == "FAILED":
