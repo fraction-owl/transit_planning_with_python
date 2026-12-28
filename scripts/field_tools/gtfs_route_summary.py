@@ -34,8 +34,10 @@ import logging
 import math
 import os
 import zipfile
-from collections.abc import Mapping, Sequence
-from typing import Any, Optional, Union
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from functools import partial
+from typing import IO, Any, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -112,51 +114,83 @@ EXTRA_HOLIDAY_DATES: list[str] = []
 # ---- REUSABLE HELPERS (copied from utils/gtfs_helpers.py) ------------------
 
 
-def load_gtfs_data(
+@contextmanager
+def open_gtfs_file(
+    gtfs_path: str | os.PathLike[str], file_name: str
+) -> Generator[IO[bytes], None, None]:
+    """Open one GTFS text file from a feed folder or a ``.zip`` of the feed.
+
+    The counterpart of :func:`load_gtfs_data` for scripts that read a file with
+    their own options (``pandas.read_csv`` with ``usecols`` or
+    ``keep_default_na=False``, or the :mod:`csv` module), so they accept a
+    zipped feed without extracting it. Zip members are found the way
+    :func:`load_gtfs_data` finds them: at the archive root or inside a single
+    wrapper folder.
+
+    Args:
+        gtfs_path: Folder containing the GTFS feed, or a ``.zip`` archive of it.
+        file_name: GTFS file to open, e.g. ``"stops.txt"``.
+
+    Yields:
+        A binary file handle. ``pandas.read_csv`` reads it directly; wrap it in
+        :class:`io.TextIOWrapper` for the :mod:`csv` module.
+
+    Raises:
+        FileNotFoundError: *gtfs_path* does not exist, or the feed has no
+            *file_name*.
+        ValueError: *gtfs_path* is neither a directory nor a valid ``.zip``
+            file, or *file_name* is found in more than one place in the zip.
+    """
+    path = os.fspath(gtfs_path)
+    if os.path.isdir(path):
+        file_path = os.path.join(path, file_name)
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(f"Missing GTFS file in '{path}': {file_name}")
+        with open(file_path, "rb") as handle:
+            yield handle
+        return
+
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"The path '{path}' does not exist.")
+    if not (os.path.isfile(path) and path.lower().endswith(".zip")):
+        raise ValueError(f"'{path}' is neither a directory nor a .zip file.")
+    try:
+        archive = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"'{path}' is not a valid zip archive.") from exc
+    with archive:
+        matches = [name for name in archive.namelist() if os.path.basename(name) == file_name]
+        if not matches:
+            raise FileNotFoundError(f"Missing GTFS file in '{path}': {file_name}")
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous GTFS file in '{path}' (found in multiple locations): {file_name}"
+            )
+        with archive.open(matches[0]) as handle:
+            yield handle
+
+
+def load_gtfs_text(
     gtfs_path: str,
     files: Optional[Sequence[str]] = None,
     dtype: str | type[str] | Mapping[str, Any] = str,
     logger: Optional[logging.Logger] = None,
+    *,
+    empty_as_na: bool = False,
 ) -> dict[str, pd.DataFrame]:
-    """Load one or more GTFS text files into memory.
+    """Read GTFS tables without treating literal IDs like ``NA`` or ``NULL`` as missing.
 
     Args:
-        gtfs_path: Absolute or relative path to the folder containing the
-            GTFS feed, or to a ``.zip`` archive of it — the form GTFS
-            producers and most open-data portals distribute feeds in. Zip
-            members may sit at the archive root or nested one level inside
-            a single wrapper folder; both layouts are handled.
-        files: Explicit sequence of file names to load. If ``None``,
-            the standard 13 GTFS text files are attempted.
-        dtype: Value forwarded to :pyfunc:`pandas.read_csv(dtype=…)` to
-            control column dtypes. Supply a mapping for per-column dtypes.
-        logger: Logger for progress messages. Defaults to this module's
-            logger (``logging.getLogger(__name__)``) rather than the root
-            logger, so callers keep control of handler configuration.
+        gtfs_path: Feed folder or ZIP archive.
+        files: GTFS filenames to read. Defaults to the standard set of 13 tables.
+        dtype: Column types passed to pandas, defaulting to strings.
+        logger: Optional logger for row counts.
+        empty_as_na: Treat only empty fields as missing. Otherwise keep them as empty strings.
 
     Returns:
-        Mapping of file stem → :class:`pandas.DataFrame`; for example,
-        ``data["trips"]`` holds the parsed *trips.txt* table.
-
-    Raises:
-        OSError: Path missing, one of *files* not present in the feed, or
-            an OS-level failure while reading a file.
-        ValueError: *gtfs_path* is neither a directory nor a valid ``.zip``
-            file, a requested file matches more than one location inside
-            the zip, a file is empty, or the CSV parser fails.
-
-    Notes:
-        All columns default to ``str`` to avoid pandas’ type-inference
-        pitfalls (e.g. leading zeros in IDs). Pandas' default NA parsing is
-        disabled (``keep_default_na=False``) so identifiers such as ``"NA"``
-        or ``"NULL"`` stay literal strings; only empty fields load as NaN.
-        This differs from the canonical copy in ``utils/gtfs_helpers.py``.
+        DataFrames keyed by filename without the .txt suffix.
     """
     log = logger if logger is not None else logging.getLogger(__name__)
-
-    if not os.path.exists(gtfs_path):
-        raise OSError(f"The path '{gtfs_path}' does not exist.")
-
     if files is None:
         files = (
             "agency.txt",
@@ -174,79 +208,28 @@ def load_gtfs_data(
             "transfers.txt",
         )
 
-    is_zip = os.path.isfile(gtfs_path) and gtfs_path.lower().endswith(".zip")
-    if not is_zip and not os.path.isdir(gtfs_path):
-        raise ValueError(f"'{gtfs_path}' is neither a directory nor a .zip file.")
-
-    archive: zipfile.ZipFile | None = None
-    members_by_name: dict[str, list[str]] = {}
-    if is_zip:
+    data: dict[str, pd.DataFrame] = {}
+    for file_name in files:
         try:
-            archive = zipfile.ZipFile(gtfs_path)
-        except zipfile.BadZipFile as exc:
-            raise ValueError(f"'{gtfs_path}' is not a valid zip archive.") from exc
-        for name in archive.namelist():
-            members_by_name.setdefault(os.path.basename(name), []).append(name)
+            with open_gtfs_file(gtfs_path, file_name) as handle:
+                df = pd.read_csv(
+                    handle,
+                    dtype=dtype,
+                    keep_default_na=False,
+                    na_values=[""] if empty_as_na else None,
+                    low_memory=False,
+                )
+        except pd.errors.EmptyDataError as exc:
+            raise ValueError(f"File '{file_name}' in '{gtfs_path}' is empty.") from exc
+        except pd.errors.ParserError as exc:
+            raise ValueError(f"Parser error in '{file_name}' in '{gtfs_path}': {exc}") from exc
+        data[file_name.removesuffix(".txt")] = df
+        log.info("Loaded %s (%d records).", file_name, len(df))
+    return data
 
-    try:
-        missing: list[str] = []
-        ambiguous: list[str] = []
-        resolved: dict[str, str] = {}
-        for file_name in files:
-            if archive is None:
-                if not os.path.exists(os.path.join(gtfs_path, file_name)):
-                    missing.append(file_name)
-                continue
-            candidates = members_by_name.get(file_name, [])
-            if not candidates:
-                missing.append(file_name)
-            elif len(candidates) > 1:
-                ambiguous.append(file_name)
-            else:
-                resolved[file_name] = candidates[0]
 
-        if ambiguous:
-            raise ValueError(
-                f"Ambiguous GTFS files in '{gtfs_path}' (found in multiple "
-                f"locations): {', '.join(ambiguous)}"
-            )
-        if missing:
-            raise OSError(f"Missing GTFS files in '{gtfs_path}': {', '.join(missing)}")
-
-        data: dict[str, pd.DataFrame] = {}
-        for file_name in files:
-            key = file_name.replace(".txt", "")
-            try:
-                if archive is None:
-                    df = pd.read_csv(
-                        os.path.join(gtfs_path, file_name),
-                        dtype=dtype,
-                        keep_default_na=False,
-                        na_values=[""],
-                        low_memory=False,
-                    )
-                else:
-                    with archive.open(resolved[file_name]) as handle:
-                        df = pd.read_csv(
-                            handle,
-                            dtype=dtype,
-                            keep_default_na=False,
-                            na_values=[""],
-                            low_memory=False,
-                        )
-                data[key] = df
-                log.info("Loaded %s (%d records).", file_name, len(df))
-
-            except pd.errors.EmptyDataError as exc:
-                raise ValueError(f"File '{file_name}' in '{gtfs_path}' is empty.") from exc
-
-            except pd.errors.ParserError as exc:
-                raise ValueError(f"Parser error in '{file_name}' in '{gtfs_path}': {exc}") from exc
-
-        return data
-    finally:
-        if archive is not None:
-            archive.close()
+# Blank optional fields are missing, but literal identifiers like "NA" are valid.
+load_gtfs_data = partial(load_gtfs_text, empty_as_na=True)
 
 
 # ---- REUSABLE HELPERS (copied from utils/calendar_helpers.py) --------------
@@ -271,7 +254,9 @@ def expand_service_active_dates(
     A date range longer than *max_days_per_service* (a common placeholder
     pattern, e.g. 2000–2099) is clamped to a window of that length centred
     on *today* and logged, so expansion stays fast and downstream per-year
-    statistics stay meaningful.
+    statistics stay meaningful. A range lying entirely outside that window
+    is skipped with an explicit warning rather than silently expanding to
+    nothing.
 
     Args:
         calendar_df: Parsed ``calendar.txt``, or ``None`` if the feed has
@@ -325,6 +310,19 @@ def expand_service_active_dates(
                 half = max_days_per_service // 2
                 clamped_start = max(start, anchor - dt.timedelta(days=half))
                 clamped_end = min(end, anchor + dt.timedelta(days=half))
+                if clamped_end < clamped_start:
+                    logging.warning(
+                        "Service %s: date range %s–%s lies entirely outside the expansion "
+                        "window %s–%s around %s — skipping row.",
+                        sid,
+                        start,
+                        end,
+                        anchor - dt.timedelta(days=half),
+                        anchor + dt.timedelta(days=half),
+                        anchor,
+                    )
+                    active.setdefault(sid, set())
+                    continue
                 logging.warning(
                     "Service %s: date range %s–%s looks like a placeholder; "
                     "clamping expansion to %s–%s.",

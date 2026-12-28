@@ -265,6 +265,64 @@ def open_gtfs_file(
             yield handle
 
 
+def load_gtfs_text(
+    gtfs_path: str,
+    files: Optional[Sequence[str]] = None,
+    dtype: str | type[str] | Mapping[str, Any] = str,
+    logger: Optional[logging.Logger] = None,
+    *,
+    empty_as_na: bool = False,
+) -> dict[str, pd.DataFrame]:
+    """Read GTFS tables without treating literal IDs like ``NA`` or ``NULL`` as missing.
+
+    Args:
+        gtfs_path: Feed folder or ZIP archive.
+        files: GTFS filenames to read. Defaults to the standard set of 13 tables.
+        dtype: Column types passed to pandas, defaulting to strings.
+        logger: Optional logger for row counts.
+        empty_as_na: Treat only empty fields as missing. Otherwise keep them as empty strings.
+
+    Returns:
+        DataFrames keyed by filename without the .txt suffix.
+    """
+    log = logger if logger is not None else logging.getLogger(__name__)
+    if files is None:
+        files = (
+            "agency.txt",
+            "stops.txt",
+            "routes.txt",
+            "trips.txt",
+            "stop_times.txt",
+            "calendar.txt",
+            "calendar_dates.txt",
+            "fare_attributes.txt",
+            "fare_rules.txt",
+            "feed_info.txt",
+            "frequencies.txt",
+            "shapes.txt",
+            "transfers.txt",
+        )
+
+    data: dict[str, pd.DataFrame] = {}
+    for file_name in files:
+        try:
+            with open_gtfs_file(gtfs_path, file_name) as handle:
+                df = pd.read_csv(
+                    handle,
+                    dtype=dtype,
+                    keep_default_na=False,
+                    na_values=[""] if empty_as_na else None,
+                    low_memory=False,
+                )
+        except pd.errors.EmptyDataError as exc:
+            raise ValueError(f"File '{file_name}' in '{gtfs_path}' is empty.") from exc
+        except pd.errors.ParserError as exc:
+            raise ValueError(f"Parser error in '{file_name}' in '{gtfs_path}': {exc}") from exc
+        data[file_name.removesuffix(".txt")] = df
+        log.info("Loaded %s (%d records).", file_name, len(df))
+    return data
+
+
 def load_id_set(
     inline_ids: Optional[Sequence[str]] = None,
     txt_path: Optional[str] = None,

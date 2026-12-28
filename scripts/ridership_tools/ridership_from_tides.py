@@ -868,7 +868,9 @@ def expand_service_active_dates(
     A date range longer than *max_days_per_service* (a common placeholder
     pattern, e.g. 2000–2099) is clamped to a window of that length centred
     on *today* and logged, so expansion stays fast and downstream per-year
-    statistics stay meaningful.
+    statistics stay meaningful. A range lying entirely outside that window
+    is skipped with an explicit warning rather than silently expanding to
+    nothing.
 
     Args:
         calendar_df: Parsed ``calendar.txt``, or ``None`` if the feed has
@@ -922,6 +924,19 @@ def expand_service_active_dates(
                 half = max_days_per_service // 2
                 clamped_start = max(start, anchor - dt.timedelta(days=half))
                 clamped_end = min(end, anchor + dt.timedelta(days=half))
+                if clamped_end < clamped_start:
+                    logging.warning(
+                        "Service %s: date range %s–%s lies entirely outside the expansion "
+                        "window %s–%s around %s — skipping row.",
+                        sid,
+                        start,
+                        end,
+                        anchor - dt.timedelta(days=half),
+                        anchor + dt.timedelta(days=half),
+                        anchor,
+                    )
+                    active.setdefault(sid, set())
+                    continue
                 logging.warning(
                     "Service %s: date range %s–%s looks like a placeholder; "
                     "clamping expansion to %s–%s.",
