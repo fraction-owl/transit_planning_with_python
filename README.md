@@ -107,6 +107,8 @@ See [Planning Runner](PLANNING_RUNNER.md) for detailed configuration instruction
 
 You do not need to use the batch runner for every question. Browse the `scripts/` folder, select the tool relevant to your task, and read its opening documentation to understand the required inputs and expected outputs. Most scripts have a clearly marked `CONFIGURATION` section near the top. Edit the file paths, thresholds, and other settings for your analysis. You can then copy the script into a Jupyter notebook cell and execute it. Scripts with command-line options can also be run directly. Some tools require additional Python packages or supporting datasets. Keeping the complete repository on your computer makes these easier to manage.
 
+If Jupyter displays `SystemExit: 0` after you run a script, the script finished successfully. A code of `1` usually means the script failed while running. A code of `2` usually means you need to check the settings or input paths. Look just above the message for details.
+
 See [Getting Started](GETTING_STARTED.md) for setting up Python, Jupyter, and required libraries, including guidance for ArcGIS Pro users.
 
 ### Optional: Command-line use
