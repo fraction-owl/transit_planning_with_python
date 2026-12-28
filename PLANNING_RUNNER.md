@@ -397,7 +397,11 @@ Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. E
 
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage. A stop amenity inventory or stop ridership adds facilities. Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage.
+
+The `auto` profile adds facilities when you set `stop_amenities` or `stop_ridership`, or when the GTFS folder or ZIP contains `stop_amenities.txt`. An explicit `stop_amenities` path takes precedence. Without `stop_ridership`, `auto` runs `stop_survey` and skips `stop_flags`.
+
+Add `spacing` to `include` for regular spatial QA. Use `all` to assess every registered job. Individual `exclude` entries take precedence over `include`. Command-line `--only` overrides both. Run `--list` for the current registry.
 
 | Profile | Jobs | Main output or assumption |
 | --- | --- | --- |
