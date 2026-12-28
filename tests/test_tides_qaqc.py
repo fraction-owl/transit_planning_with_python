@@ -74,6 +74,113 @@ class Check(unittest.TestCase):
         self.assertEqual(qa.main(self.options + ["--gtfs", str(self.root), *flags]), 0)
         return self.result("analysis_readiness")[0]
 
+    def avl(self, level: str) -> list[dict[str, str]]:
+        return [r for r in self.result("avl_coverage") if r["level"] == level]
+
+    def test_avl_gap_hidden_by_route_average(self) -> None:
+        """All trips are recorded. One of ten timepoints is completely unobserved."""
+        self.put(
+            "stop_times.txt",
+            "trip_id,stop_sequence,departure_time,timepoint,stop_id\n"
+            + "".join(f"A,{i},08:{i:02}:00,1,{i:03}\n" for i in range(1, 11))
+            + "A,11,08:11:00,0,011\n",
+        )
+        self.put(
+            "stop_visits.csv",
+            "service_date,trip_id_performed,trip_stop_sequence,stop_id,actual_arrival_time\n"
+            + "".join(f"2026-10-05,P,{i},{i:03},09:{i:02}:00\n" for i in range(1, 11) if i != 7)
+            + "2026-10-05,P,7,007,\n"
+            + "2026-10-05,P,11,011,09:11:00\n",
+        )
+        self.check("--service-date", "2026-10-05", "--check-stop-ids")
+        self.assertEqual(self.result("route_date")[0]["schedule_flag"], "OK")
+        route = self.avl("route")[0]
+        self.assertEqual((route["expected"], route["observed"]), ("10", "9"))
+        self.assertEqual((route["coverage_pct"], route["avl_flag"]), ("90.0", "OK"))
+        self.assertEqual([r["scheduled_hour"] for r in self.avl("hour")], ["08"])
+        self.assertEqual(self.avl("route_hour")[0]["observed"], "9")
+        stops = {r["stop_id"]: r for r in self.avl("route_timepoint")}
+        self.assertNotIn("011", stops)
+        self.assertEqual(stops["007"]["avl_flag"], "NO_OBSERVATIONS")
+        self.assertEqual(stops["007"]["no_trip_record"], "0")
+        self.assertEqual(stops["006"]["avl_flag"], "SMALL_SAMPLE")
+
+    def test_avl_single_day_missing_all_records(self) -> None:
+        """Include the added Tuesday, even though the only actual trip was Monday."""
+        self.check("--service-date", "2026-10-06")
+        self.assertEqual({r["service_date"] for r in self.result("avl_coverage")}, {"2026-10-06"})
+        route = self.avl("route")[0]
+        self.assertEqual((route["missing"], route["no_trip_record"]), ("2", "2"))
+        self.assertEqual(route["avl_flag"], "NO_OBSERVATIONS")
+        self.assertEqual([r["scheduled_hour"] for r in self.avl("hour")], ["23", "24"])
+
+    def test_avl_shared_stop_and_hour(self) -> None:
+        """Pooled groups count scheduled calls, including the route missing from TIDES."""
+        self.put("trips.txt", "route_id,service_id,trip_id\n01,S,A\n02,S,B\n")
+        self.put(
+            "stop_times.txt",
+            "trip_id,stop_sequence,departure_time,timepoint,stop_id\n"
+            "A,10,23:50:00,1,Z\nA,20,24:10:00,1,Y\nB,1,23:55:00,1,Z\n",
+        )
+        self.check()
+        routes = {r["route_id"]: r for r in self.avl("route")}
+        self.assertEqual(routes["01"]["coverage_pct"], "100.0")
+        self.assertEqual(routes["02"]["avl_flag"], "NO_OBSERVATIONS")
+        stop = next(r for r in self.avl("timepoint") if r["stop_id"] == "Z")
+        self.assertEqual((stop["coverage_pct"], stop["no_trip_record"]), ("50.0", "1"))
+        self.assertEqual(self.avl("hour")[0]["coverage_pct"], "50.0")
+
+    def test_avl_hour_and_threshold(self) -> None:
+        """One vendor timepoint links by schedule clock and a skipped call stays missing."""
+        self.put(
+            "stop_times.txt",
+            "trip_id,stop_sequence,departure_time,timepoint,stop_id\n"
+            "A,10,23:50:00,1,001\nA,20,24:10:00,1,002\n",
+        )
+        self.put(
+            "stop_visits.csv",
+            VISITS.strip()
+            + ",stop_id,schedule_relationship\n"
+            + V.strip()
+            + ",VendorA,Scheduled\n"
+            + W.strip()
+            + ",VendorB,Skipped\n"
+            + W.replace("P,2", "P,3").strip()
+            + ",VendorB,Added\n",
+        )
+        self.check("--min-avl-expected", "2", "--min-coverage", "51")
+        self.assertEqual(self.avl("route")[0]["avl_flag"], "LOW_COVERAGE")
+        self.assertEqual([r["observed"] for r in self.avl("timepoint")], ["1", "0"])
+        self.assertEqual([r["observed"] for r in self.avl("hour")], ["1", "0"])
+
+    def test_avl_loop_shared_records_and_duplicates(self) -> None:
+        """A repeated stop has two calls. A second vehicle repeating the first adds nothing."""
+        self.put(
+            "stop_times.txt",
+            "trip_id,stop_sequence,departure_time,timepoint,stop_id\n"
+            "A,10,23:50:00,1,Z\nA,20,24:10:00,1,Z\n",
+        )
+        self.put("trips_performed.csv", TRIPS + T + T.replace(",P,", ",Q,"))
+        self.put(
+            "stop_visits.csv",
+            "service_date,trip_id_performed,trip_stop_sequence,scheduled_stop_sequence,"
+            "stop_id,actual_departure_time\n"
+            "2026-10-05,P,1,10,Z,23:51:00\n"
+            "2026-10-05,P,1,10,Z,23:51:00\n"
+            "2026-10-05,Q,1,10,Z,23:52:00\n"
+            "2026-10-05,Q,2,,Z,24:11:00\n",
+        )
+        self.check("--min-avl-expected", "2", "--min-coverage", "50")
+        point = self.avl("timepoint")[0]
+        self.assertEqual((point["coverage_pct"], point["avl_flag"]), ("50.0", "OK"))
+        self.assertEqual([r["observed"] for r in self.avl("route_hour")], ["1", "0"])
+
+    def test_avl_bad_options(self) -> None:
+        self.assertEqual(qa.main(self.options + ["--min-avl-expected", "0"]), 2)
+        self.assertEqual(
+            qa.main(self.options + ["--service-date", "2026-10-05", "--end-date", "2026-10-06"]), 2
+        )
+
     def test_dated_feeds(self) -> None:
         """The second date uses the new block even when trip IDs are reused."""
         other = self.root / "second"
@@ -133,6 +240,9 @@ class Check(unittest.TestCase):
         self.assertEqual(row["explicit_cancellations"], "1")
         self.assertEqual(row["missing"], "0")
         self.assertEqual(row["trip_records"], "1")
+        canceled = self.avl("route")[1]
+        self.assertEqual((canceled["canceled"], canceled["expected"]), ("2", "0"))
+        self.assertEqual((canceled["coverage_pct"], canceled["avl_flag"]), ("", "NO_EXPECTED"))
 
     def test_multiple_vehicles(self) -> None:
         """Count a shared scheduled departure once."""
@@ -157,6 +267,7 @@ class Check(unittest.TestCase):
         self.assertEqual(row["otp"], "UNAVAILABLE")
         self.assertEqual(row["trip_runtime"], "PASS")
         self.assertIn("by design", row["notes"])
+        self.assertEqual(self.result("avl_coverage"), [])
 
     def test_negative_runtime(self) -> None:
         """Check timepoint order, elapsed times and malformed passenger counts."""
@@ -201,6 +312,7 @@ class Check(unittest.TestCase):
         row = self.check("--check-stop-ids")
         self.assertIn("stop_id_conflict", self.result("trip_exceptions")[0]["findings"])
         self.assertEqual(row["load_rows"], "1")
+        self.assertEqual(self.avl("route")[0]["observed"], "0")
 
     def test_repeated_sequence(self) -> None:
         """A duplicate visit does not invalidate the trip schedule linkage."""
@@ -215,6 +327,22 @@ class Check(unittest.TestCase):
         row = self.result("analysis_readiness")[0]
         self.assertEqual(row["coverage_pct"], "")
         self.assertEqual(row["schedule_status"], "UNAVAILABLE")
+        self.assertFalse((self.out / "avl_coverage.csv").exists())
+
+    def test_no_visits_table(self) -> None:
+        """A trip-only audit provides no evidence about the availability of AVL observations."""
+        code = qa.main(
+            [
+                "--trips-performed",
+                str(self.root / "trips_performed.csv"),
+                "--gtfs",
+                str(self.root),
+                "--output-dir",
+                str(self.out),
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse((self.out / "avl_coverage.csv").exists())
 
     def test_safe_output(self) -> None:
         """Reject a populated output without modifying existing files."""

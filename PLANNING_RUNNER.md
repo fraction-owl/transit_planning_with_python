@@ -214,6 +214,39 @@ Archive mode checks each table after writing. It preserves ordered text fields i
 
 Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
 
+### Check AVL coverage on one service day
+
+With GTFS, TIDES `trips_performed` and `stop_visits`, the QA job writes
+`avl_coverage.csv` for each service date in one table. To try a single day
+with the partial sample export, run this from the repository root.
+
+```shell
+python scripts/operations_tools/tides_qaqc.py --data-folder sample_data/tides --gtfs sample_data/gtfs/current/dc_2026.zip --service-date 2026-01-05 --min-days 1
+```
+
+Filter `avl_flag` to `NO_OBSERVATIONS` and `LOW_COVERAGE`. Compare `route`,
+`timepoint` and `hour` rows with `route_timepoint` and `route_hour` to see
+which routes share a gap. Each level counts the same calls from a different
+angle, so total only one level at a time. The hour comes from the scheduled
+timepoint departure (arrival if blank), including hours 24 and later.
+
+Coverage is the share of expected GTFS timepoint calls with an actual arrival
+or departure. Only explicit `timepoint=1` calls count. A trip missing entirely
+from TIDES stays in the denominator. `no_trip_record` counts how many missing
+calls have no linked trip record. Explicitly canceled trips and routes with
+planned event omissions are excluded from expected calls. A blank percentage
+means no calls were expected.
+
+The default flags coverage **below 90%** with at least **five** expected calls.
+Zero observations always get a separate flag when service was expected. Smaller
+nonzero samples show `SMALL_SAMPLE`. Adjust `--min-coverage` (shared across QA)
+and `--min-avl-expected` after reviewing comparable weekdays or weekends.
+
+Use `--check-stop-ids` when TIDES uses GTFS stop IDs. Otherwise the script can
+also match a vendor timepoint by a unique scheduled time on the linked trip.
+Check the feed version, identifiers, clocks and export scope before drawing
+conclusions. A flag alone cannot distinguish missed service from a recording gap.
+
 ### Investigate a recurring departure
 
 Run the standalone OTP exporter with monthly reports and the `route_stop` level.
