@@ -11,13 +11,16 @@ Outputs
 -------
 analysis_readiness.csv summarizes evidence by route. Detail tables identify
 dates, blocks, directions, hours, vehicles, unmatched rows and shared slots.
+With GTFS and visits, avl_coverage.csv screens each service day for missing
+actual observations by route, GTFS timepoint and scheduled timepoint hour.
 The run log records the period, input paths, thresholds and counting rules.
 
 Limitations
 -----------
 Uses service-local times as written. Requires feed coverage for the requested
-period for schedule comparisons. Timepoint counts compare explicit GTFS
-timepoints with scorable visit counts, without assuming equal stop identifiers.
+period for schedule comparisons. The AVL screen uses explicit GTFS timepoints
+only. Use --check-stop-ids with native GTFS IDs. Otherwise a unique scheduled
+time can also link a vendor timepoint. Unmatched observations can look like gaps.
 This is a planning diagnostic, not a certification of schema compliance.
 
 Typical usage
@@ -25,6 +28,7 @@ Typical usage
 Set DATA_FOLDER to a completed pilot run or a folder with CSV or Parquet trip records.
 Paste into a notebook cell or use --help at the command line. To examine an
 incomplete export, set both dates and the expected route IDs explicitly.
+For one day, use --service-date 2026-01-05 with --data-folder and --gtfs.
 """
 
 from __future__ import annotations
@@ -54,12 +58,14 @@ GTFS = r""  # ZIP, extracted feed or dated signup CSV. Optional for native TIDES
 UNMATCHED_VISITS = r""
 CROSSWALK = r""  # Optional crosswalk for blank-vehicle hashes.
 OUTPUT_DIR = r""  # Blank creates a new timestamped folder beside the inputs.
+SERVICE_DATE = ""  # One service day, YYYY-MM-DD. Leave the range below blank.
 START_DATE = ""  # Inclusive YYYY-MM-DD. Set both or neither.
 END_DATE = ""
 ROUTES = ()  # Strings, exact route_id. Empty includes all routes in scope.
 NO_EVENTS = ()  # Route IDs with intentional event omissions.
 CHECK_STOP_IDS = False  # Enable only when visits use GTFS stop_id values.
 MIN_COVERAGE = 90.0  # Review threshold in percent. Set local policy here.
+MIN_AVL_EXPECTED = 5  # Smaller groups are labeled separately unless completely unobserved.
 MIN_DAYS = 2  # Minimum observed dates per analysis and route.
 # === END CONFIG ===
 
@@ -75,6 +81,14 @@ TIME_FIELDS = (
 )
 
 
+class Point(NamedTuple):
+    """A scheduled timepoint, with local service seconds and the source's sequence."""
+
+    seq: int
+    stop_id: str
+    clock: int | None
+
+
 class Slot(NamedTuple):
     """One scheduled trip definition in a GTFS feed."""
 
@@ -83,7 +97,7 @@ class Slot(NamedTuple):
     block: str
     direction: str
     start: str
-    points: tuple[str, ...]
+    points: tuple[Point, ...]
     stops: frozenset[str]
 
 
@@ -96,6 +110,7 @@ class Visit(NamedTuple):
     scored: bool
     apc: bool
     issues: tuple[str, ...]
+    observation: Point | None = None
 
 
 def rows(handle: Any, name: str, required: str = "") -> Iterator[Row]:
@@ -305,7 +320,7 @@ def load_feed(gtfs: Path, routes: set[str], dates: list[str]) -> dict[Key, Slot]
             "Frequency service requires expanded departures. Omit GTFS to check TIDES."
         )
     first: dict[str, tuple[int, str]] = {}
-    points: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    points: dict[str, list[Point]] = defaultdict(list)
     for row in table(gtfs, "stop_times.txt", "trip_id stop_sequence departure_time"):
         tid = row["trip_id"]
         if tid in trips:
@@ -316,7 +331,7 @@ def load_feed(gtfs: Path, routes: set[str], dates: list[str]) -> dict[Key, Slot]
             if tid not in first or first[tid][0] > seq:
                 first[tid] = (seq, clock)
             if row.get("timepoint") == "1":
-                points[tid].append((seq, clock))
+                points[tid].append(Point(seq, row.get("stop_id", ""), seconds(clock, dates[0])))
     slots = {}
     for tid, row in trips.items():
         sid = row["service_id"]
@@ -328,7 +343,7 @@ def load_feed(gtfs: Path, routes: set[str], dates: list[str]) -> dict[Key, Slot]
             row.get("block_id", ""),
             row.get("direction_id", ""),
             first[tid][1],
-            tuple(t for _, t in sorted(points[tid])),
+            tuple(sorted(points[tid], key=lambda p: p.seq)),
             frozenset(stops[tid]),
         )
         for d in dates:
@@ -379,7 +394,15 @@ def parse_visit(r: Row, d: str) -> Visit:
         apc = apc and bool(values) and all(numeric(v) for v in values)
     if rel in ("skipped", "canceled", "cancelled"):
         return Visit(seq, None, None, False, False, tuple(issues))
-    return Visit(seq, a, b, scored, apc, tuple(issues))
+    observation = None
+    if tp and rel == "scheduled" and seq >= 0 and (a is not None or b is not None):
+        order = r.get("scheduled_stop_sequence", "")
+        observation = Point(
+            int(order) if order.isdecimal() else -1,
+            r.get("stop_id", ""),
+            sd if sd is not None else sa,
+        )
+    return Visit(seq, a, b, scored, apc, tuple(issues), observation)
 
 
 def visit_summary(events: list[Visit]) -> tuple[int, bool, int, set[str]]:
@@ -461,7 +484,7 @@ def rejected_visits(
                     seq.isdigit()
                     and 1 <= int(seq) <= len(slot.points)
                     and clock is not None
-                    and clock == seconds(slot.points[int(seq) - 1], d)
+                    and clock == slot.points[int(seq) - 1].clock
                 ):
                     tid, block = candidate, slot.block
                     status = "trip_recorded" if hits.get((d, tid)) else "no_trip_record"
@@ -475,6 +498,139 @@ def rejected_visits(
         ((*key, count) for key, count in sorted(summary.items())),
     )
     return counts
+
+
+def match_point(slot: Slot, observation: Point, check_stop_ids: bool) -> Point | None:
+    """Resolve one actual visit without relying on its actual time or position in the file."""
+    stop = observation.stop_id
+    if check_stop_ids or (stop and stop in slot.stops):
+        candidates = [p for p in slot.points if stop and p.stop_id == stop]
+        if len(candidates) == 1:
+            return candidates[0]
+        # A loop can visit the same stop twice. Prefer its scheduled sequence.
+        by_order = [p for p in candidates if p.seq == observation.seq]
+        if len(by_order) == 1:
+            return by_order[0]
+    else:
+        # A vendor timepoint order may differ from the full GTFS stop sequence.
+        candidates = list(slot.points)
+    if observation.clock is None:
+        return None
+    by_time = [p for p in candidates if p.clock == observation.clock]
+    return by_time[0] if len(by_time) == 1 else None
+
+
+def observed_points(
+    slot: Slot, visits: list[Visit], check_stop_ids: bool
+) -> tuple[set[Point], int]:
+    """Count duplicate rows once and discard conflicting matches on a performed sequence."""
+    matches: dict[int, set[Point]] = defaultdict(set)
+    unmatched = 0
+    for visit in visits:
+        if visit.observation is None:
+            continue
+        point = match_point(slot, visit.observation, check_stop_ids)
+        if point is None:
+            unmatched += 1
+        else:
+            matches[visit.seq].add(point)
+    unique = {p for points in matches.values() if len(points) == 1 for p in points}
+    return unique, unmatched
+
+
+def avl_coverage(
+    args: argparse.Namespace,
+    slots: dict[Key, Slot],
+    hits: dict[Key, list[Row]],
+    events: dict[Key, list[Visit]],
+    out: Path,
+) -> None:
+    """Screen actual observations against scheduled calls, including wholly missing trips.
+
+    Count one observation per GTFS call, even with multiple vehicles. Keep
+    cancellations visible but outside the expected count. Only a linked actual
+    arrival or departure counts, regardless of whether OTP can be scored.
+    """
+    groups: dict[tuple[str, ...], Counter] = defaultdict(Counter)
+    unmatched = 0
+    for key, slot in slots.items():
+        d, _ = key
+        route = slot.route
+        if route in args.no_events or not slot.points:
+            continue
+        records = hits.get(key, [])
+        canceled = bool(records) and all(r["_cancel"] == "yes" for r in records)
+        seen: set[Point] = set()
+        for r in records:
+            if (r.get("schedule_relationship") or "scheduled").lower() != "scheduled":
+                continue
+            visits = events.get((d, r["trip_id_performed"]), [])
+            matches, missed = observed_points(slot, visits, args.check_stop_ids)
+            seen.update(matches)
+            unmatched += missed
+        for point in slot.points:
+            keys = [("route", route, "", "")]
+            if point.stop_id:
+                keys.append(("timepoint", "", point.stop_id, ""))
+                keys.append(("route_timepoint", route, point.stop_id, ""))
+            if point.clock is not None:
+                hour = f"{point.clock // 3600:02d}"
+                keys.append(("hour", "", "", hour))
+                keys.append(("route_hour", route, "", hour))
+            for group in keys:
+                c = groups[(d, *group)]
+                c["scheduled"] += 1
+                c["canceled"] += int(canceled)
+                c["observed"] += int(point in seen)
+                c["no_trip_record"] += int(not records)
+
+    if unmatched:
+        LOG.warning(
+            "%d actual timepoint visits could not be matched. Check stop IDs and "
+            "scheduled clocks before interpreting AVL gaps.",
+            unmatched,
+        )
+    if not groups:
+        LOG.warning("No AVL comparisons. Check GTFS timepoint=1, selected routes and --no-events.")
+    rows = []
+    flagged = 0
+    for group, c in sorted(groups.items()):
+        expected = c["scheduled"] - c["canceled"]
+        observed = c["observed"]
+        if not expected:
+            flag = "NO_EXPECTED"
+        elif not observed:
+            flag = "NO_OBSERVATIONS"
+        elif expected < args.min_avl_expected:
+            flag = "SMALL_SAMPLE"
+        elif 100 * observed < args.min_coverage * expected:
+            flag = "LOW_COVERAGE"
+        else:
+            flag = "OK"
+        if flag in ("LOW_COVERAGE", "NO_OBSERVATIONS"):
+            flagged += 1
+        rows.append(
+            (
+                *group,
+                c["scheduled"],
+                c["canceled"],
+                expected,
+                observed,
+                expected - observed,
+                c["no_trip_record"],
+                percent(observed, expected),
+                flag,
+            )
+        )
+    write(
+        out,
+        "avl_coverage",
+        "service_date level route_id stop_id scheduled_hour scheduled canceled expected "
+        "observed missing no_trip_record coverage_pct avl_flag",
+        rows,
+    )
+    if flagged:
+        LOG.warning("%d groups need AVL coverage review. See avl_coverage.csv.", flagged)
 
 
 def schedule_reports(
@@ -815,6 +971,8 @@ def analyze(args: argparse.Namespace, out: Path) -> None:
         ),
     )
     totals = schedule_reports(args, slots, hits, scores, out)
+    if args.gtfs and args.stop_visits:
+        avl_coverage(args, slots, hits, events, out)
     rejects = rejected_visits(args, slots, hits, out)
     readiness(args, out, routes, totals, stats, samples, rejects)
 
@@ -999,6 +1157,10 @@ def resolve(args: argparse.Namespace) -> Path:
     """Resolve a prior pilot run or explicit inputs without scanning unrelated runs."""
     if not args.data_folder and not args.trips_performed:
         raise ValueError("Set DATA_FOLDER to a pilot run or supply --trips-performed.")
+    if args.service_date:
+        if args.start_date or args.end_date:
+            raise ValueError("Use --service-date alone or supply a start and end date.")
+        args.start_date = args.end_date = args.service_date
     base = Path(args.data_folder or Path(args.trips_performed).parent).expanduser().resolve()
     if not base.is_dir():
         raise ValueError(f"Check the input folder {base}")
@@ -1057,6 +1219,8 @@ def resolve(args: argparse.Namespace) -> Path:
             raise ValueError("Start date is after end date.")
     if not 0 < args.min_coverage <= 100 or args.min_days < 1:
         raise ValueError("Coverage must be in (0,100] and minimum days at least one.")
+    if args.min_avl_expected < 1:
+        raise ValueError("Minimum expected AVL timepoint visits must be at least one.")
     name = datetime.now().strftime("tides_qaqc_%Y%m%d_%H%M%S_%f")
     out = Path(args.output_dir).expanduser().resolve() if args.output_dir else base.parent / name
     out.mkdir(exist_ok=True, parents=True)
@@ -1078,6 +1242,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("gtfs", GTFS, "GTFS ZIP, folder or signup CSV (signup,start_date,end_date,gtfs)"),
         ("unmatched-visits", UNMATCHED_VISITS, "Optional converter rejects"),
         ("crosswalk", CROSSWALK, "Optional trip crosswalk"),
+        ("service-date", SERVICE_DATE, "One service date (YYYY-MM-DD) instead of a date range"),
         ("start-date", START_DATE, "First service date"),
         ("end-date", END_DATE, "Last service date"),
         ("output-dir", OUTPUT_DIR, "New or empty report directory"),
@@ -1100,6 +1265,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-events", nargs="+", default=NO_EVENTS, help="Planned event omissions")
     parser.add_argument(
         "--min-coverage", type=float, default=MIN_COVERAGE, help="Review below percent"
+    )
+    parser.add_argument(
+        "--min-avl-expected",
+        type=int,
+        default=MIN_AVL_EXPECTED,
+        help="Minimum expected timepoint visits for an AVL percentage flag. Always show zeroes.",
     )
     parser.add_argument("--min-days", type=int, default=MIN_DAYS, help="Minimum sample days")
     return parser
@@ -1155,6 +1326,9 @@ def write_run_log(args: argparse.Namespace, out: Path) -> None:
             "Each scheduled trip counts once per date, including shared assignments.\n"
             "Block counts cover only the named route within the selected data.\n"
             "Usable shares use noncanceled trip records. Times use local wall clocks.\n"
+            "AVL coverage counts distinct explicit GTFS timepoint calls with actual time "
+            "against scheduled calls except confirmed trip cancellations. Each hour uses "
+            "the scheduled timepoint clock. Zero observations always warrant review.\n"
             "PASS indicates available evidence for screening, not statistical precision.\n"
         )
 
