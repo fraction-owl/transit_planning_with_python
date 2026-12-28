@@ -234,6 +234,76 @@ def test_stop_time_basis_places_visits_and_segments(
 # --- on-time performance ---------------------------------------------------------------
 
 
+def test_terminal_policy_requires_a_confirmed_arrival() -> None:
+    """Retain measured deviation, enforce the late bound and handle incomplete trips."""
+    end = "2026-01-05T09:00:00"
+    points = _visits(
+        [
+            {
+                "trip_id_performed": trip,
+                "trip_stop_sequence": seq,
+                "schedule_trip_end": end,
+                "schedule_arrival_time": scheduled,
+                "actual_arrival_time": arrival,
+                "schedule_departure_time": scheduled,
+                "actual_departure_time": departure,
+            }
+            for trip, seq, scheduled, arrival, departure in (
+                ("loop", 1, "08:00", "07:51", "07:55"),
+                ("loop", 2, "08:50", "08:41", "08:44"),
+                ("loop", 3, "09:00", "08:52", "09:08"),
+                ("cut", 2, "08:50", "08:41", "08:44"),
+                ("no_arr", 3, "09:00", None, "08:53"),
+                ("late", 3, "09:00", "09:06", "09:07"),
+                ("edge", 3, "09:00", "09:05", None),
+                ("missing", 3, "09:00", None, None),
+            )
+        ]
+    )
+    before, _ = target.score_otp(points)
+    assert before["otp_class"].tolist() == [
+        "early",
+        "early",
+        "late",
+        "early",
+        "early",
+        "late",
+        "on_time",
+    ]
+    scored, counts = target.score_otp(points, penalize_early_terminal_arrivals=False)
+    assert scored["otp_class"].tolist() == [
+        "early",
+        "early",
+        "on_time",
+        "early",
+        "early",
+        "late",
+        "on_time",
+    ]
+    assert scored["dev_min"].tolist() == [-5, -6, -8, -6, -7, 6, 5]
+    assert counts["early_terminal_arrivals_accepted"] == 1
+    assert counts["terminal_arrivals"] == 3
+    assert counts["scored"] == 7
+    assert scored.loc[2, "_actual_text"] == _ts("2026-01-05", "08:52")
+    assert points.loc[2, "_actual_text"] == _ts("2026-01-05", "09:08")
+    unknown, _ = target.score_otp(
+        points.drop(columns="schedule_trip_end"), penalize_early_terminal_arrivals=False
+    )
+    assert unknown["otp_class"].equals(before["otp_class"])
+
+
+def test_terminal_policy_applies_before_timepoint_filter() -> None:
+    """Do not treat an earlier timepoint as final just because the last stop is unscored."""
+    row = {
+        "schedule_arrival_time": "09:00",
+        "actual_arrival_time": "08:48",
+        "schedule_trip_end": "2026-01-05T09:00:00",
+    }
+    visits = _visits([row, dict(row, timepoint="FALSE", trip_stop_sequence=2)])
+    scored, _ = target.score_otp(visits, penalize_early_terminal_arrivals=False)
+    assert scored["otp_class"].tolist() == ["early"]
+
+
 def test_score_otp_window_is_inclusive() -> None:
     """Deviations on the window's edges are on time."""
     minutes = ["06:55", "06:59", "07:00", "07:05", "07:07"]
@@ -1394,3 +1464,83 @@ def test_monthly_stop_detail_export(tmp_path: Path) -> None:
     b = pd.read_csv(tmp_path / MONTHLY_DIR / "otp_monthly_direction_stop_start.csv")
     assert a.evaluated.sum() == b.evaluated.sum() > 0
     assert (a.evaluated == a.on_time + a.early + a.late).all()
+
+
+def test_schedule_views_are_additive(tmp_path: Path) -> None:
+    """Use trip records for the whole trip and stop clocks for the segment."""
+    sv, tp = _basis_tides(tmp_path)
+    trips = pd.read_csv(tp).assign(pattern_id="P<1>", actual_trip_end="2026-01-05T09:42:00")
+    extra = trips.assign(trip_id_performed="T2", pattern_id=None)
+    pd.concat([trips, extra]).to_csv(tp, index=False)
+    settings = _settings(
+        tmp_path / "ordinary",
+        stop_visits_path=sv,
+        trips_performed_path=tp,
+        measures=["otp"],
+        levels=["route"],
+        time_cuts=["all_day"],
+    )
+    before = target.run(settings)
+    assert not (settings.output_dir / "schedules").exists()
+    after = target.run(settings._replace(output_dir=tmp_path / "new", export_schedule_views=True))
+    _assert_same_tables(after, before)
+    out = tmp_path / "new" / "schedules"
+    result = pd.read_csv(out / "runtime_by_departure.csv").set_index("scope")
+    assert result.loc["segment", "median_min"] == 35
+    assert result.loc["trip", "p85_min"] == 37
+    assert result.loc["trip", "measured"] == 2
+    assert result.loc["segment", "measured"] == 1
+    html = (out / "schedules.html").read_text(encoding="utf-8")
+    assert "P&lt;1&gt;" in html and "A to B" in html
+    assert "08:55" in html and (out / "schedules.json").is_file()
+    assert len(pd.read_csv(out / "otp_by_departure.csv")) == 4
+
+
+def test_schedule_scoring_uses_separate_clocks(tmp_path: Path) -> None:
+    visits = _visits(
+        [
+            dict(
+                stop_id="A",
+                schedule_arrival_time="08:00",
+                schedule_departure_time="08:00",
+                actual_departure_time="07:59",
+            ),
+            dict(
+                stop_id="B",
+                trip_stop_sequence=2,
+                schedule_arrival_time="08:30",
+                schedule_departure_time="08:32",
+                actual_arrival_time="08:21",
+                actual_departure_time="08:29",
+                schedule_trip_end="2026-01-05T08:30:00",
+            ),
+            dict(
+                stop_id="C",
+                trip_id_performed="T2",
+                schedule_arrival_time="08:30",
+                schedule_departure_time="08:30",
+                actual_arrival_time="08:36",
+                actual_departure_time="08:37",
+            ),
+        ]
+    )
+    settings = _settings(tmp_path, late_min=6, penalize_early_terminal_arrivals=False)
+    events = target._schedule_events(visits, settings).assign(
+        day_type="Mon", route_id="R", direction_id="0", pattern_id="P", scheduled_start="08:00"
+    )
+    otp = target._schedule_otp(events).set_index(["stop_id", "event"])
+    assert pd.isna(otp.loc[("A", "arrival"), "on_time_pct"])
+    assert otp.loc[("A", "departure"), "on_time_pct"] == 100
+    assert otp.loc[("B", "arrival"), "early_accepted"] == 1
+    assert otp.loc[("B", "departure"), "early"] == 1
+    assert otp.loc[("B", "departure"), "scheduled_time"] == "08:32"
+    assert otp.loc[("C", "arrival"), "on_time"] == 1
+    assert otp.loc[("C", "departure"), "late"] == 1
+    with pytest.raises(target.InputDataError, match="Split schedule periods"):
+        target._schedule_otp(pd.concat([events, events.assign(scheduled_time="09:00")]))
+
+
+@pytest.mark.parametrize("limit", [float("nan"), float("inf")])
+def test_invalid_minutes(tmp_path: Path, limit: float) -> None:
+    with pytest.raises(target.SettingsError, match="finite"):
+        target.run(_settings(tmp_path, late_min=limit))
