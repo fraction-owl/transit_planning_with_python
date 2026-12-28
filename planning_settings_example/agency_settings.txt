@@ -9,6 +9,12 @@ route_key = auto
 # fiscal_year_start_month = 7
 # spare_ratio_pct = 20
 # layover_in_revenue_hours = true
+# OTP bounds are inclusive. Defaults are -1 and 5 minutes.
+# otp_early_min = -1
+# otp_late_min = 6
+# otp_schedule_views = true
+# OTP defaults to departure-first scoring. Uncomment to accept early final arrivals.
+# penalize_early_terminal_arrivals = false
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg

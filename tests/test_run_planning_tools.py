@@ -52,6 +52,33 @@ def test_profile_errors(tmp_path: Path) -> None:
         runner.selection(cfg, "otpp")
 
 
+def test_terminal_otp_policy(tmp_path: Path) -> None:
+    from scripts.operations_tools import otp_runtime_from_tides as otp
+
+    cfg = config(tmp_path)
+    inv = runner.inventory(cfg, tmp_path, ["otp"])
+    for expected in (True, False):
+        args, _ = runner.arguments("otp", cfg, inv, tmp_path, tmp_path, "gpd")
+        parsed = otp.build_arg_parser().parse_args(args)
+        assert parsed.penalize_early_terminal_arrivals is expected
+        assert parsed.schedule_views is (not expected)
+        assert (parsed.early_min, parsed.late_min) == (-1, 5 if expected else 6)
+        if expected:
+            profile = tmp_path / "agency_settings.txt"
+            with profile.open("a") as f:
+                f.write("penalize_early_terminal_arrivals = false\notp_late_min = 6\n")
+                f.write("otp_schedule_views = true\n")
+            cfg = runner.settings_from(tmp_path)
+    args, _ = runner.arguments("ridership", cfg, inv, tmp_path, tmp_path, "gpd")
+    assert not any("terminal-arrivals" in arg for arg in args)
+    cfg["penalize_early_terminal_arrivals"] = "maybe"
+    assert set(runner.setting_problems(cfg)) == {"terminal_policy"}
+    cfg["penalize_early_terminal_arrivals"] = "true"
+    for invalid in ["nan", "inf", "-2", "six"]:
+        cfg["otp_late_min"] = invalid
+        assert set(runner.setting_problems(cfg)) == {"terminal_policy"}
+
+
 def test_optional_hours_policy(tmp_path: Path) -> None:
     cfg = config(tmp_path)
     assert cfg["spare_ratio_pct"] == cfg["min_recovery_pct"] == ""

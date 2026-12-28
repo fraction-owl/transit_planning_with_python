@@ -65,6 +65,7 @@ import datetime as dt
 import fnmatch
 import hashlib
 import itertools
+import json
 import logging
 import os
 import re
@@ -72,6 +73,7 @@ import sys
 import warnings
 import zipfile
 from contextlib import contextmanager
+from html import escape
 from pathlib import Path
 from typing import (
     IO,
@@ -256,6 +258,10 @@ ROUTES_TO_EXCLUDE: Sequence[str] = ()
 # minutes, inclusive. The common convention is 1 minute early to 5 minutes late.
 EARLY_MIN: float = -1.0
 LATE_MIN: float = 5.0
+# False uses the final arrival when available and applies only the late bound there.
+PENALIZE_EARLY_TERMINAL_ARRIVALS: bool = True
+# Add schedule-style trip and segment runtimes plus separate arrival and departure OTP.
+EXPORT_SCHEDULE_VIEWS: bool = False
 # Score timepoint visits only (timepoint TRUE). False scores every Scheduled visit.
 TIMEPOINTS_ONLY: bool = True
 # Agency OTP standard (percent), drawn as a dashed line on the charts.
@@ -641,6 +647,8 @@ class RunSettings(NamedTuple):
     monthly_coverage_warn_pct: float = MONTHLY_COVERAGE_WARN_PCT
     stop_visits_pattern: str = STOP_VISITS_PATTERN
     trips_performed_pattern: str = TRIPS_PERFORMED_PATTERN
+    penalize_early_terminal_arrivals: bool = PENALIZE_EARLY_TERMINAL_ARRIVALS
+    export_schedule_views: bool = EXPORT_SCHEDULE_VIEWS
 
 
 class RunResult(NamedTuple):
@@ -3179,11 +3187,32 @@ def otp_candidates(visits: pd.DataFrame, timepoints_only: bool) -> pd.DataFrame:
     return out
 
 
+def terminal_arrival_mask(visits: pd.DataFrame) -> pd.Series:
+    """Identify a final scheduled arrival before filtering timepoints or missing events.
+
+    The last observed stop alone is insufficient on truncated trips. Match the
+    scheduled trip end, using the visit order to break ties at the same time.
+    A missing or ambiguous endpoint keeps the ordinary scoring window.
+    """
+    if not {"schedule_trip_end", "trip_stop_sequence"}.issubset(visits):
+        logging.warning("Missing end or stop sequence. Applying the ordinary OTP window.")
+        return pd.Series(False, index=visits.index)
+    end = parse_timestamps(visits["schedule_trip_end"])
+    at_end = visits["schedule_arrival_time_ts"].eq(end) & end.notna()
+    keys = [visits[k] for k in TRIP_KEY]
+    sequence = pd.to_numeric(visits["trip_stop_sequence"], errors="coerce")
+    last = sequence.eq(sequence.groupby(keys).transform("max")).fillna(False)
+    complete = sequence.notna().groupby(keys).transform("all")
+    return at_end & complete & last & last.groupby(keys).transform("sum").eq(1)
+
+
 def score_otp(
     visits: pd.DataFrame,
     early_min: float = EARLY_MIN,
     late_min: float = LATE_MIN,
     timepoints_only: bool = TIMEPOINTS_ONLY,
+    *,
+    penalize_early_terminal_arrivals: bool = PENALIZE_EARLY_TERMINAL_ARRIVALS,
 ) -> Tuple[pd.DataFrame, Dict[str, int]]:
     """Score each candidate visit as early, on time or late.
 
@@ -3196,11 +3225,26 @@ def score_otp(
         early_min: Lower (inclusive) bound of the on-time window, in minutes.
         late_min: Upper (inclusive) bound of the on-time window, in minutes.
         timepoints_only: Score timepoint visits only.
+        penalize_early_terminal_arrivals: When false, use a confirmed terminal
+            arrival and apply only the upper bound there. Missing arrivals
+            retain the usual departure-first rule.
 
     Returns:
         The scored visits with ``dev_min`` and ``otp_class``, and counts of the
         candidates, the scored visits and why the rest were not scored.
     """
+    if not penalize_early_terminal_arrivals:
+        visits = visits.copy()
+        use_arrival = terminal_arrival_mask(visits) & visits["actual_arrival_time_ts"].notna()
+        visits["_terminal_arrival"] = use_arrival
+        for basis, prefix in (("sched", "schedule"), ("actual", "actual")):
+            visits.loc[use_arrival, f"_{basis}_ts"] = visits.loc[
+                use_arrival, f"{prefix}_arrival_time_ts"
+            ]
+            if f"{prefix}_arrival_time" in visits:
+                visits.loc[use_arrival, f"_{basis}_text"] = visits.loc[
+                    use_arrival, f"{prefix}_arrival_time"
+                ]
     candidates = otp_candidates(visits, timepoints_only)
     dev = (candidates["_actual_ts"] - candidates["_sched_ts"]) / pd.Timedelta(minutes=1)
     no_schedule = candidates["_sched_ts"].isna()
@@ -3211,8 +3255,14 @@ def score_otp(
         "missing_actual_time": int((~no_schedule & candidates["_actual_ts"].isna()).sum()),
     }
     scored = candidates.assign(dev_min=dev).loc[dev.notna()].copy()
+    early = scored["dev_min"] < early_min
+    if not penalize_early_terminal_arrivals:
+        terminal = scored["_terminal_arrival"]
+        counts["terminal_arrivals"] = int(terminal.sum())
+        counts["early_terminal_arrivals_accepted"] = int((early & terminal).sum())
+        early &= ~terminal
     scored["otp_class"] = np.select(
-        [scored["dev_min"] < early_min, scored["dev_min"] > late_min],
+        [early, scored["dev_min"] > late_min],
         ["early", "late"],
         default="on_time",
     )
@@ -5125,6 +5175,347 @@ def in_service_trips(trips_performed: pd.DataFrame) -> pd.DataFrame:
     return trips.reset_index(drop=True)
 
 
+# --- optional schedule views -------------------------------------------------
+
+_SCHEDULE_GROUP = ["day_type", "route_id", "direction_id", "pattern_id"]
+_START = [*_SCHEDULE_GROUP, "scheduled_start"]
+
+
+def _schedule_trips(trips: pd.DataFrame, date_table: pd.DataFrame, cutover: int) -> pd.DataFrame:
+    """Keep whole trips even if they have no visits. Infer only unambiguous patterns."""
+    clocks = [f"{basis}_trip_{end}" for basis in ("schedule", "actual") for end in ("start", "end")]
+    _require_columns(
+        trips,
+        ["route_id", "direction_id", "pattern_id", *clocks],
+        "trips_performed",
+        "schedule views need",
+    )
+    kept = in_service_trips(trips)
+    kept = kept.loc[kept["service_date"].isin(date_table["service_date"])].copy()
+    minutes = service_day_minutes(kept["schedule_trip_start"], kept["service_date"], cutover)
+    kept["scheduled_start"] = minutes.map(minutes_to_hhmm)
+    if minutes.isna().any():
+        logging.warning("Schedule views omit %d trips without a start time.", minutes.isna().sum())
+        kept = kept.loc[minutes.notna()].copy()
+    pattern = kept["pattern_id"].astype("string").str.strip().replace("", pd.NA)
+    if "trip_id_scheduled" in kept:
+        keys = ["route_id", "direction_id", "scheduled_start", "trip_id_scheduled"]
+        ids = kept["trip_id_scheduled"].astype("string").str.strip().ne("").fillna(False)
+        known = pattern.groupby([kept[k] for k in keys])
+        inferred = known.transform("first").where(ids & known.transform("nunique").eq(1))
+        logging.info(
+            "Schedule views inferred %d missing patterns.",
+            (pattern.isna() & inferred.notna()).sum(),
+        )
+        pattern = pattern.fillna(inferred)
+    if kept.empty or pattern.isna().any():
+        raise InputDataError(
+            "Schedule views need a pattern_id for each scheduled departure. "
+            "Check trip IDs or select a single schedule period."
+        )
+    kept["pattern_id"] = pattern
+    for basis, field in (("schedule", "scheduled_runtime_min"), ("actual", "actual_runtime_min")):
+        kept[field] = (
+            parse_timestamps(kept[f"{basis}_trip_end"])
+            - parse_timestamps(kept[f"{basis}_trip_start"])
+        ) / pd.Timedelta(minutes=1)
+    return label_blank_groups(kept, ["route_id", "direction_id"], warn=False)
+
+
+def _schedule_events(visits: pd.DataFrame, settings: RunSettings) -> pd.DataFrame:
+    """Score arrivals and departures separately without substituting the other clock."""
+    frames = []
+    for event in ("arrival", "departure"):
+        clocks = visits.assign(
+            _sched_ts=visits[f"schedule_{event}_time_ts"],
+            _actual_ts=visits[f"actual_{event}_time_ts"],
+        )
+        scored, _ = score_otp(
+            clocks,
+            settings.early_min,
+            settings.late_min,
+            settings.timepoints_only,
+            penalize_early_terminal_arrivals=(
+                event == "departure" or settings.penalize_early_terminal_arrivals
+            ),
+        )
+        candidates = otp_candidates(clocks, settings.timepoints_only)
+        rows = candidates[[*TRIP_KEY, "trip_stop_sequence", "stop_id"]].copy()
+        rows["event"] = event
+        rows["scheduled_time"] = (
+            service_day_minutes(
+                candidates[f"schedule_{event}_time"], rows["service_date"], settings.cutover_hour
+            ).map(minutes_to_hhmm)
+            if f"schedule_{event}_time" in candidates
+            else ""
+        )
+        rows["dev_min"] = scored["dev_min"]
+        for name in ("early", "on_time", "late"):
+            rows[name] = scored["otp_class"].reindex(rows.index).eq(name).fillna(False)
+        rows["observed_early"] = rows["dev_min"].lt(settings.early_min)
+        frames.append(rows)
+    return pd.concat(frames, ignore_index=True)
+
+
+def _schedule_otp(events: pd.DataFrame) -> pd.DataFrame:
+    """Pool counts by timepoint before dividing. Preserve zero-sample rows."""
+    keys = [*_START, "trip_stop_sequence", "stop_id", "event"]
+    by = events.groupby(keys, observed=True)
+    if by["scheduled_time"].nunique().gt(1).any():
+        raise InputDataError(
+            "Scheduled times vary for the same trip start. Split schedule periods."
+        )
+    result = by.agg(
+        scheduled_time=("scheduled_time", "first"),
+        listed=("event", "size"),
+        evaluated=("dev_min", "count"),
+        early=("early", "sum"),
+        on_time=("on_time", "sum"),
+        late=("late", "sum"),
+        observed_early=("observed_early", "sum"),
+        mean_deviation_min=("dev_min", "mean"),
+    ).reset_index()
+    result["early_accepted"] = result["observed_early"] - result["early"]
+    for metric in ("on_time", "early", "observed_early", "late"):
+        result[metric + "_pct"] = 100 * result[metric] / result["evaluated"].replace(0, np.nan)
+    result["coverage_pct"] = 100 * result["evaluated"] / result["listed"]
+    return result
+
+
+def _schedule_runtime(rows: pd.DataFrame, scope: str) -> pd.DataFrame:
+    """Describe positive durations, retaining the schedule even for unmeasured departures."""
+    groups = (
+        _START if scope == "trip" else [*_START, "trip_stop_sequence", "from_stop_id", "to_stop_id"]
+    )
+    plan = rows["scheduled_runtime_min"]
+    actual = rows["actual_runtime_min"]
+    by = rows.assign(measured=actual.where(plan.gt(0) & actual.gt(0))).groupby(
+        groups, observed=True
+    )
+    if by["scheduled_runtime_min"].nunique().gt(1).any():
+        raise InputDataError("Scheduled runtimes vary for a departure. Split schedule periods.")
+    result = by.agg(
+        scheduled_min=("scheduled_runtime_min", "first"),
+        listed=("actual_runtime_min", "size"),
+        measured=("measured", "count"),
+        median_min=("measured", "median"),
+        mean_min=("measured", "mean"),
+    )
+    result["p85_min"] = by["measured"].quantile(0.85)
+    result["coverage_pct"] = 100 * result["measured"] / result["listed"]
+    result["scope"] = scope
+    return result.reset_index()
+
+
+def schedule_tables(
+    visits: pd.DataFrame, trips: pd.DataFrame, date_table: pd.DataFrame, settings: RunSettings
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Return schedule-oriented OTP and runtime tables, independent of ordinary export levels."""
+    _require_columns(
+        visits, ["trip_stop_sequence", "stop_id"], "stop_visits", "schedule views need"
+    )
+    kept = _schedule_trips(trips, date_table, settings.cutover_hour)
+    starts = add_day_type(kept, date_table)
+    key = starts[[*TRIP_KEY, *_START]]
+    points = visits.reset_index(drop=True)
+    points["trip_stop_sequence"] = pd.to_numeric(points["trip_stop_sequence"], errors="coerce")
+    if (
+        points["trip_stop_sequence"].isna().any()
+        or points.duplicated([*TRIP_KEY, "trip_stop_sequence"]).any()
+    ):
+        raise InputDataError("Schedule views need a unique numeric trip_stop_sequence per trip.")
+    events = _schedule_events(points, settings).merge(key, on=TRIP_KEY)
+    if events.empty:
+        raise InputDataError("Schedule views found no eligible scheduled visits.")
+    order = [*_SCHEDULE_GROUP, "trip_stop_sequence"]
+    if events.groupby(order)["stop_id"].nunique().gt(1).any():
+        raise InputDataError("Stop order varies within a pattern. Check pattern IDs and dates.")
+    anchors = _sorted_by_sequence(otp_candidates(points, settings.timepoints_only)).copy()
+    # Exclude a jump over a missing scheduled timepoint. Non-timepoint stops
+    # between consecutive anchors are allowed, so sequence numbers can have gaps.
+    ordered = events[order].drop_duplicates().sort_values(order)
+    ordered["_next"] = ordered.groupby(_SCHEDULE_GROUP)["trip_stop_sequence"].shift(-1)
+    anchors["seq"] = anchors.groupby(TRIP_KEY).cumcount() + 1
+    anchors["_observed_next"] = anchors.groupby(TRIP_KEY)["trip_stop_sequence"].shift(-1)
+    legs = (
+        build_segments(anchors, timepoints_only=False)
+        .merge(
+            anchors[[*TRIP_KEY, "seq", "trip_stop_sequence", "_observed_next"]],
+            on=[*TRIP_KEY, "seq"],
+            validate="one_to_one",
+        )
+        .merge(key.drop(columns=["route_id", "direction_id"]), on=TRIP_KEY)
+        .merge(ordered, on=order, validate="many_to_one")
+    )
+    legs = legs.loc[legs["_next"].eq(legs["_observed_next"])]
+    runtime = pd.concat(
+        [_schedule_runtime(legs, "segment"), _schedule_runtime(starts, "trip")], ignore_index=True
+    )
+    return _schedule_otp(events), runtime
+
+
+def _schedule_pages(otp: pd.DataFrame, runtime: pd.DataFrame, settings: RunSettings) -> list[dict]:
+    """Build ordered column groups shared by the printable and spreadsheet reports."""
+    window = f"OTP window {settings.early_min:+g} to {settings.late_min:+g} minutes inclusive."
+    if not settings.penalize_early_terminal_arrivals:
+        window += " Early final arrivals count as on time and remain in observed early counts."
+    pages = []
+    grouped = {k: v for k, v in otp.groupby(_SCHEDULE_GROUP)}
+    for key, rows in runtime.groupby(_SCHEDULE_GROUP):
+        assert isinstance(key, tuple)
+        day, route, direction, pattern = key
+        title = f"Route {route}   /   {day}   /   Direction {direction}   /   Pattern {pattern}"
+        starts = sorted(rows["scheduled_start"].unique())
+        for mode in ("Runtime", "OTP"):
+            tables = []
+            data = rows if mode == "Runtime" else grouped.get(key)
+            if data is None:
+                continue
+            if mode == "Runtime":
+                data = data.sort_values(["scope", "trip_stop_sequence"])
+                data = data.assign(
+                    label=np.where(
+                        data["scope"].eq("trip"),
+                        "Whole trip",
+                        data["from_stop_id"].astype(str) + " to " + data["to_stop_id"].astype(str),
+                    )
+                )
+                fields = [
+                    (
+                        "Running time in minutes",
+                        {
+                            "scheduled_min": "Sched.",
+                            "median_min": "Median",
+                            "p85_min": "P85",
+                            "measured": "Trips",
+                        },
+                    ),
+                    (
+                        "Mean and coverage",
+                        {"mean_min": "Mean", "listed": "Listed", "coverage_pct": "Coverage"},
+                    ),
+                ]
+                note = (
+                    "P85 is the 85th percentile. Whole trips use trip records. "
+                    "Segments run from departure to arrival. Coverage uses listed records."
+                )
+            else:
+                data = data.sort_values(["trip_stop_sequence", "event"]).assign(
+                    label=lambda x: x["stop_id"]
+                )
+                fields = [
+                    ("On time", {"on_time_pct": ""}),
+                    (
+                        "Observed early and late",
+                        {"observed_early_pct": "early", "late_pct": "late"},
+                    ),
+                    ("Visits scored and coverage", {"evaluated": "n", "coverage_pct": "coverage"}),
+                    ("Scheduled times", {"scheduled_time": ""}),
+                    ("Listed and on time", {"listed": "listed", "on_time": "on time"}),
+                    ("Early and late counts", {"observed_early": "early", "late": "late"}),
+                ]
+                note = window
+            for caption, metrics in fields:
+                groups = []
+                for _, group in data.groupby(
+                    ["trip_stop_sequence", "label"], sort=False, dropna=False
+                ):
+                    label = str(group["label"].iloc[0])
+                    parts = group.groupby("event") if mode == "OTP" else [("", group)]
+                    columns = []
+                    for event, sample in parts:
+                        indexed = sample.set_index("scheduled_start").reindex(starts)
+                        for field, header in metrics.items():
+                            prefix = {"arrival": "Arr. ", "departure": "Dep. "}.get(event, "")
+                            columns.append(
+                                {
+                                    "name": (prefix + header).strip(),
+                                    "field": field,
+                                    "values": indexed[field].tolist(),
+                                }
+                            )
+                    groups.append({"label": label, "columns": columns})
+                tables.append({"title": caption, "groups": groups})
+            pages.append(
+                {"title": title, "mode": mode, "note": note, "starts": starts, "tables": tables}
+            )
+    return json.loads(str(pd.Series(pages).to_json(orient="values")))
+
+
+def _schedule_html(pages: list[dict]) -> str:
+    """Render the same numeric columns as an offline, printable schedule."""
+    parts = [
+        """<!doctype html><meta charset="utf-8"><title>Service schedules</title>
+    <style>body{font:14px Arial;color:#222;margin:2em}article{break-before:page}
+    table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+    th,td{padding:.35em;text-align:center;border-bottom:1px solid #ddd;white-space:nowrap}
+    thead tr:first-child{background:#eee}th:first-child{position:sticky;left:0;background:white}
+    h1{font-size:1.25em}h2{font-size:1.05em;margin:1.5em 0 .5em}
+    .thin{background:#f9ebd2}section{overflow:auto}
+    @media print{body{font-size:9pt;margin:0}section{overflow:visible}
+    article:first-of-type{break-before:auto}tr,h2{break-inside:avoid}h2{break-after:avoid}}
+    </style>"""
+    ]
+    for page in pages:
+        parts.append(f"<article><h1>{escape(page['title'])} / {page['mode']}</h1>")
+        parts.append(f"<p>{escape(page['note'])}</p>")
+        for table in page["tables"]:
+            parts.append(f"<h2>{table['title']}</h2><section><table><thead><tr>")
+            parts.append('<th rowspan="2">Trip start</th>')
+            columns = []
+            for group in table["groups"]:
+                columns.extend(group["columns"])
+                parts.append(f'<th colspan="{len(group["columns"])}">{escape(group["label"])}</th>')
+            parts.append(
+                "</tr><tr>" + "".join(f"<th>{c['name']}</th>" for c in columns) + "</tr></thead>"
+            )
+            for i, start in enumerate(page["starts"]):
+                parts.append(f"<tr><th>{escape(start)}</th>")
+                for col in columns:
+                    value, field = col["values"][i], col["field"]
+                    style = ""
+                    if value is None or value == "":
+                        text = "—"
+                    elif field.endswith("_pct"):
+                        text = f"{value:.1f}%"
+                        if field == "coverage_pct" and value < 50:
+                            style = ' class="thin"'
+                    elif field.endswith("_min"):
+                        text = f"{value:.1f}"
+                    else:
+                        text = escape(str(value))
+                    parts.append(f"<td{style}>{text}</td>")
+                parts.append("</tr>")
+            parts.append("</table></section>")
+        parts.append(
+            "<p>Shading marks coverage below 50%. A dash means no measurement.</p></article>"
+        )
+    return "".join(parts)
+
+
+def write_schedule_views(
+    visits: pd.DataFrame,
+    trips: pd.DataFrame,
+    date_table: pd.DataFrame,
+    settings: RunSettings,
+    files: List[Path],
+) -> None:
+    """Add schedule files under their own folder without replacing standard exports."""
+    otp, runtime = schedule_tables(visits, trips, date_table, settings)
+    pages = _schedule_pages(otp, runtime, settings)
+    folder = settings.output_dir / "schedules"
+    _write_csv(otp, folder / "otp_by_departure.csv", files)
+    _write_csv(runtime, folder / "runtime_by_departure.csv", files)
+    for ext, content in (
+        ("html", _schedule_html(pages)),
+        ("json", json.dumps(pages, ensure_ascii=False)),
+    ):
+        path = folder / f"schedules.{ext}"
+        path.write_text(content, encoding="utf-8")
+        files.append(path)
+    logging.info("Wrote %d schedule views to %s.", len(pages), folder)
+
+
 def _observation_export(rows: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
     """Order and format observation rows for CSV (ISO service dates, rounded minutes)."""
     out = rows.copy()
@@ -5246,6 +5637,8 @@ def _resolve_run_settings(
         )
     if not 0 <= settings.cutover_hour <= 23:
         raise SettingsError(f"LATE_NIGHT_CUTOVER_HOUR must be 0-23, not {settings.cutover_hour!r}.")
+    if not (np.isfinite(settings.early_min) and np.isfinite(settings.late_min)):
+        raise SettingsError("EARLY_MIN and LATE_MIN must be finite numbers.")
     if settings.early_min > settings.late_min:
         raise SettingsError(
             f"EARLY_MIN ({settings.early_min:g}) is later than LATE_MIN ({settings.late_min:g})."
@@ -5442,6 +5835,8 @@ def run(settings: RunSettings) -> RunResult:
         )
     visits = filter_routes(visits, settings.routes_to_include, settings.routes_to_exclude)
     visits = add_parsed_timestamps(label_blank_groups(visits, GROUP_KEY_COLUMNS))
+    if settings.export_schedule_views:
+        write_schedule_views(visits, trips, date_table, settings, files)
     trip_frame = build_trip_frame(visits, settings.cutover_hour)
     starts = trip_frame[[*TRIP_KEY, "_start_min"]]
     stop_text = "_sched_text" if settings.stop_time_basis == "scheduled" else "_actual_text"
@@ -5466,7 +5861,11 @@ def run(settings: RunSettings) -> RunResult:
     if "otp" in measures:
         visits = visits.reset_index(drop=True)
         scored, otp_counts = score_otp(
-            visits, settings.early_min, settings.late_min, settings.timepoints_only
+            visits,
+            settings.early_min,
+            settings.late_min,
+            settings.timepoints_only,
+            penalize_early_terminal_arrivals=settings.penalize_early_terminal_arrivals,
         )
         logging.info(
             "OTP: %d candidate visit(s), %d scored; %d had no actual time and %d no "
@@ -5697,6 +6096,8 @@ def run(settings: RunSettings) -> RunResult:
         f"Routes excluded:    {', '.join(settings.routes_to_exclude) or '(none)'}",
         f"On-time window:     {settings.early_min:g} to {settings.late_min:g} min; "
         f"timepoints only: {settings.timepoints_only}; standard {settings.otp_standard:g}%",
+        f"Schedule views:     {settings.export_schedule_views}",
+        f"Penalize early terminal arrivals: {settings.penalize_early_terminal_arrivals}",
         f"Monthly reports:    {settings.export_monthly_reports}; pooled included dates; "
         f"coverage warning below {settings.monthly_coverage_warn_pct:g}%",
         f"Monthly corridors:  {dict(corridors)!r}",
@@ -5718,6 +6119,8 @@ def run(settings: RunSettings) -> RunResult:
         f"Trip runtime tables: {len(trip_tables)}",
         f"Segment tables:     {len(segment_tables)}",
         f"Visits scored:      {otp_counts.get('scored', 0)} of {otp_counts.get('candidates', 0)}",
+        f"Terminal arrivals scored with late bound only: {otp_counts.get('terminal_arrivals', 0)} "
+        f"({otp_counts.get('early_terminal_arrivals_accepted', 0)} early accepted)",
         f"Trip running times: {len(trip_observations)} kept, {len(trip_outliers)} trimmed",
         f"Segment traversals: {len(segment_observations)}",
         "Service dates:      "
@@ -5932,6 +6335,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--late-min", type=float, default=LATE_MIN, help="Latest on-time deviation (minutes)."
     )
     p.add_argument(
+        "--schedule-views",
+        action=argparse.BooleanOptionalAction,
+        default=EXPORT_SCHEDULE_VIEWS,
+        help="Additionally export schedules with trip, segment and separate arrival/departure OTP.",
+    )
+    p.add_argument(
+        "--penalize-early-terminal-arrivals",
+        action=argparse.BooleanOptionalAction,
+        default=PENALIZE_EARLY_TERMINAL_ARRIVALS,
+        help="Disable to score confirmed terminal arrivals against the late bound only.",
+    )
+    p.add_argument(
         "--timepoints-only",
         action=argparse.BooleanOptionalAction,
         default=TIMEPOINTS_ONLY,
@@ -6039,6 +6454,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             routes_to_exclude=tuple(args.routes_exclude),
             early_min=args.early_min,
             late_min=args.late_min,
+            export_schedule_views=args.schedule_views,
+            penalize_early_terminal_arrivals=args.penalize_early_terminal_arrivals,
             timepoints_only=args.timepoints_only,
             export_stop_flags=args.stop_flags,
             trim_frac=args.trim_frac,

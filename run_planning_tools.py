@@ -286,7 +286,8 @@ JOBS = {
         "operations",
         "operations_tools/otp_runtime_from_tides",
         "pandas matplotlib",
-        "tides times holidays exclusions period otp_target tides_routes",
+        "tides times holidays exclusions period otp_target terminal_policy "
+        "schedule_views tides_routes",
     ),
     "ridership": Job(
         "ridership",
@@ -341,6 +342,10 @@ OPTIONAL_PROFILE_SETTINGS = {
         "fiscal_year_start_month": "",
         "spare_ratio_pct": "",
         "layover_in_revenue_hours": "true",
+        "penalize_early_terminal_arrivals": "true",
+        "otp_early_min": "-1",
+        "otp_late_min": "5",
+        "otp_schedule_views": "false",
         "low_income_cutoff": "",
         "title_vi_service_area": "",
         "title_vi_geography": "block_group",
@@ -360,6 +365,12 @@ OPTIONAL_PROFILE_GUIDE = {
 # fiscal_year_start_month = 7
 # spare_ratio_pct = 20
 # layover_in_revenue_hours = true
+# OTP bounds are inclusive. Defaults are -1 and 5 minutes.
+# otp_early_min = -1
+# otp_late_min = 6
+# otp_schedule_views = true
+# OTP defaults to departure-first scoring. Uncomment to accept early final arrivals.
+# penalize_early_terminal_arrivals = false
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg
@@ -623,6 +634,20 @@ def load_stop_standards(
     return values, sources
 
 
+def otp_policy(cfg: Mapping[str, str]) -> tuple[float, float, bool]:
+    """Read the signed minute bounds and the early terminal arrival rule."""
+    try:
+        early, late = float(cfg["otp_early_min"]), float(cfg["otp_late_min"])
+    except ValueError as exc:
+        raise ValueError("otp_early_min and otp_late_min must be numbers.") from exc
+    if not (math.isfinite(early) and math.isfinite(late) and early <= late):
+        raise ValueError("Use finite OTP bounds with otp_early_min <= otp_late_min.")
+    penalize = cfg["penalize_early_terminal_arrivals"]
+    if penalize not in {"true", "false"}:
+        raise ValueError("penalize_early_terminal_arrivals must be true or false.")
+    return early, late, penalize == "true"
+
+
 def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
     """Check settings that only some jobs read, keyed by the need that blocks those jobs."""
 
@@ -670,6 +695,8 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         "gis": gis,
         "spacing": spacing,
         "otp_target": lambda: positive("otp_target_pct", 100),
+        "terminal_policy": lambda: otp_policy(cfg),
+        "schedule_views": lambda: choice("otp_schedule_views", {"true", "false"}),
         "coverage_miles": lambda: positive("coverage_miles"),
         "tods_flag": lambda: choice("tods_movements_complete", {"true", "false"}),
         "layover_policy": lambda: choice("layover_in_revenue_hours", {"true", "false"}),
@@ -1704,6 +1731,16 @@ def arguments(
             "all_day",
             "time_period",
         ]
+        if name == "otp":
+            if cfg["otp_schedule_views"] == "true":
+                args.append("--schedule-views")
+            early, late, penalize = otp_policy(cfg)
+            args.extend(["--early-min", str(early), "--late-min", str(late)])
+            args.append(
+                "--penalize-early-terminal-arrivals"
+                if penalize
+                else "--no-penalize-early-terminal-arrivals"
+            )
         if cfg["period_start"]:
             args += ["--start-date", cfg["period_start"], "--end-date", cfg["period_end"]]
         for d in inv.holidays:

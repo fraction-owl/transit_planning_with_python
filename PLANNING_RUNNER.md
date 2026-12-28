@@ -269,6 +269,57 @@ inclusive. To reproduce the earlier six-minute allowance in
 `otp_by_timepoint_from_avl.py`, set `OTP_LATE_MIN = 6`. Existing vendor
 summary counts are not rescored.
 
+The runner's `otp` job accepts three optional keys in `agency_settings.txt`.
+For example, to use an inclusive window from one minute early through six
+minutes late and accept all early destination arrivals, set
+
+```text
+otp_early_min = -1
+otp_late_min = 6
+penalize_early_terminal_arrivals = false
+```
+
+With `false`, the exporter uses the actual arrival at a confirmed destination.
+Any arrival through the configured late limit counts
+as on time. Negative deviations remain available for analysis. The scheduled
+arrival must match `schedule_trip_end` on the last listed stop sequence.
+A missing final stop, missing arrival or uncertain endpoint keeps ordinary
+departure-first scoring. Earlier timepoints and runtime calculations are unchanged.
+The run log records the setting and the number of early arrivals accepted.
+
+Omitting the terminal key or setting it to `true` preserves the original departure-first
+window at all stops. For standalone `otp_runtime_from_tides.py` use
+`--early-min -1 --late-min 6 --no-penalize-early-terminal-arrivals` for this example.
+The defaults remain -1, 5 and `true`. This setting
+does not change the separate vendor summary tool or the OTP target percentage.
+
+To add schedule views, set `otp_schedule_views = true` in the same file or
+pass `--schedule-views` to the standalone exporter. This is off by default.
+It adds both runtime and OTP views independently of the normal export levels.
+
+- Open `schedules/schedules.html` offline. Each route, direction, pattern and day
+  type has its own section. Read down for scheduled trip starts and across for
+  timepoints in travel order. Starts after midnight can exceed 24 hours.
+- `schedules/otp_by_departure.csv` scores arrivals and departures independently.
+  A missing event stays unscored. The terminal exception only applies to arrivals.
+  `observed_early` includes `early_accepted`. For pooled OTP, divide summed
+  `on_time` by summed `evaluated` for the same event. Coverage uses listed visits.
+- `schedules/runtime_by_departure.csv` uses the trip start and end timestamps in
+  `trips_performed` for whole trips, including trips with no stop observations.
+  The standard runtime export still uses stop spans. Segments use departure to
+  next arrival at the selected stops. This view uses positive observed and
+  scheduled durations without trimming. The median, mean and P85 are in minutes.
+- To create a workbook where Node.js and `@oai/artifact-tool` are available,
+  run `node scripts/operations_tools/schedule_workbook.mjs reports/schedules`.
+  It reads `schedules.json` and writes `schedules.xlsx`. The Python reports
+  work independently of the Excel renderer.
+
+Supply trip start and end columns, route, direction and pattern IDs, and
+numeric stop sequences. A blank pattern can be filled only when the scheduled
+trip ID, route, direction and start identify one known pattern. Split the input
+by schedule period if passing times change for a departure. Trips without
+a scheduled start are logged and omitted from the schedule views.
+
 A trip missing entirely from TIDES will have no visit to count. Check
 `block_date.csv` from `tides_qaqc.py` for gaps across scheduled blocks.
 For multiple feeds, pass the standalone QA tool a `--gtfs` CSV with fields
@@ -458,7 +509,7 @@ The runner dispatches only these 13 jobs. It never discovers and executes arbitr
 - **Schedule tables.** Where exclusions apply, the runner saves `schedule_tables.zip` for calendar, hours and interlining. It contains only the tables these tools need. Never publish it as a GTFS feed. If excluded trips share blocks with retained trips, check the blocked reports before using block-based results. The other filtered jobs use native route selectors.
 - **Internal operating work.** List internal routes in `non_revenue_routes.txt` and repeat only the routes to retain in hours in `operating_non_revenue_routes.txt`. These must occupy isolated, continuous blocks. Inspect `hours/operating_non_revenue_by_date.csv` for recorded movements. These durations do not establish pay.
 - **TODS.** Supply a matching TODS 2.1 movement supplement folder or ZIP. Only use `tods_movements_complete = true` when every pull-out, pull-in and deadhead is present. Shared block IDs alone cannot prove completeness. Without confirmation, total vehicle and non-revenue hours stay blank. A configured invalid supplement blocks hours instead of falling back silently.
-- **OTP.** The 85% target is a performance benchmark. The child script retains its default scoring window and timepoint rules. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
+- **OTP.** The 85% target is a performance benchmark. The runner passes the agency's OTP window and terminal rule to the child script. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
 - **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Configure [Census inputs](#prepare-census-data-for-coverage) for coverage. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.
 
 ## How route lists reach each report
