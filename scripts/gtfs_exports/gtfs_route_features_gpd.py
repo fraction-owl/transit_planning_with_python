@@ -123,11 +123,10 @@ LOG_LEVEL: int = logging.INFO
 
 
 def _canonical_key(series: pd.Series) -> pd.Series:
-    """Normalize a join-key column so this output matches the NTD anchor reliably.
+    """Normalize route numbers for joins with NTD ridership data.
 
-    Collapse to a trimmed, upper-cased, space-free string and strip a single
-    trailing ``.0`` — the same folding as ntd_anchor_builder's normalise_route,
-    so an anchor keyed ``RT5`` matches this output keyed ``"Rt 5"``.
+    Trim, uppercase, remove spaces and strip a single trailing ``.0`` so that
+    ``"Rt 5"`` matches ``RT5``.
     """
     out = series.astype("string").str.strip().str.upper()
     out = out.str.replace(" ", "", regex=False)
@@ -1160,7 +1159,7 @@ def run(
     # Attach public route number (route_short_name) and collapse onto it.
     routes["route_id"] = routes["route_id"].astype(str)
     if "route_short_name" not in routes.columns:
-        raise ValueError("routes.txt has no route_short_name to key the NTD anchor on.")
+        raise ValueError("routes.txt needs route_short_name to group features by route number.")
     metrics = metrics.merge(routes[["route_id", "route_short_name"]], on="route_id", how="left")
     unmatched = metrics["route_short_name"].isna().sum()
     if unmatched:

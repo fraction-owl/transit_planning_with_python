@@ -35,12 +35,11 @@ Each workbook holds one row per route and service period (Weekday, Saturday, Sun
 - **Events** are seeded for the scripts' checks to find. Service runs as scheduled through each.
   - Route 10 boardings fall 20% from October 2026. `ntd_monthly_summary.py` lists route 10 in `NegativeTrendFlags.txt`.
   - Route 40 boardings rise 30% from March 2026. No script flags a rise. In the year-over-year chart and table from `ntd_monthly_trends_export.py`, route 40's rolling line passes above the systemwide band between April and July 2026, depending on the service period.
-  - Route 20 reports zero weekday boardings for June 2025, an outage. `ntd_monthly_trends_export.py` flags it as `zero_ridership_nonzero_days`, and `ntd_anchor_builder.py --grain panel` drops that route and month.
+  - Route 20 reports zero weekday boardings for June 2025, an outage. Both NTD scripts flag it as `zero_ridership_nonzero_days`.
 
 To try the scripts:
 
 - `ntd_monthly_summary.py`: pass `--config sample_data/ntd/ntd_monthly_config_example.txt`. Its output goes to `planning_runs/ntd_monthly_summary_sample/`, which Git ignores.
-- `ntd_anchor_builder.py`: pass `--data-root sample_data/ntd` and an `--output-dir` of your choice.
 - `ntd_monthly_trends_export.py`: set `DATA_ROOT` to `sample_data/ntd` and leave `ROUTES` empty for every route, or list route IDs. For service change markers, run `gtfs_service_change_dates.py` on a folder holding all three GTFS ZIPs and point `SERVICE_CHANGES_CSV` at its `service_changes.csv`. The script flags each month and service period a route has no row for as `missing_service_period`.
 
 ## Seeded errors

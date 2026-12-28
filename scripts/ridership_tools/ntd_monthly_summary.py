@@ -1,10 +1,9 @@
-r"""Analyze NTD monthly ridership using a plain-text config or a previous run log.
+r"""Analyze NTD monthly ridership with in-script settings, a text config or a previous run log.
 
-The config uses INI sections, read by Python's standard-library configparser.
-No configuration content is executed. Requires Python 3.9+, pandas, and an
-Excel engine such as openpyxl.
-Relative paths resolve against the configuration file's directory. Replaying a
-run log retains that original directory, even if the log has been moved.
+External files use INI sections, read as data by Python's configparser.
+Requires Python 3.9+, pandas and an Excel engine such as openpyxl.
+Relative paths use the working directory in manual mode and the config file's
+directory in file mode. Replay retains that directory even if the log moves.
 Run-log input creates a new timestamped output folder beside the recorded output
 folder, preserving the earlier results. The workbooks themselves must still exist.
 
@@ -17,7 +16,11 @@ Outputs:
     garage assignments add metadata to detailed data and route summaries.
 
 Typical usage:
-    Set CONFIG_PATH below, then run from a notebook, IDE, or shell:
+    In MANUAL mode, set DATA_ROOT and OUTPUT_DIR below. Use filenames with
+    one English month (full or abbreviated) and year, e.g. August 2030.xlsx.
+    Set CONFIG_MODE to FILE or RUN_LOG to use CONFIG_PATH. An explicit path
+    passed to main() or --config overrides the mode and accepts either format.
+
         python ntd_monthly_summary.py
         python ntd_monthly_summary.py --config "C:\\reports\\ntd_monthly_config.txt"
         python ntd_monthly_summary.py --config "C:\\reports\\ntd_monthly_summary_runlog.txt"
@@ -27,11 +30,30 @@ Typical usage:
         import ntd_monthly_summary as ntd
         ntd.main(r"C:\reports\ntd_monthly_config.txt")
 
+Prepare one workbook per month:
+    Copy the combined monthly detail as values into a new single-sheet .xlsx file.
+    In a config file, use MMM-YYYY = filename.xlsx | worksheet name in [periods].
+    Use * for the sole worksheet regardless of its name. Extra sheets, including
+    hidden ones, stop the run in every mode.
+    Put the column names in row 1 and keep only monthly detail rows. Remove report
+    titles, repeated headers, totals and footer calculations. If the sheet already
+    combines Weekday, Saturday and Sunday, do not append those rows again.
+    Rows with only one populated cell or a ROUTE_NAME of Total, Subtotal
+    or Grand Total are skipped with a warning. Blank rows are ignored.
+    Keep distinct schedules that cover different days. A route up to 0.05 service
+    day over the calendar month triggers a warning. Larger overages and duplicate
+    rows stop the run.
+    Use Weekday, Saturday or Sunday for SERVICE_PERIOD. Other values are logged
+    and skipped. A month with no usable detail rows stops the run.
+
 Notes:
     Blank, zero and negative values are flagged by the rules of
     ntd_monthly_trends_export.py. Rows are summed to one entry per route, month and
     service period, and an entry is flagged when a row lacks MTH_BOARD or DAYS,
     DAYS is 0, boardings are 0 on service days, or either value is negative.
+    On service days, provide finite positive MTH_REV_HOURS, ASCH_TRIPS and
+    REV_MILES, and finite nonnegative MTH_PASS_MILES. An invalid value in
+    any schedule flags the entire route, month and service period.
     Flagged entries stay in the detailed CSVs and monthly workbook, named in their
     DATA_FLAGS column, and are listed in outage_flags.csv. They are left out of the
     route and service-type summaries, the service-day counts and the trend flags.
@@ -51,6 +73,7 @@ import re
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime
+from io import StringIO
 from pathlib import Path, PureWindowsPath
 from typing import Any, Final, Iterable
 
@@ -61,9 +84,33 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 
-# Full config OR previous run-log location. Join filenames with /.
-# A UNC path starts with exactly two backslashes. No __file__ is needed in notebooks.
+# MANUAL uses the settings below. FILE reads an INI-style .txt file.
+# RUN_LOG replays an earlier summary log into a new timestamped folder.
+CONFIG_MODE: Final[str] = "MANUAL"
 CONFIG_PATH: Final[Path] = Path(r"Path\To\Your\Config_Folder") / "ntd_monthly_config.txt"
+
+# MANUAL quick start: set these two folders and run. Keep one cleaned .xlsx
+# per month in DATA_ROOT. Filenames such as "NTD Aug 2030.xlsx" work.
+DATA_ROOT: Final[Path] = Path(r"Path\To\Your\Input_Folder")
+OUTPUT_DIR: Final[Path] = Path(r"Path\To\Your\Output_Folder")
+
+# Optional inclusive discovery bounds, e.g. "Jul-2030". Blank means unbounded.
+START_MONTH: Final[str] = ""
+END_MONTH: Final[str] = ""
+
+# Optional report settings. Use complete months for time windows.
+TIME_WINDOWS: Final[dict[str, str]] = {}  # {"FY31": "2030-07-01 | 2031-06-30"}
+HOLIDAYS: Final[list[str]] = []  # ["2030-01-01"]
+SERVICE_TYPES: Final[dict[str, str]] = {}  # {"local": "A1, A2"}
+CORRIDORS: Final[dict[str, str]] = {}  # {"River": "A1, B1"}
+GARAGE_ASSIGNMENTS: Final[dict[str, str]] = {}  # {"North": "A1, A2"}
+EXCLUDE_DATA: Final[dict[str, str]] = {}  # {"Aug-2030": "A1, A2"} or {"Aug-2030": "*"}
+ROLLING_WINDOW: Final[int] = 12
+MIN_COVERAGE: Final[float] = 0.75
+DECLINE_THRESH_PCT: Final[float] = 10.0
+REQUIRE_TWO_MONTHS: Final[bool] = True
+LOG_LEVEL: Final[str] = "INFO"
+REQUIRE_RUN_LOG: Final[bool] = True
 
 # === END CONFIG ===
 
@@ -81,6 +128,7 @@ REQUIRED_NUMERIC_COLS: Final[list[str]] = [
     "REV_MILES",
 ]
 SERVICE_PERIODS: Final[list[str]] = ["Weekday", "Saturday", "Sunday"]
+SERVICE_DAY_TOLERANCE: Final[float] = 0.05
 MONTH_NAMES: Final[tuple[str, ...]] = (
     "Jan",
     "Feb",
@@ -148,6 +196,7 @@ class AppConfig:
     log_level: int
     require_run_log: bool
     from_run_log: bool = False
+    from_manual: bool = False
     config_base_dir: Path | None = None
     ignored_sections: tuple[str, ...] = ()
 
@@ -161,8 +210,13 @@ class AppConfig:
         """Keep absent catalogue months as gaps, not compressed time."""
         start = parse_period(self.ordered_periods[0])
         end = parse_period(self.ordered_periods[-1])
-        months = pd.date_range(start, end, freq="MS")
-        return [f"{MONTH_NAMES[d.month - 1]}-{d.year:04d}" for d in months]
+        return month_labels(start, end)
+
+
+def month_labels(start: datetime, end: datetime) -> list[str]:
+    """Return every calendar month in an inclusive range, using English labels."""
+    months = pd.date_range(start, end, freq="MS")
+    return [f"{MONTH_NAMES[d.month - 1]}-{d.year:04d}" for d in months]
 
 
 class ConfigError(ValueError):
@@ -335,27 +389,128 @@ def replay_base_directory(metadata: dict[str, str]) -> Path:
     raise ConfigError("Run log is missing the original absolute Config file path.")
 
 
-def load_config(path: str | Path) -> AppConfig:
-    """Load and validate all settings without opening Excel files or writing output."""
-    source_path = Path(path).expanduser().resolve()
+def discover_periods(data_root: Path, start_month: str, end_month: str) -> dict[str, str]:
+    """Build a fixed workbook list from month and year tokens without opening Excel."""
+    start = parse_period(start_month) if start_month else None
+    end = parse_period(end_month) if end_month else None
+    if start and end and start > end:
+        raise ConfigError("START_MONTH must be on or before END_MONTH.")
+    if not data_root.is_dir():
+        raise ConfigError(f"Set DATA_ROOT to an existing workbook folder. Cannot find {data_root}.")
+
+    # Keep English month matching independent of the user's locale.
+    names = "January February March April May June July August September October November December"
+    months: dict[str, str] = {name.lower(): name[:3] for name in names.split()}
+    months.update({name.lower(): name for name in MONTH_NAMES})
+    files: dict[str, str] = {}
+    for path in sorted(data_root.iterdir()):
+        if path.suffix.lower() != ".xlsx" or path.name.startswith("~$") or not path.is_file():
+            continue
+        tokens = re.split(r"[^a-z0-9]+", path.stem.lower())
+        matches = [months[t] for t in tokens if t in months]
+        years = [t for t in tokens if re.fullmatch(r"20\d{2}", t)]
+        if len(matches) != 1 or len(years) != 1:
+            logging.warning(
+                "Skipping %r. Use one month and one year in the filename, e.g. Aug 2030.xlsx.",
+                path.name,
+            )
+            continue
+        label = f"{matches[0]}-{years[0]}"
+        dt = parse_period(label)
+        if (start and dt < start) or (end and dt > end):
+            continue
+        if label in files:
+            raise ConfigError(
+                f"Multiple workbooks for {label}: {files[label]!r} and {path.name!r}. "
+                "Keep only the approved copy in DATA_ROOT."
+            )
+        files[label] = path.name
+    if not files:
+        raise ConfigError(
+            f"No monthly .xlsx files found in {data_root} for the requested range. "
+            "Check START_MONTH, END_MONTH and filenames, e.g. Aug 2030.xlsx."
+        )
+    ordered = sorted(files, key=parse_period)
+    first = start or parse_period(ordered[0])
+    last = end or parse_period(ordered[-1])
+    missing = [label for label in month_labels(first, last) if label not in files]
+    if missing:
+        logging.warning(
+            "No workbook found for %s. Check filenames and coverage.", ", ".join(missing)
+        )
+    return {label: f"{files[label]} | *" for label in ordered}
+
+
+def config_parser() -> CasePreservingConfigParser:
+    """Use the same INI rules for manual settings, files and run logs."""
+    return CasePreservingConfigParser(
+        interpolation=None,
+        delimiters=("=",),
+        strict=True,
+        inline_comment_prefixes=None,
+        empty_lines_in_values=False,
+    )
+
+
+def manual_config_text(base: Path) -> str:
+    """Freeze discovered filenames and editable settings in the replay format."""
+    periods = discover_periods(config_path(str(DATA_ROOT), base), START_MONTH, END_MONTH)
+    parser = config_parser()
+    parser.read_dict(
+        {
+            "paths": {"data_root": str(DATA_ROOT), "output_dir": str(OUTPUT_DIR)},
+            "periods": periods,
+            "time_windows": TIME_WINDOWS,
+            "holidays": {"dates": ", ".join(HOLIDAYS)},
+            "service_types": SERVICE_TYPES,
+            "corridors": CORRIDORS,
+            "garage_assignments": GARAGE_ASSIGNMENTS,
+            "exclude_data": EXCLUDE_DATA,
+            "trend": {
+                "rolling_window": str(ROLLING_WINDOW),
+                "min_coverage": str(MIN_COVERAGE),
+                "decline_thresh_pct": str(DECLINE_THRESH_PCT),
+                "require_two_months": str(REQUIRE_TWO_MONTHS),
+            },
+            "logging": {"level": LOG_LEVEL, "require_run_log": str(REQUIRE_RUN_LOG)},
+        }
+    )
+    text = StringIO()
+    parser.write(text)
+    return text.getvalue()
+
+
+def load_config(path: str | Path | None = None) -> AppConfig:
+    """Use the configured mode unless a caller supplies a file or run log directly."""
+    mode = CONFIG_MODE.strip().upper() if path is None else "AUTO"
+    if path is None and mode not in {"MANUAL", "FILE", "RUN_LOG"}:
+        raise ConfigError("CONFIG_MODE must be MANUAL, FILE or RUN_LOG.")
+    manual = mode == "MANUAL"
+    source_path = (
+        (resolve_source_file() or Path("<interactive>"))
+        if manual
+        else (Path(path if path is not None else CONFIG_PATH).expanduser().resolve())
+    )
+    base_dir = Path.cwd() if manual else source_path.parent
     try:
-        source_text = source_path.read_text(encoding="utf-8-sig")
+        source_text = (
+            manual_config_text(base_dir) if manual else source_path.read_text(encoding="utf-8-sig")
+        )
         from_run_log = RUN_LOG_TITLE in source_text.splitlines()[:3]
-        base_dir = source_path.parent
+        if mode in {"FILE", "RUN_LOG"} and from_run_log != (mode == "RUN_LOG"):
+            raise ConfigError(
+                f"CONFIG_PATH does not match CONFIG_MODE={mode}. Check both settings."
+            )
         if from_run_log:
             source_text, metadata = extract_replay_config(source_text)
             base_dir = replay_base_directory(metadata)
-        parser = CasePreservingConfigParser(
-            interpolation=None,
-            delimiters=("=",),
-            strict=True,
-            inline_comment_prefixes=None,
-            empty_lines_in_values=False,
-        )
+        parser = config_parser()
         parser.read_string(source_text, source=str(source_path))
         config = parse_config(parser, source_path, source_text, base_dir=base_dir)
-        return replace(config, from_run_log=from_run_log, config_base_dir=base_dir)
-    except (OSError, UnicodeError, configparser.Error, ValueError) as exc:
+        return replace(
+            config, from_run_log=from_run_log, from_manual=manual, config_base_dir=base_dir
+        )
+    except (OSError, configparser.Error, ValueError) as exc:
         raise ConfigError(f"{source_path}: {exc}") from exc
 
 
@@ -398,9 +553,18 @@ def parse_config(
                 f"unknown settings={sorted(actual - expected)}."
             )
 
+    data_root = config_path(parser.get("paths", "data_root"), base_dir or source_path.parent)
     periods: dict[str, PeriodSpec] = {}
+    workbook_months: dict[Path, str] = {}
     for label, value in sorted(parser.items("periods"), key=lambda item: parse_period(item[0])):
         filename, sheet = split_pair(value, f"[periods] {label}")
+        path = (data_root / filename).resolve()
+        if path in workbook_months:
+            raise ConfigError(
+                f"[periods] assigns {filename!r} to both {workbook_months[path]} and {label}. "
+                "Use a separate single-sheet workbook for each month."
+            )
+        workbook_months[path] = label
         periods[label] = PeriodSpec(filename, sheet)
     if not periods:
         raise ConfigError("[periods]: configure at least one workbook.")
@@ -474,7 +638,7 @@ def parse_config(
     return AppConfig(
         source_path=source_path,
         source_text=source_text,
-        data_root=config_path(parser.get("paths", "data_root"), base_dir or source_path.parent),
+        data_root=data_root,
         output_dir=config_path(parser.get("paths", "output_dir"), base_dir or source_path.parent),
         periods=periods,
         time_windows=windows,
@@ -561,10 +725,29 @@ def normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def skip_report_rows(df: pd.DataFrame, source: str) -> pd.DataFrame:
+    """Warn and skip one-cell rows and labeled totals before filtering route detail."""
+    present = df.apply(lambda col: col.astype("string").str.contains(r"\S", na=False))
+    populated = present.sum(axis=1)
+    routes = df["ROUTE_NAME"].astype("string").str.replace(r"\s+", "", regex=True).str.upper()
+    totals = routes.str.fullmatch(r"(?:SUB|GRAND)?TOTALS?:?", na=False)
+    single = populated.eq(1) & ~totals
+    for mask, reason in ((totals, "total or subtotal label"), (single, "only one populated cell")):
+        if mask.any():
+            rows = ", ".join(str(i + 2) for i in df.index[mask])
+            logging.warning(
+                "%s skipped Excel rows %s (%s). Remove report rows or complete missing detail "
+                "and rerun.",
+                source,
+                rows,
+                reason,
+            )
+    # Keep original indices for any later Excel row numbers. Blank rows are harmless.
+    return df.loc[populated.gt(1) & ~totals]
+
+
 def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
     """Load, clean, and filter every monthly workbook."""
-    # Cast converters to Any to bypass MyPy strictness on Mapping/Dict variance
-    converters: Any = {col: safe_float for col in REQUIRED_NUMERIC_COLS}
     data: dict[str, pd.DataFrame] = {}
 
     for period in config.ordered_periods:
@@ -574,7 +757,20 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
 
         # --- load ---------------------------------------------------------- #
         try:
-            df = pd.read_excel(path, sheet_name=spec.sheet, converters=converters)
+            with pd.ExcelFile(path) as book:
+                if len(book.sheet_names) != 1:
+                    raise ValueError(
+                        f"Found {len(book.sheet_names)} worksheets. Copy the combined monthly "
+                        "detail as values into a single-sheet .xlsx file. Leave out summaries "
+                        "and totals."
+                    )
+                sheet = book.sheet_names[0]
+                if spec.sheet != "*" and sheet != spec.sheet:
+                    raise ValueError(
+                        f"The only worksheet is {book.sheet_names[0]!r}. "
+                        "Update [periods] or rename the worksheet to match."
+                    )
+                df = pd.read_excel(book, sheet_name=0)
         except ValueError as exc:
             raise ValueError(
                 f"{period}: cannot read {spec.filename!r}, sheet {spec.sheet!r}: {exc}"
@@ -593,16 +789,62 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
         # --- cleansing ----------------------------------------------------- #
         # Rows with blank, zero or negative values are kept and flagged later
         # (see flag_entries), as ntd_monthly_trends_export.py does.
+        source = f"{period}: {spec.filename!r}, sheet {sheet!r}"
+        df = skip_report_rows(df, source)
         df = df.dropna(subset=["ROUTE_NAME"])
-        df = df[df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)].copy()
-        df["ROUTE_NAME"] = (
-            df["ROUTE_NAME"]
-            .astype(str)
-            .str.strip()
-            .str.upper()
-            .str.replace(" ", "", regex=False)
-            .apply(lambda x: re.sub(r"\.0$", "", x))
-        )
+        valid = df["SERVICE_PERIOD"].isin(SERVICE_PERIODS)
+        if not valid.all():
+            skipped = df.loc[~valid, "SERVICE_PERIOD"].fillna("<blank>")
+            sample = skipped.head(MAX_LOGGED_ENTRIES)
+            examples = ", ".join(f"{i + 2} ({value!r})" for i, value in zip(sample.index, sample))
+            logging.warning(
+                "%s skipped %d rows with unrecognized SERVICE_PERIOD. Excel rows include %s. "
+                "Use Weekday, Saturday or Sunday and rerun to include these rows.",
+                source,
+                len(skipped),
+                examples,
+            )
+        df = df[valid].copy()
+        if df.empty:
+            raise ValueError(f"{source} has no detail rows with a route and valid SERVICE_PERIOD.")
+        # Compare whole rows before conversion, including any schedule columns.
+        # Filtering keeps the original index, so row 0 is still Excel row 2.
+        repeated = df.duplicated(keep=False)
+        if repeated.any():
+            rows = ", ".join(str(i + 2) for i in df.index[repeated])
+            raise ValueError(
+                f"{source} has duplicate detail records in Excel rows {rows}. "
+                "Check for a repeated paste and keep one copy of each record."
+            )
+
+        df["ROUTE_NAME"] = df["ROUTE_NAME"].astype(str).map(normalize_route)
+        for col in REQUIRED_NUMERIC_COLS:
+            df[col] = df[col].map(safe_float).astype(float)
+
+        month = parse_period(period)
+        limit = calendar.monthrange(month.year, month.month)[1]
+        days = df.groupby("ROUTE_NAME")["DAYS"].sum(min_count=1)
+        # Compare at fixed precision so floating-point noise cannot move the cutoff.
+        overage = (days - limit).round(9)
+        minor = days[(overage > 0) & (overage <= SERVICE_DAY_TOLERANCE)]
+        if not minor.empty:
+            details = ", ".join(f"{route} ({total:g} days)" for route, total in minor.items())
+            logging.warning(
+                "%s: %s has %d calendar days. Check DAYS for routes %s. "
+                "Overage within %g day. Using reported DAYS unchanged.",
+                spec.filename,
+                period,
+                limit,
+                details,
+                SERVICE_DAY_TOLERANCE,
+            )
+        excessive = days[overage > SERVICE_DAY_TOLERANCE]
+        if not excessive.empty:
+            routes = ", ".join(f"{route} ({total:g} days)" for route, total in excessive.items())
+            raise ValueError(
+                f"{source} exceeds the {limit} calendar days in {period} for routes "
+                f"{routes}. Check DAYS for duplicate or overlapping schedules."
+            )
 
         data[period] = df
         logging.info("%d rows", len(df))
@@ -611,7 +853,7 @@ def read_excel_data(config: AppConfig) -> dict[str, pd.DataFrame]:
 
 
 # =============================================================================
-# DATA-QUALITY FLAGS (same rules as ntd_monthly_trends_export.py)
+# DATA-QUALITY FLAGS (shared ridership checks plus summary measures)
 # =============================================================================
 
 
@@ -690,11 +932,29 @@ def find_reporting_gaps(entries: pd.DataFrame) -> pd.DataFrame:
     return gaps.loc[gaps["gap"], ["route", "service_period", "period_dt"]]
 
 
+def summary_metric_flags(raw: pd.DataFrame) -> dict[tuple[str, datetime, str], list[str]]:
+    """Check individual schedules before sums can hide missing or invalid measures."""
+    flags: dict[tuple[str, datetime, str], list[str]] = {}
+    keys = ["ROUTE_NAME", "period_dt", "SERVICE_PERIOD"]
+    for col in ("MTH_REV_HOURS", "ASCH_TRIPS", "REV_MILES", "MTH_PASS_MILES"):
+        if col not in raw:  # Boardings-only callers of flag_entries omit these fields.
+            continue
+        values = pd.to_numeric(raw[col], errors="coerce")
+        invalid = ~values.map(math.isfinite) | values.lt(0)
+        if col != "MTH_PASS_MILES":
+            invalid |= values.eq(0)
+        affected = raw.loc[raw["DAYS"].gt(0) & invalid, keys].drop_duplicates()
+        for key in affected.itertuples(index=False, name=None):
+            flags.setdefault(key, []).append(f"invalid_{col.lower()}")
+    return flags
+
+
 def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
     """List the flagged route-month-service period entries, one row per flag.
 
     Rows are summed to entries with :func:`aggregate_entries` and checked with
-    :func:`entry_flags`. Months a route skipped between months it reported
+    :func:`entry_flags`. Each schedule also passes through :func:`summary_metric_flags`.
+    Months a route skipped between months it reported
     (:func:`find_reporting_gaps`) are added as ``missing_service_period`` with
     blank values. The columns are those of the outage_flags.csv written by
     ntd_monthly_trends_export.py; ``mth_board`` and ``days`` are the entry's sums.
@@ -702,7 +962,9 @@ def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
     """
     if all_data.empty:
         return pd.DataFrame(columns=FLAG_COLUMNS)
-    entries = aggregate_entries(all_data.assign(period_dt=all_data["period"].map(parse_period)))
+    raw = all_data.assign(period_dt=all_data["period"].map(parse_period))
+    entries = aggregate_entries(raw)
+    metric_flags = summary_metric_flags(raw)
     rows = [
         {
             "route": route,
@@ -721,6 +983,7 @@ def flag_entries(all_data: pd.DataFrame) -> pd.DataFrame:
             entries["missing_value_rows"],
         )
         for flag in entry_flags(board, days, missing_rows)
+        + metric_flags.get((route, period_dt, service_period), [])
     ]
     gaps = find_reporting_gaps(entries)
     rows += [
@@ -1102,7 +1365,7 @@ def summarize_service_days(
             # to whichever route happens to be listed first.
             counts = days.value_counts()
             modal = counts[counts == counts.max()].index
-            row[service_period] = int(modal.max()) if not days.empty else 0
+            row[service_period] = float(modal.max()) if not days.empty else 0
         row["Holidays"] = int((holiday_counts or {}).get(period, 0))
         rows.append(row)
     return pd.DataFrame(rows, columns=pd.Index(["period", *SERVICE_PERIODS, "Holidays"]))
@@ -1230,7 +1493,7 @@ def write_run_log(
     *,
     status: str = "complete",
 ) -> bool:
-    """Record the loaded external configuration and processing status.
+    """Record the effective configuration and processing status.
 
     If *service_days* is provided (see :func:`summarize_service_days`), a table
     of the number of weekdays, Saturdays, Sundays, and weekday holidays in
@@ -1244,6 +1507,9 @@ def write_run_log(
 
     source_file = resolve_source_file()
     source_display = str(source_file) if source_file else "<interactive>"
+    source_kind = "previous run log" if config.from_run_log else "config file"
+    if config.from_manual:
+        source_kind = "manual settings"
 
     lines: list[str] = [
         "=" * 72,
@@ -1255,7 +1521,7 @@ def write_run_log(
         f"Run status:       {status}",
         f"Config file:      {config.source_path}",
         f"Config base directory: {config.config_base_dir or config.source_path.parent}",
-        f"Configuration source: {'previous run log' if config.from_run_log else 'config file'}",
+        f"Configuration source: {source_kind}",
         f"Input directory:  {config.data_root}",
         f"Period order:     {', '.join(config.ordered_periods)}",
         "",
@@ -1296,7 +1562,7 @@ def write_run_log(
 
 
 def run_analysis(config: AppConfig) -> int:
-    """Execute the original reports using one validated external configuration."""
+    """Execute the original reports using one validated configuration."""
     check_input_files(config)
     if config.from_run_log:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -1313,7 +1579,12 @@ def run_analysis(config: AppConfig) -> int:
 
     # === STEP 1: READ EXCEL FILES ============================================
     logging.info("=== STEP 1: READ EXCEL FILES ===")
-    data_dict = read_excel_data(config)
+    try:
+        data_dict = read_excel_data(config)
+    except (KeyError, ValueError) as exc:
+        logging.error("No new reports written. %s", exc)
+        write_run_log(config, status=f"failed: {exc}")
+        return 1
 
     # === STEP 2: CLASSIFY & DERIVE ===========================================
     logging.info("\n=== STEP 2: CLASSIFY & DERIVE ===")
@@ -1336,9 +1607,8 @@ def run_analysis(config: AppConfig) -> int:
     if all_data.empty:
         raise ValueError("No rows remain after the original workbook filters.")
 
-    # Flag blank, zero and negative entries by the rules of
-    # ntd_monthly_trends_export.py. Flagged entries stay in the detailed outputs,
-    # named in DATA_FLAGS, and are left out of the summaries and trend flags.
+    # Keep flagged entries in the detailed outputs with DATA_FLAGS, and leave
+    # them out of the summaries and trend flags.
     outage_flags = flag_entries(all_data)
     outage_flags.to_csv(config.output_dir / FLAGS_FILENAME, index=False)
     log_flags(outage_flags)
@@ -1481,7 +1751,7 @@ def run_analysis(config: AppConfig) -> int:
     return 0
 
 
-def main(config_file: str | Path = CONFIG_PATH, *, validate_only: bool = False) -> int:
+def main(config_file: str | Path | None = None, *, validate_only: bool = False) -> int:
     """Load a config and run; return 0 on success, 1 on analysis error, 2 on config error."""
     try:
         config = load_config(config_file)
@@ -1506,7 +1776,7 @@ def main(config_file: str | Path = CONFIG_PATH, *, validate_only: bool = False) 
         # print, not logging: the result must show even when [logging] level hides INFO.
         print(  # noqa: T201
             f"Configuration valid: {len(config.periods)} months, "
-            f"{len(config.time_windows)} time windows. No workbook files were checked."
+            f"{len(config.time_windows)} time windows. No workbooks were opened."
         )
         return 0
     try:
@@ -1524,13 +1794,12 @@ def cli() -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=CONFIG_PATH,
-        help="INI-style .txt config or previous run log (default: CONFIG_PATH near the top)",
+        help="Override CONFIG_MODE with an INI-style .txt config or a previous run log",
     )
     parser.add_argument(
         "--validate-config",
         action="store_true",
-        help="Validate settings only; do not access workbooks or create output",
+        help="Check settings and discover manual inputs without opening workbooks or writing files",
     )
     args = parser.parse_args()
     return main(args.config, validate_only=args.validate_config)
@@ -1547,6 +1816,6 @@ if __name__ == "__main__":
     if launched_by_notebook():
         # Kernel arguments (including -f kernel-....json) do not belong to this script.
         # Calling main directly also avoids a SystemExit traceback in a notebook cell.
-        main(CONFIG_PATH)
+        main()
     else:
         raise SystemExit(cli())

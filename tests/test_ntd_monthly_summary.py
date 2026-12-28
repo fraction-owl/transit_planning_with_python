@@ -442,6 +442,93 @@ def test_log_flags_describes_missing_entries(caplog: pytest.LogCaptureFixture) -
     ) in caplog.text
 
 
+def test_duplicate_rows_report_original_excel_positions(
+    tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame
+) -> None:
+    rows = minimal_ntd_df.iloc[[0, 1, 2, 0]].copy()
+    rows["DAYS"] = 3  # The duplicate alone should stop the run, below the day limit.
+    rows.iloc[1] = None
+    rows.to_excel(tmp_path / "Jul-2024.xlsx", index=False)
+    with pytest.raises(ValueError, match=r"'Jul-2024.xlsx', sheet 'Sheet1'.*Excel rows 2, 5"):
+        mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+
+
+def test_service_days_use_configured_month_and_normalized_route(
+    tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame
+) -> None:
+    rows = minimal_ntd_df.iloc[:3].copy()
+    rows["ROUTE_NAME"] = ["R 7", "r7", "R7"]
+    rows["DAYS"] = [21, 4, 4]
+    for period in ("Feb-2024", "Feb-2025"):
+        rows.to_excel(tmp_path / f"{period}.xlsx", index=False)
+    leap = mod.read_excel_data(_with_periods(config, ["Feb-2024"], data_root=tmp_path))
+    assert leap["Feb-2024"]["DAYS"].sum() == 29
+    with pytest.raises(ValueError, match=r"28 calendar days in Feb-2025.*R7 \(29 days\)"):
+        mod.read_excel_data(_with_periods(config, ["Feb-2025"], data_root=tmp_path))
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_rejects_extra_sheet_even_when_configured_sheet_exists(
+    tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame, hidden: bool
+) -> None:
+    with pd.ExcelWriter(tmp_path / "Jul-2024.xlsx", engine="openpyxl") as writer:
+        minimal_ntd_df.to_excel(writer, sheet_name="Sheet1", index=False)
+        minimal_ntd_df.to_excel(writer, sheet_name="Other", index=False)
+        if hidden:
+            writer.sheets["Other"].sheet_state = "hidden"
+    with pytest.raises(ValueError, match=r"Jul-2024.xlsx.*2 worksheets.*single-sheet"):
+        mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+    with patch.object(mod, "DATA_ROOT", tmp_path), pytest.raises(ValueError, match="2 worksheets"):
+        mod.read_excel_data(mod.load_config())
+
+
+def test_only_sheet_must_match_config(
+    tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame
+) -> None:
+    minimal_ntd_df.to_excel(tmp_path / "Jul-2024.xlsx", sheet_name="Detail", index=False)
+    with pytest.raises(ValueError, match=r"Sheet1.*only worksheet is 'Detail'.*\[periods\]"):
+        mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+
+
+def test_warns_for_unrecognized_service_periods_and_rejects_empty_month(
+    tmp_path: Path,
+    config: mod.AppConfig,
+    minimal_ntd_df: pd.DataFrame,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = _with_periods(config, ["Jul-2024"], data_root=tmp_path)
+    path = tmp_path / "Jul-2024.xlsx"
+    rows = minimal_ntd_df.iloc[:3].copy()
+    rows["SERVICE_PERIOD"] = ["Weekday", "Special", None]
+    rows.to_excel(path, index=False)
+    with caplog.at_level(logging.WARNING):
+        data = mod.read_excel_data(config)
+    assert data["Jul-2024"]["SERVICE_PERIOD"].tolist() == ["Weekday"]
+    assert "Jul-2024.xlsx" in caplog.text
+    assert "skipped 2 rows" in caplog.text
+    assert "3 ('Special'), 4 (" in caplog.text
+    assert "Weekday, Saturday or Sunday" in caplog.text
+
+    rows.iloc[1:].to_excel(path, index=False)
+    with pytest.raises(ValueError, match="no detail rows"):
+        mod.read_excel_data(config)
+
+
+def test_single_sheet_keeps_distinct_schedules_and_weights_by_days(
+    tmp_path: Path, config: mod.AppConfig, minimal_ntd_df: pd.DataFrame
+) -> None:
+    rows = minimal_ntd_df.iloc[[0, 0, 0]].copy()
+    rows["SCHEDULE_NAME"] = ["First", "Second", "Third"]
+    rows["DAYS"] = [5, 5, 10]
+    rows["MTH_BOARD"] = [50, 50, 300]
+    rows.to_excel(tmp_path / "Jul-2024.xlsx", sheet_name="Sheet1", index=False)
+    data = mod.read_excel_data(_with_periods(config, ["Jul-2024"], data_root=tmp_path))
+    assert len(data["Jul-2024"]) == 3
+    detail = mod.calculate_derived_columns(data["Jul-2024"].assign(service_type="local"))
+    summary = mod.route_level_summary(detail)
+    assert summary["DAILY_AVG"].iloc[0] == pytest.approx(400 / 20)
+
+
 def test_read_excel_data_keeps_blank_and_zero_boardings(
     tmp_path: Path, config: mod.AppConfig
 ) -> None:
@@ -660,7 +747,7 @@ def test_route_level_summary_keeps_garage_column_when_present(
         garage=["north"] * 3 + ["unknown"] * 3,
     )
     result = mod.route_level_summary(df)
-    assert dict(zip(result["ROUTE_NAME"], result["garage"], strict=True)) == {
+    assert result.set_index("ROUTE_NAME")["garage"].to_dict() == {
         "101": "north",
         "202": "unknown",
     }
@@ -1276,7 +1363,7 @@ def restore_root_log_level() -> Iterator[None]:
     root.setLevel(level)
 
 
-def _write_workbook(path: Path, boards_per_day: float) -> None:
+def _write_workbook(path: Path, boards_per_day: float, *, weekdays: int = 22) -> None:
     rows = [
         {
             "Route Name": route,
@@ -1289,7 +1376,7 @@ def _write_workbook(path: Path, boards_per_day: float) -> None:
             "REV_MILES": 400.0,
         }
         for route in (101, 202)
-        for service_period, days in (("Weekday", 22), ("Saturday", 4), ("Sunday", 5))
+        for service_period, days in (("Weekday", weekdays), ("Saturday", 4), ("Sunday", 5))
     ]
     pd.DataFrame(rows).to_excel(path, sheet_name="Sheet1", index=False)
 
@@ -1360,7 +1447,7 @@ def test_main_writes_all_outputs(tmp_path: Path, restore_root_log_level: None) -
         assert (out / name).exists(), name
     assert not list(out.rglob("*.png"))
     weekday = pd.read_excel(out / "RouteLevelSummary_Weekday.xlsx", dtype={"ROUTE_NAME": str})
-    assert dict(zip(weekday["ROUTE_NAME"], weekday["garage"], strict=True)) == {
+    assert weekday.set_index("ROUTE_NAME")["garage"].to_dict() == {
         "101": "north",
         "202": "unknown",
     }
@@ -1376,7 +1463,7 @@ def test_main_flags_a_route_missing_between_reported_months(
 ) -> None:
     config_path = _write_project(tmp_path)
     workbooks = tmp_path / "workbooks"
-    _write_workbook(workbooks / "sep.xlsx", 95.0)
+    _write_workbook(workbooks / "sep.xlsx", 95.0, weekdays=21)
     text = config_path.read_text(encoding="utf-8")
     config_path.write_text(
         text.replace(
@@ -1498,6 +1585,81 @@ def test_main_replays_run_log_into_new_folder(tmp_path: Path, restore_root_log_l
     assert _run_log_text(out) == original_log
 
 
+@pytest.mark.parametrize("sheet", ["Sheet1", "Other"])
+def test_rejects_workbook_assigned_to_two_months(tmp_path: Path, sheet: str) -> None:
+    path = _write_project(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("aug.xlsx | Sheet1", f"./jul.xlsx | {sheet}"), encoding="utf-8")
+    with pytest.raises(mod.ConfigError, match=r"jul.xlsx.*Jul-2024 and Aug-2024.*separate"):
+        mod.load_config(path)
+    assert mod.main(path, validate_only=True) == 2
+    assert not (tmp_path / "out").exists()
+
+
+def test_bad_schedule_measures_flag_whole_entry_once(minimal_ntd_df: pd.DataFrame) -> None:
+    rows = minimal_ntd_df.iloc[[0, 0, 0, 1]].copy()
+    rows["DAYS"] = [5, 5, 10, 4]
+    rows["MTH_REV_HOURS"] = [0, -1, 40, 10]
+    rows["ASCH_TRIPS"] = [3, 0, 3, 3]
+    rows["REV_MILES"] = [float("inf"), 2, 2, 2]
+    rows["MTH_PASS_MILES"] = [None, 10, 10, 0]
+    flags = mod.flag_entries(rows)
+    assert len(flags) == 4
+    assert set(flags["flag"]) == {
+        "invalid_mth_rev_hours",
+        "invalid_asch_trips",
+        "invalid_rev_miles",
+        "invalid_mth_pass_miles",
+    }
+    assert set(flags["days"]) == {20}
+    marked = mod.mark_flagged_rows(rows, flags)
+    assert marked[mod.DATA_FLAGS_COLUMN].ne("").tolist() == [True, True, True, False]
+
+
+def test_main_reports_invalid_measures_and_excludes_them_from_summaries(
+    tmp_path: Path, restore_root_log_level: None
+) -> None:
+    config_path = _write_project(tmp_path)
+    path = tmp_path / "workbooks" / "aug.xlsx"
+    rows = pd.read_excel(path, dtype=object)
+    rows.loc[0, "MTH_REV_HOURS"] = "unknown"
+    rows.loc[1, "MTH_PASS_MILES"] = -1
+    rows.loc[2, "REV_MILES"] = 0
+    rows.loc[3, "ASCH_TRIPS"] = None
+    rows.to_excel(path, index=False)
+    assert mod.main(config_path) == 0
+    out = tmp_path / "out"
+    flags = pd.read_csv(out / mod.FLAGS_FILENAME, dtype={"route": str})
+    assert _flag_set(flags) == {
+        ("101", "Aug-2024", "Weekday", "invalid_mth_rev_hours"),
+        ("101", "Aug-2024", "Saturday", "invalid_mth_pass_miles"),
+        ("101", "Aug-2024", "Sunday", "invalid_rev_miles"),
+        ("202", "Aug-2024", "Weekday", "invalid_asch_trips"),
+    }
+    detail = pd.read_csv(out / "DetailedAllPeriods_for_plotting.csv")
+    assert detail[mod.DATA_FLAGS_COLUMN].notna().sum() == 4
+    weekday = pd.read_excel(out / "RouteLevelSummary_Weekday.xlsx")
+    assert weekday["DAYS"].tolist() == [22, 22]
+
+
+def test_main_stops_before_reports_on_repeated_paste(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, restore_root_log_level: None
+) -> None:
+    config_path = _write_project(tmp_path)
+    path = tmp_path / "workbooks" / "aug.xlsx"
+    rows = pd.read_excel(path)
+    weekdays = rows[rows["Service Period"] == "Weekday"]
+    pd.concat([rows, weekdays]).to_excel(path, index=False)
+
+    assert mod.main(config_path) == 1
+    assert "No new reports written" in caplog.text
+    assert "Excel rows 2, 5, 8, 9" in caplog.text
+    out = tmp_path / "out"
+    assert "failed: Aug-2024" in _run_log_text(out)
+    assert not list(out.glob("*.xlsx"))
+    assert not list(out.glob("*.csv"))
+
+
 def test_main_missing_workbook_fails_before_creating_output(
     tmp_path: Path, restore_root_log_level: None
 ) -> None:
@@ -1536,3 +1698,132 @@ def test_cli_validate_config_only(
 def test_launched_by_notebook(argv0: str, expected: bool) -> None:
     with patch.object(mod.sys, "argv", [argv0, "-f", "kernel.json"]):
         assert mod.launched_by_notebook() is expected
+
+
+def test_manual_default_discovers_workbooks_and_replays_fixed_months(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_root_log_level: None,
+    minimal_ntd_df: pd.DataFrame,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    root = Path("monthly")
+    root.mkdir()
+    minimal_ntd_df.drop(columns=["period"]).to_excel(
+        root / "NTD_JULY_2030.xlsx", sheet_name="Boarding detail", index=False
+    )
+    _write_workbook(root / "2030-Aug.xlsx", 90)
+    monkeypatch.setattr(mod, "DATA_ROOT", root)
+    monkeypatch.setattr(mod, "OUTPUT_DIR", Path("out"))
+    monkeypatch.setattr(mod.sys, "argv", ["ntd_monthly_summary.py"])
+    assert mod.cli() == 0
+    out = tmp_path / "out"
+    assert "Configuration source: manual settings" in _run_log_text(out)
+    assert (out / "RouteLevelSummary_Combined.xlsx").is_file()
+    moved = tmp_path / "archived.txt"
+    shutil.copy(out / "ntd_monthly_summary_runlog.txt", moved)
+    _write_workbook(root / "Sep 2030.xlsx", 80, weekdays=21)
+    monkeypatch.chdir(out)
+    monkeypatch.setattr(mod, "CONFIG_MODE", "RUN_LOG")
+    monkeypatch.setattr(mod, "CONFIG_PATH", moved)
+    assert mod.load_config().ordered_periods == ["Jul-2030", "Aug-2030"]
+    assert mod.main() == 0
+    (rerun,) = tmp_path.glob("out_rerun_*")
+    name = "DetailedAllPeriods_for_plotting.csv"
+    pd.testing.assert_frame_equal(pd.read_csv(out / name), pd.read_csv(rerun / name))
+
+
+def test_manual_settings_match_file_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_root_log_level: None
+) -> None:
+    path = _write_project(tmp_path)
+    root = tmp_path / "workbooks"
+    for month in ("jul", "aug"):
+        (root / f"{month}.xlsx").rename(root / f"{month} 2024.xlsx")
+    path.write_text(path.read_text().replace(".xlsx |", " 2024.xlsx |"), encoding="utf-8")
+    monkeypatch.setattr(mod, "CONFIG_PATH", path)
+    monkeypatch.setattr(mod, "CONFIG_MODE", "FILE")
+    assert mod.main() == 0
+    monkeypatch.setattr(mod, "CONFIG_MODE", "MANUAL")
+    monkeypatch.setattr(mod, "DATA_ROOT", root)
+    monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "manual")
+    monkeypatch.setattr(mod, "TIME_WINDOWS", {"FY25": "2024-07-01 | 2025-06-30"})
+    monkeypatch.setattr(mod, "HOLIDAYS", ["2024-07-04"])
+    monkeypatch.setattr(mod, "SERVICE_TYPES", {"local": "101, 202"})
+    monkeypatch.setattr(mod, "CORRIDORS", {"main_street": "101"})
+    monkeypatch.setattr(mod, "GARAGE_ASSIGNMENTS", {"north": "101"})
+    assert mod.main() == 0
+    for name in ["RouteLevelSummary_Weekday.xlsx", "FY25/AggByServiceType_FY25.xlsx"]:
+        pd.testing.assert_frame_equal(
+            pd.read_excel(tmp_path / "manual" / name), pd.read_excel(tmp_path / "out" / name)
+        )
+    monkeypatch.setattr(mod, "MIN_COVERAGE", 2)
+    with pytest.raises(mod.ConfigError, match="coverage"):
+        mod.load_config()
+
+
+def test_discovery_checks_months_and_skips_unrelated_files(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    for filename in [
+        "2030_MARCH.XLSX",
+        "Jan-2030.xlsx",
+        "~$Jan-2030.xlsx",
+        "Jan 2031.xls",
+        "Jan Feb 2030.xlsx",
+        "Jan 2030 2031.xlsx",
+        "notes.xlsx",
+        "Jan-2029.xlsx",
+    ]:
+        (tmp_path / filename).touch()
+    assert mod.discover_periods(tmp_path, "Jan-2030", "Mar-2030") == {
+        "Jan-2030": "Jan-2030.xlsx | *",
+        "Mar-2030": "2030_MARCH.XLSX | *",
+    }
+    assert "Jan Feb 2030.xlsx" in caplog.text
+    assert "No workbook found for Feb-2030" in caplog.text
+    assert "Jan 2030 2031.xlsx" in caplog.text
+    assert "notes.xlsx" in caplog.text
+    assert "~$" not in caplog.text
+    with pytest.raises(mod.ConfigError, match="START_MONTH"):
+        mod.discover_periods(tmp_path, "Jul-2030", "Jun-2030")
+    with pytest.raises(mod.ConfigError, match="No monthly"):
+        mod.discover_periods(tmp_path, "Jul-2030", "")
+
+
+def test_manual_validate_only_detects_duplicates_without_opening_excel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    restore_root_log_level: None,
+) -> None:
+    monkeypatch.setattr(mod, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(mod.sys, "argv", ["ntd_monthly_summary.py", "--validate-config"])
+    (tmp_path / "Jan 2030.xlsx").touch()
+    assert mod.cli() == 0
+    (tmp_path / "Revised January 2030.xlsx").touch()
+    assert mod.cli() == 2
+    assert "Multiple workbooks for Jan-2030" in caplog.text
+    assert "Revised January 2030.xlsx" in caplog.text
+    assert not (tmp_path / "out").exists()
+
+
+def test_explicit_config_overrides_mode_and_wrong_sources_fail(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config: mod.AppConfig,
+) -> None:
+    monkeypatch.setattr(mod, "CONFIG_MODE", "RUN_LOG")
+    monkeypatch.setattr(mod, "CONFIG_PATH", EXAMPLE_CONFIG)
+    with pytest.raises(mod.ConfigError, match="RUN_LOG"):
+        mod.load_config()
+    assert mod.load_config(EXAMPLE_CONFIG) == config
+    assert mod.write_run_log(replace(config, output_dir=tmp_path))
+    monkeypatch.setattr(mod, "CONFIG_MODE", "FILE")
+    monkeypatch.setattr(mod, "CONFIG_PATH", tmp_path / "ntd_monthly_summary_runlog.txt")
+    with pytest.raises(mod.ConfigError, match="FILE"):
+        mod.load_config()
+    monkeypatch.setattr(mod, "CONFIG_MODE", "TYPO")
+    with pytest.raises(mod.ConfigError, match="CONFIG_MODE"):
+        mod.load_config()
