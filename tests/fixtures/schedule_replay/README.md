@@ -33,14 +33,18 @@ run again. This tests a slower alignment without changing the timetable.
 Copy the two planning CSVs into a folder with TIDES trips_performed.csv
 and stop_visits.csv. Keep the column headings. Supply local ISO timestamps
 with dates, including the correct following calendar date after midnight.
-Match visits by service_date and trip_id_performed. Check scheduled trip IDs
+Visits match by service_date and trip_id_performed. The script reads dates
+as YYYY-MM-DD, YYYYMMDD or M/D/YYYY across the input files. For example,
+1/5/2026 and 2026-01-05 refer to the same day. Check scheduled trip IDs
 against the active GTFS release before mapping them to planning slots.
 
 In sources.csv, a slot identifies a comparable scheduled trip. Map its route
 and scheduled ID for each inclusive service-date range. Use additional rows
 for changes of signup and disjoint seasonal windows. Source sequences must
 mean the same thing across the selected dates. Separate the runs if they
-change. A performed trip can map to only one slot.
+change. A performed trip can map to only one slot. The script rejects a
+performed ID shared on the same date by a mapped trip and a trip outside
+the mapping, since either could own the stop visits.
 
 In plans.csv, repeat every slot in every option, in the same period. Use a
 unique slot name across periods. Each row is a segment in travel order.
@@ -57,6 +61,11 @@ unique slot name across periods. Each row is a segment in travel order.
 | adjust_min | Signed change to observed travel time for a revised leg, applied only in the model. |
 | assumed_min | Fixed duration for a new leg. Leave both sequences, end_event and adjust_min blank. |
 | next_slot | Optional column. When present, repeat the following trip ID on every segment. Blank ends the chain. |
+
+Within each option and slot, historical intervals must follow travel order
+without overlapping. Intervals 1–2 and 2–3 can share an endpoint. Using
+1–2 followed by 1–3 would count the first interval twice, even if an
+assumed leg separates the two rows.
 
 Omit the next_slot column for automatic pairing. The script reuses the most
 recent eligible arrival at the same terminal. For fixed pairings it checks the
@@ -116,6 +125,12 @@ malformed or incompatible timestamps and nonpositive durations provide no
 sample. Duplicate visit sequences invalidate the affected interval endpoints.
 The script never substitutes scheduled timestamps for actuals.
 
+When the optional `schedule_relationship` column marks a trip `Canceled`
+or `Cancelled`, that day still counts toward mapped coverage. Neither the
+trip nor its visits supply runtime samples. A `Skipped` or canceled stop
+visit invalidates only intervals that use that visit as an endpoint.
+Other valid intervals and the independent whole-trip runtime remain usable.
+
 Replay requires every referenced historical interval in the same trip on
 the same day, across all alternatives for that slot. It never combines
 partial days. When a slot has no complete profiles, the script still writes
@@ -133,7 +148,7 @@ us which days actually had scheduled service.
 For coverage against scheduled trips, pass `--expected-days dates.csv` (or
 set `EXPECTED_DAYS`). Supply one `slot,service_date` row per expected
 slot-day using the active GTFS calendar and exceptions, including dates
-with no observations. Use ISO dates and the same analysis windows as
+with no observations. Use the same analysis windows as
 sources.csv. The file must cover every slot and every mapped day. Duplicate
 and out-of-window entries are rejected. This changes coverage only.
 

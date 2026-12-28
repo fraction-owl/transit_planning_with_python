@@ -290,3 +290,104 @@ def test_no_cross_slot_visit_reuse(tmp_path: Path) -> None:
         stream.write("2026-01-05,r2,X,001,,\n")
     with pytest.raises(ValueError, match="Nonunique TIDES"):
         evaluate_folder(folder)
+
+
+def test_mixed_service_dates_join_and_count_once(tmp_path: Path) -> None:
+    """Match equivalent dates across both TIDES tables and the optional schedule ledger."""
+    folder = tmp_path / "inputs"
+    shutil.copytree(SAMPLE, folder)
+    sources = folder / "sources.csv"
+    sources.write_text(sources.read_text().replace("2026-01-06,2026-01-31", "1/6/2026,20260131"))
+    trips = folder / "trips_performed.csv"
+    trips.write_text(
+        trips.read_text()
+        .replace("2026-01-06,", "1/6/2026,")
+        .replace("2026-01-08,r5", "20260108,r5")
+    )
+    visits = folder / "stop_visits.csv"
+    visits.write_text(visits.read_text().replace("2026-01-05,", "1/5/2026,"))
+    reference = evaluate_folder(SAMPLE)
+    actual = evaluate_folder(folder)
+    for sheet in ("Coverage", "By period", "By trip", "By segment"):
+        assert actual[sheet] == reference[sheet]
+    ledger = tmp_path / "expected.csv"
+    ledger.write_text(
+        "slot,service_date\n"
+        + "".join(f"out,2026-01-{i:02d}\n" for i in range(5, 10))
+        + "back,20260105\nback,1/6/2026\n"
+    )
+    data = evaluate_folder(folder, "--expected-days", str(ledger))
+    assert data["By period"] == reference["By period"]
+    assert sum(r["duplicate_days"] for r in data["Coverage"]) == 1
+    ledger.write_text(ledger.read_text() + "back,2026-01-05\n")
+    with pytest.raises(ValueError, match="Duplicate or unmapped"):
+        evaluate_folder(folder, "--expected-days", str(ledger))
+    visits.write_text(visits.read_text().replace("1/5/2026,", "1/32/2026,"))
+    with pytest.raises(ValueError, match="Invalid service date.*1/32/2026"):
+        evaluate_folder(folder)
+
+
+@pytest.mark.parametrize("insert_assumption", [False, True])
+def test_overlapping_source_intervals(tmp_path: Path, insert_assumption: bool) -> None:
+    """An assumed leg cannot reset the historical sequence within an option."""
+    path = tmp_path / "plans.csv"
+    rows = (SAMPLE / "plans.csv").read_text().splitlines()
+    rows[2] = rows[2].replace("10,2,3,arrival", "10,1,3,arrival")
+    if insert_assumption:
+        rows[2] = rows[2].replace("out,2,360,B,C", "out,3,360,D,C")
+        rows.insert(2, "current,AM,out,2,360,B,D,3,,,,,4,1")
+    path.write_text("\n".join(rows) + "\n")
+    with pytest.raises(ValueError, match="Overlapping.*current.*out"):
+        replay.read_plans(path, "current")
+
+
+@pytest.mark.parametrize(
+    "table, status, sequence, observed_trips, segment_counts",
+    [
+        ("trips_performed", "Canceled", "", 2, [2, 1]),
+        ("trips_performed", " CANCELLED ", "", 2, [2, 1]),
+        ("stop_visits", "Skipped", "2,", 3, [2, 1]),
+        ("stop_visits", "Skipped", "3,", 3, [3, 1]),
+        ("stop_visits", "cancelled", "2,", 3, [2, 1]),
+    ],
+)
+def test_excluded_actuals_do_not_supply_profiles(
+    tmp_path: Path,
+    table: str,
+    status: str,
+    sequence: str,
+    observed_trips: int,
+    segment_counts: list[int],
+) -> None:
+    """Ignore stale timestamps but retain the mapped day and independent observations."""
+    folder = tmp_path / "inputs"
+    shutil.copytree(SAMPLE, folder)
+    path = folder / f"{table}.csv"
+    header, *rows = path.read_text().splitlines()
+    prefix = "2026-01-06,r1," + sequence
+    path.write_text(
+        header
+        + ",schedule_relationship\n"
+        + "".join(
+            row + "," + (status if row.startswith(prefix) else "Scheduled") + "\n" for row in rows
+        )
+    )
+    data = evaluate_folder(folder)
+    out = next(r for r in data["Coverage"] if r["slot"] == "out")
+    assert (out["days"], out["observed_trips"], out["profiles"]) == (5, observed_trips, 1)
+    assert [r["observed_n"] for r in data["By segment"][:2]] == segment_counts
+    assert data["By trip"][0]["modeled_median_min"] == 20
+    assert data["By trip"][1]["start_otp"] == 1
+
+
+@pytest.mark.parametrize("unmapped_first", [False, True])
+def test_unmapped_trip_cannot_share_performed_key(tmp_path: Path, unmapped_first: bool) -> None:
+    """Validate a linked key against the whole trip table regardless of row order."""
+    folder = tmp_path / "inputs"
+    shutil.copytree(SAMPLE, folder)
+    path = folder / "trips_performed.csv"
+    rows = path.read_text().splitlines()
+    rows.insert(1 if unmapped_first else len(rows), "1/5/2026,r1,OTHER,999,,")
+    path.write_text("\n".join(rows) + "\n")
+    with pytest.raises(ValueError, match="Nonunique TIDES.*r1"):
+        evaluate_folder(folder)

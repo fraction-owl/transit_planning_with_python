@@ -7,7 +7,8 @@ Estimates assume independent successive trips and fixed times for new legs.
 
 Inputs
 ------
-- trips_performed.csv and stop_visits.csv with local ISO timestamps.
+- trips_performed.csv and stop_visits.csv with local ISO timestamps. Explicit
+  cancellations and skipped visits cannot supply runtime observations.
 - sources.csv mapping dated scheduled trip IDs to stable slots.
 - Optional --expected-days CSV with one slot and service_date per scheduled day.
 - plans.csv with one row per option, slot and segment. See the worked example
@@ -34,6 +35,7 @@ import math
 import sys
 from collections import Counter, defaultdict
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator, List, NamedTuple, Optional, Sequence
 
@@ -151,6 +153,14 @@ def read_plans(path: Path, baseline: str) -> dict[tuple[str, str], list[Trip]]:
         legs = [parse_leg(row) for row in rows]
         if any(a.destination != b.origin for a, b in zip(legs, legs[1:])):
             raise ValueError(f"Disconnected segments for {slot}")
+        # Assumed legs do not consume any part of the historical trip.
+        sources = [leg.source for leg in legs if leg.source is not None]
+        for left, right in zip(sources, sources[1:]):
+            if int(left[1]) > int(right[0]):
+                raise ValueError(
+                    f"Overlapping or reversed source intervals for {option}/{period}/{slot}: "
+                    f"{left[0]}-{left[1]} followed by {right[0]}-{right[1]}"
+                )
         links = {row.get("next_slot") for row in rows}
         if len(links) != 1:
             raise ValueError(f"Use the same next_slot for every segment of {slot}")
@@ -177,6 +187,21 @@ class Evidence(NamedTuple):
     segments: dict[tuple[str, str, str], list[int]]
     profiles: list[dict]
     days: int
+
+
+@lru_cache(maxsize=4096)
+def service_date(value: str) -> date:
+    """Use a common calendar key for ISO, GTFS and US service dates."""
+    try:
+        if "/" in value:
+            return datetime.strptime(value, "%m/%d/%Y").date()
+        if len(value) == 8 and value.isdigit():
+            return datetime.strptime(value, "%Y%m%d").date()
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid service date {value!r}. Use YYYY-MM-DD, YYYYMMDD or M/D/YYYY."
+        ) from exc
 
 
 def timestamp(value: str) -> datetime | None:
@@ -208,7 +233,7 @@ def read_history(
         if not all(row.values()) or row["slot"] not in slots:
             raise ValueError("Check sources.csv for blanks or unknown slots")
         key = (row["route_id"], row["trip_id_scheduled"])
-        start, end = date.fromisoformat(row["start_date"]), date.fromisoformat(row["end_date"])
+        start, end = service_date(row["start_date"]), service_date(row["end_date"])
         if start > end or any(start <= b and a <= end for a, b, _ in mappings[key]):
             raise ValueError(f"Overlapping or reversed mapping for {key}")
         mappings[key].append((start, end, row["slot"]))
@@ -220,40 +245,49 @@ def read_history(
         raise ValueError(
             f"Missing sources.csv mapping for {sorted(slots.difference(slot_windows))}"
         )
-    matches: dict[tuple[str, str], list[tuple[str, int | None]]] = defaultdict(list)
-    owners: dict[tuple[str, str], str] = {}
+    matches: dict[tuple[str, date], list[tuple[str, int | None]]] = defaultdict(list)
+    owners: dict[tuple[date, str], str | None] = {}
     columns = "service_date trip_id_performed route_id trip_id_scheduled"
     for row in records(
-        folder / "trips_performed.csv", columns, "actual_trip_start actual_trip_end"
+        folder / "trips_performed.csv",
+        columns,
+        "actual_trip_start actual_trip_end schedule_relationship",
     ):
-        for start, end, slot in mappings.get((row["route_id"], row["trip_id_scheduled"]), []):
-            day = row["service_date"]
-            if start <= date.fromisoformat(day) <= end:
-                duration = elapsed(
-                    timestamp(row.get("actual_trip_start", "")),
-                    timestamp(row.get("actual_trip_end", "")),
-                )
-                performed = row["trip_id_performed"]
-                if performed and owners.setdefault((day, performed), slot) != slot:
-                    raise ValueError("Nonunique TIDES performed key")
-                matches[slot, day].append((performed, duration))
+        day = service_date(row["service_date"])
+        performed = row["trip_id_performed"]
+        windows = mappings.get((row["route_id"], row["trip_id_scheduled"]), [])
+        mapped = next((name for start, end, name in windows if start <= day <= end), None)
+        # Visits carry no route key. An unmapped trip can still claim the same visits.
+        if performed and owners.setdefault((day, performed), mapped) != mapped:
+            raise ValueError(f"Nonunique TIDES performed key on {day}: {performed!r}")
+        if mapped is None:
+            continue
+        if row.get("schedule_relationship", "").casefold() in ("canceled", "cancelled"):
+            # Keep the day in coverage without linking any stale visits or actuals.
+            matches[mapped, day].append(("", None))
+            continue
+        duration = elapsed(
+            timestamp(row.get("actual_trip_start", "")),
+            timestamp(row.get("actual_trip_end", "")),
+        )
+        matches[mapped, day].append((performed, duration))
     # A mapping window may contain weekends, holidays and days with no scheduled service.
     # Count only represented days unless the analyst supplies an explicit schedule.
     denominator = Counter(slot for slot, _ in matches)
     if expected is not None:
-        ledger: set[tuple[str, str]] = set()
+        ledger: set[tuple[str, date]] = set()
         for row in records(expected, "slot service_date"):
-            slot, day = row["slot"], date.fromisoformat(row["service_date"])
-            key_day = (slot, day.isoformat())
+            slot, day = row["slot"], service_date(row["service_date"])
+            key_day = (slot, day)
             if key_day in ledger or not any(a <= day <= b for a, b in slot_windows.get(slot, [])):
                 raise ValueError(f"Duplicate or unmapped expected slot-day {key_day}")
             ledger.add(key_day)
         if {slot for slot, _ in ledger} != slots or not ledger.issuperset(matches):
             raise ValueError("Expected days must cover all slots and all mapped observations")
         denominator = Counter(slot for slot, _ in ledger)
-    linked: dict[tuple[str, str], Observation] = {}
+    linked: dict[tuple[date, str], Observation] = {}
     duplicates: Counter[str] = Counter()
-    history: dict[str, dict[str, Observation]] = defaultdict(dict)
+    history: dict[str, dict[date, Observation]] = defaultdict(dict)
     for (slot, day), rows in matches.items():
         if len(rows) != 1:
             duplicates[slot] += 1
@@ -267,14 +301,17 @@ def read_history(
         "service_date trip_id_performed trip_stop_sequence "
         "actual_departure_time actual_arrival_time"
     )
-    for row in records(folder / "stop_visits.csv", columns):
-        sample = linked.get((row["service_date"], row["trip_id_performed"]))
+    for row in records(folder / "stop_visits.csv", columns, "schedule_relationship"):
+        sample = linked.get((service_date(row["service_date"]), row["trip_id_performed"]))
         if sample is None:
             continue
+        status = row.get("schedule_relationship", "").casefold()
         for event in ("arrival", "departure"):
             visit_key = (row["trip_stop_sequence"], event)
-            stamp = timestamp(row[f"actual_{event}_time"])
-            sample.visits[visit_key] = None if visit_key in sample.visits else stamp
+            if visit_key in sample.visits or status in ("skipped", "canceled", "cancelled"):
+                sample.visits[visit_key] = None
+            else:
+                sample.visits[visit_key] = timestamp(row[f"actual_{event}_time"])
     return history, duplicates, denominator
 
 
