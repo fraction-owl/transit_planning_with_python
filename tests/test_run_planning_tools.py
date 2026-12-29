@@ -239,6 +239,36 @@ def test_route_stops_never_selects_excluded_routes(tmp_path: Path) -> None:
     assert exporter.identify_target_route_ids(routes, names)[0] == {"B", "C"}
 
 
+def test_route_stop_inventory_uses_profile_and_exclusions(tmp_path: Path) -> None:
+    runner.templates(tmp_path)
+    feed = tiny_feed(tmp_path)
+    with (feed / "stop_times.txt").open("a") as times:
+        times.write("t4,s1,1,09:00:00,09:00:00\n")
+    (tmp_path / "non_revenue_routes.txt").write_text("R4\n")
+    edit(tmp_path, "input_paths", "gtfs_current", "feed")
+    edit(tmp_path, "agency_settings", "stop_key", "stop_id")
+    edit(tmp_path, "run_settings", "route_stop_inventory", "all")
+    assert runner.main(run_args(tmp_path, "--only", "route_stops")) == 0
+    path = next((tmp_path / "runs").rglob("stop_inventory.csv"))
+    with path.open(newline="", encoding="utf-8") as inventory:
+        assert list(csv.reader(inventory)) == [
+            ["stop_id", "stop_name", "Routes and directions", "X (longitude)", "Y (latitude)"],
+            ["s1", "One", "10", "", ""],
+        ]
+
+
+def test_route_stop_inventory_legacy_and_invalid_settings(tmp_path: Path) -> None:
+    config(tmp_path)
+    path = tmp_path / "run_settings.txt"
+    path.write_text(re.sub(r"(?m)^route_stop_inventory = .*\n", "", path.read_text()))
+    cfg = runner.settings_from(tmp_path)
+    assert cfg["route_stop_inventory"] == "off"
+    cfg["route_stop_inventory"] = "invalid"
+    problems = runner.setting_problems(cfg)
+    assert set(problems) == {"route_stop_inventory"}
+    assert "route_stop_inventory" in runner.JOBS["route_stops"].needs.split()
+
+
 def test_python_paths_keep_symlinks(tmp_path: Path) -> None:
     settings = tmp_path / "settings"
     runner.templates(settings)
