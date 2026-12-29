@@ -353,6 +353,11 @@ INCOME_LIMITS = (
     150000,
     200000,
 )
+TITLE_VI_THRESHOLDS = {
+    "major_service_change_pct": ("Major service change", "%"),
+    "disparate_impact_pct_points": ("Disparate impact", " percentage points"),
+    "disproportionate_burden_pct_points": ("Disproportionate burden", " percentage points"),
+}
 # Blank thresholds mean no agency rule. Keep suggested values in comments only.
 OPTIONAL_PROFILE_SETTINGS = {
     "agency_settings": {
@@ -361,6 +366,7 @@ OPTIONAL_PROFILE_SETTINGS = {
         "low_income_cutoff": "",
         "title_vi_service_area": "",
         "title_vi_geography": "block_group",
+        **dict.fromkeys(TITLE_VI_THRESHOLDS, ""),
     },
     "service_standards": {
         "min_daily_trips": "",
@@ -380,6 +386,11 @@ OPTIONAL_PROFILE_GUIDE = {
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg
 # title_vi_geography = block_group
+# Optional Title VI review thresholds. Blank or omitted disables each rule.
+# Enter percent change for service and percentage points for equity gaps.
+# major_service_change_pct =
+# disparate_impact_pct_points =
+# disproportionate_burden_pct_points =
 """,
     "service_standards": """# Optional examples for the pre-service review. Set only adopted rules.
 # Minimum passenger trips per stop on the selected weekday. Blank disables the check.
@@ -498,6 +509,18 @@ def current_feed(path: Path) -> Path:
     return candidates[0].resolve()
 
 
+def title_vi_threshold_met(cfg: Mapping[str, str], key: str, value: float) -> bool | None:
+    """Test one signed percent change or adverse gap. None means the rule is disabled."""
+    if key not in TITLE_VI_THRESHOLDS:
+        raise ValueError(f"Unknown Title VI threshold: {key}")
+    if not cfg.get(key):
+        return None
+    if not math.isfinite(value):
+        raise ValueError(f"Expected a finite measurement for {key}.")
+    change = abs(value) if key == "major_service_change_pct" else value
+    return change >= float(cfg[key])
+
+
 def read_settings(
     folder: Path, sections: Sequence[str], *, allow_partial: bool = False
 ) -> dict[str, str]:
@@ -526,6 +549,15 @@ def read_settings(
         elif missing:
             raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
     if "agency_settings" in sections:
+        for key in TITLE_VI_THRESHOLDS:
+            if not cfg[key]:
+                continue
+            try:
+                threshold = float(cfg[key])
+            except ValueError:
+                threshold = math.nan
+            if not math.isfinite(threshold) or not 0 < threshold <= 100:
+                raise ValueError(f"{key} must be greater than 0 and at most 100, or blank.")
         if cfg["stop_key"] not in {"stop_code", "stop_id"}:
             raise ValueError("stop_key must be one of ['stop_code', 'stop_id']")
         if cfg["route_key"] not in ROUTE_KEYS:

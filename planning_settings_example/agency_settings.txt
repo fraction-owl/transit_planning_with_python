@@ -14,3 +14,8 @@ bus_seats = 39
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg
 # title_vi_geography = block_group
+# Optional Title VI review thresholds. Blank or omitted disables each rule.
+# Enter percent change for service and percentage points for equity gaps.
+# major_service_change_pct =
+# disparate_impact_pct_points =
+# disproportionate_burden_pct_points =
