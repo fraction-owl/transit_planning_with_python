@@ -374,10 +374,11 @@ OPTIONAL_PROFILE_SETTINGS = {
     },
 }
 OPTIONAL_PROFILE_GUIDE = {
-    "agency_settings": """# Optional examples. Omit spare_ratio_pct to report PVR alone.
+    "agency_settings": """# Optional operating rules.
 # fiscal_year_start_month = 7
-# spare_ratio_pct = 20
 # layover_in_revenue_hours = true
+# Optional fleet sizing. This adds fleet_sizing.csv and leaves scheduled PVR unchanged.
+# spare_ratio_pct = 20
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg

@@ -9,7 +9,8 @@ Outputs
 -------
 A review linking the route and stop comparisons, weekday stop impacts and
 optional route alignments, stop coverage, demographics, Title VI and operations.
-Use a fresh output folder.
+With a spare ratio, fleet_sizing.csv estimates the fleet from each feed's maximum
+screened PVR. Use a fresh output folder.
 
 Typical usage
 -------------
@@ -663,9 +664,6 @@ def operating_day(
         unresolved_gap_hours=unresolved,
         vehicle_revenue_hours=passenger + (layover if include_layover else 0),
     )
-    if cfg["spare_ratio_pct"]:
-        spares = math.ceil(peak * Decimal(cfg["spare_ratio_pct"]) / 100)
-        result.update(spares=spares, estimated_fleet=peak + spares)
     return result, turns
 
 
@@ -674,10 +672,10 @@ def fiscal_year(service_date: date, start_month: int) -> int:
     return service_date.year + int(1 < start_month <= service_date.month)
 
 
-def operating_review(args: argparse.Namespace) -> str:
-    """Calculate each schedule pattern once and map it to all its GTFS service dates."""
+def operating_review(args: argparse.Namespace) -> tuple[str, dict[str, int]]:
+    """Report operations by service date and return each feed's highest screened PVR."""
     days, turns, notes = [], [], []
-    ratio = args.settings["spare_ratio_pct"]
+    peaks: dict[str, int] = {}
     month = args.settings["fiscal_year_start_month"]
     if month:
         notes.append(
@@ -711,6 +709,7 @@ def operating_review(args: argparse.Namespace) -> str:
                     totals, gaps = operating_day(
                         movements, schedule.stop_places, routes, args.settings
                     )
+                    peaks[side] = max(peaks.get(side, 0), totals["pvr"])
                     turns.extend({**label, **gap} for gap in gaps)
                     cache[pattern] = {**label, "skipped_reason": "", **totals}
                 except ValueError as exc:
@@ -724,17 +723,8 @@ def operating_review(args: argparse.Namespace) -> str:
             if month:
                 record["fiscal_year"] = fiscal_year(service_date, int(month))
             days.append(record)
-        valid = [entry for entry in cache.values() if not entry["skipped_reason"]]
-        if valid:
-            peak = max(valid, key=lambda entry: entry["pvr"])
-            fleet = (
-                f" With {ratio}% spares the estimated fleet is {peak['estimated_fleet']}."
-                if ratio
-                else ""
-            )
-            notes.append(
-                f"- {side.title()} maximum PVR across screened dates is {peak['pvr']}.{fleet}"
-            )
+        if side in peaks:
+            notes.append(f"- {side.title()} maximum PVR across screened dates is {peaks[side]}.")
     if days:
         pd.DataFrame(days).to_csv(
             args.out / "operating_days.csv", index=False, encoding="utf-8-sig"
@@ -745,12 +735,41 @@ def operating_review(args: argparse.Namespace) -> str:
         notes.append("- [Passenger turns by service pattern](layovers.csv)")
     basis = args.settings["recovery_basis"]
     details = "\n".join(notes)
-    return f"""
+    report = f"""
 ## Operations
 
-PVR counts blocks from first departure to last arrival, including gaps. Spares are separate.
+Peak vehicle requirement (PVR) is the most vehicles needed at once for scheduled service.
+It excludes spares. Each block counts from first departure to last arrival, including gaps.
 GTFS may omit garage movements and releases. Check blocking before using the estimates.
 Recovery uses `{basis}`. A blank layover means the location change is unresolved.
+
+{details}
+"""
+    return report, peaks
+
+
+def fleet_sizing_review(out: Path, peaks: dict[str, int], ratio: str) -> str:
+    """Apply the agency's spare ratio once per feed with a screened peak."""
+    if not ratio or not peaks:
+        return ""
+    estimates = []
+    notes = []
+    for side, peak in peaks.items():
+        spares = math.ceil(peak * Decimal(ratio) / 100)
+        fleet = peak + spares
+        estimates.append(
+            dict(
+                feed=side, max_pvr=peak, spare_ratio_pct=ratio, spares=spares, estimated_fleet=fleet
+            )
+        )
+        notes.append(f"- **{side.title()}** {peak} scheduled + {spares} spare = {fleet} vehicles")
+    pd.DataFrame(estimates).to_csv(out / "fleet_sizing.csv", index=False, encoding="utf-8-sig")
+    details = "\n".join(notes)
+    return f"""
+## Fleet sizing
+
+The [fleet estimates](fleet_sizing.csv) use a spare ratio of {ratio}% of each feed's
+maximum PVR across screened dates. Spare counts round up to whole vehicles.
 
 {details}
 """
@@ -1534,7 +1553,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 passenger = args
             report = passenger_review(passenger, args)
         if args.settings_dir:
-            report += operating_review(args)
+            operations, peaks = operating_review(args)
+            report += operations
+            report += fleet_sizing_review(args.out, peaks, args.settings["spare_ratio_pct"])
         write_run_logs(args)
         review = args.out / REVIEW_FILENAME
         review.write_text(report, encoding="utf-8")
