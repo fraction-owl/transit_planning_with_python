@@ -194,7 +194,7 @@ Run `python run_planning_tools.py --only archive --validate-only` first. Read `a
 
 ## Analyze prepared TIDES data
 
-Set both paths in `input_paths.txt` and leave `clever_folder` blank. A path names one table. Keep alternate copies in separate directories to avoid ambiguous folder discovery. CSV remains supported without PyArrow. Parquet requires PyArrow in both the runner and the interpreter running each report.
+Set both paths in `input_paths.txt` and leave `clever_folder` blank. A path names one table file, or a folder of [monthly files](#use-monthly-files). Keep alternate copies in separate directories to avoid ambiguous folder discovery. CSV remains supported without PyArrow. Parquet requires PyArrow in both the runner and the interpreter running each report.
 
 ```text
 trips_performed = ../archive/trips_performed.parquet
@@ -213,6 +213,24 @@ python run_planning_tools.py --only tides_qaqc,otp
 Archive mode checks each table after writing. It preserves ordered text fields including leading zeros. It cannot recover identifiers Excel has already rounded or converted to numbers. Verify against the summary supplied with the archive. A restore produces CSV files. Analysis reads the Parquet tables directly. File size and elapsed time depend on the data, storage and report workload.
 
 Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
+
+### Use monthly files
+
+Add `--by-month` to `clever_to_tides.py` to write one file per table and service
+month, such as `stop_visits_2026-01.parquet`. Then point both settings at the folder.
+
+```text
+trips_performed = ../monthly
+stop_visits = ../monthly
+```
+
+QA, OTP, ridership and `runtime_by_route.py` combine every file whose name contains the
+table name. Subfolders are not searched. Keep one format per folder, so pair `--parquet`
+with `--no-csv`. To add a month, convert it with `--start` and `--end` into a new folder,
+then copy its two tables in. Service dates found in more than one file are reported.
+Ridership, OTP and runtime drop exact copies. QA marks trips repeated across files as ambiguous.
+The converter reads all exports before splitting, so `--by-month` alone does not reduce memory.
+The runner converts raw CLEVER exports to single tables regardless of this setting.
 
 ### Check for missing months
 

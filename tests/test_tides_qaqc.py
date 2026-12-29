@@ -316,6 +316,32 @@ class Check(unittest.TestCase):
         self.assertEqual(rows["01", "2026-11"]["days_without_records"], "30")
         self.assertIn("no records in 2026-11", self.result("analysis_readiness")[0]["notes"])
 
+    def test_monthly_files(self) -> None:
+        """Read a folder of monthly files as one table, and flag trips repeated across files."""
+        (self.root / "trips_performed.csv").unlink()
+        (self.root / "stop_visits.csv").unlink()
+        later = T.replace("2026-10-05", "2026-11-05")
+        self.put("trips_performed_2026-10.csv", TRIPS + T)
+        self.put("trips_performed_2026-11.csv", TRIPS + later)
+        self.put("stop_visits_2026-10.csv", VISITS + V + W)
+        self.put("stop_visits_2026-11.csv", VISITS + V.replace("10/5/2026", "11/5/2026"))
+        self.assertEqual(qa.main(self.options), 0)
+        row = self.result("analysis_readiness")[0]
+        self.assertEqual((row["trip_records"], row["linked_visits"]), ("2", "3"))
+        self.assertEqual(set(self.months()), {("01", "2026-10"), ("01", "2026-11")})
+
+        # The same result with explicit folder paths, then with one trip in two files.
+        paths = ["--trips-performed", str(self.root), "--stop-visits", str(self.root)]
+        self.out = self.root / "explicit"
+        self.assertEqual(qa.main([*paths, "--output-dir", str(self.out), "--min-days", "1"]), 0)
+        self.assertEqual(self.result("analysis_readiness")[0], row)
+        self.put("trips_performed_2026-11_copy.csv", TRIPS + later)
+        self.out = self.root / "repeated"
+        with self.assertLogs("tides_qaqc", "WARNING") as logs:
+            self.assertEqual(qa.main([*paths, "--output-dir", str(self.out)]), 0)
+        self.assertIn("more than one trips_performed file", " ".join(logs.output))
+        self.assertIn("ambiguous", self.result("analysis_readiness")[0]["notes"])
+
     def test_cancellation(self) -> None:
         """Keep explicit cancellations distinct from unknown service."""
         self.put("trips_performed.csv", TRIPS + T + "2026-10-06,01,P,A,Canceled,,,\n")

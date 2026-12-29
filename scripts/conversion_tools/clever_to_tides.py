@@ -17,6 +17,10 @@ after row filtering and before deduplication. Blank fields are not parse errors.
 Use --drop-operator to discard driver IDs as each file is read. operator_id stays
 in trips_performed as a blank column. Vehicle, block and trip times remain, so
 records can still be linked to a driver by anyone holding the roster.
+
+Use --by-month for one file per table and service month, such as
+stop_visits_2026-01.parquet. All exports are still read together first, so
+combine it with --start and --end to limit memory on long periods.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ EXPORT_STOP_VISITS = True  # Also allow runtime-only folders when both are selec
 EXPORT_TRIPS_PERFORMED = True
 EXPORT_CSV = True
 EXPORT_PARQUET = False
+SPLIT_BY_MONTH = False  # True writes table_YYYY-MM files by service_date
 SAVE_DIAGNOSTICS = True
 SAVE_RUN_LOG = True
 REQUIRE_RUN_LOG = True  # Fail if a requested log cannot be written
@@ -1958,16 +1963,24 @@ def convert(args: argparse.Namespace, dest: Path) -> str:
         runtime_summary(tr, dest)
         coverage(tr, sv, raw, args, dest)
     codec = parquet_compression() if args.parquet else None
-    for name, frame in tables.items():
-        if args.csv:
-            frame.to_csv(dest / f"{name}.csv", index=False)
-        if args.parquet:
-            import pyarrow.parquet as pq
+    for table, whole in tables.items():
+        parts = {table: whole}
+        if args.by_month:
+            months = whole["service_date"].astype(str).str[:7]
+            parts = {f"{table}_{month}": part for month, part in whole.groupby(months)}
+            if sum(map(len, parts.values())) != len(whole):
+                raise ValueError(f"Some {table} rows have no service month.")
+            logger.info("%s: %d monthly files.", table, len(parts))
+        for name, frame in parts.items():
+            if args.csv:
+                frame.to_csv(dest / f"{name}.csv", index=False)
+            if args.parquet:
+                import pyarrow.parquet as pq
 
-            path = dest / f"{name}.parquet"
-            frame.to_parquet(path, engine="pyarrow", index=False, compression=codec)
-            if pq.read_metadata(path).num_rows != len(frame):
-                raise OSError(f"Row count mismatch for {name}")
+                path = dest / f"{name}.parquet"
+                frame.to_parquet(path, engine="pyarrow", index=False, compression=codec)
+                if pq.read_metadata(path).num_rows != len(frame):
+                    raise OSError(f"Row count mismatch for {name}")
     return ", ".join(f"{name} {len(frame):,} rows" for name, frame in tables.items())
 
 
@@ -2156,6 +2169,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ("stop-visits", EXPORT_STOP_VISITS, "Convert stop events"),
         ("csv", EXPORT_CSV, "Write CSV tables"),
         ("parquet", EXPORT_PARQUET, "Write Parquet tables"),
+        ("by-month", SPLIT_BY_MONTH, "Write one file per table and service month"),
         ("diagnostics", SAVE_DIAGNOSTICS, "Save audits and rejected vehicle rows"),
         ("run-log", SAVE_RUN_LOG, "Write configuration sidecars"),
     ]:
@@ -2209,7 +2223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     json.dumps({"detail": detail}, indent=2), encoding="utf-8"
                 )
             for file in list(stage.iterdir()):
-                table = file.stem in {"stop_visits", "trips_performed"}
+                table = file.stem.startswith(("stop_visits", "trips_performed"))
                 if (table and status == 0) or (not table and args.diagnostics):
                     file.rename(args.output / file.name)
         except OSError as err:

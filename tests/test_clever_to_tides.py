@@ -287,6 +287,28 @@ def test_drop_operator_removes_driver_ids_everywhere(tmp_path: Path, feed: Path)
     assert "DRIVER" not in (clash / "trips_conflicts.csv").read_text(encoding="utf-8")
 
 
+def test_by_month_splits_tables_by_service_date(tmp_path: Path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    february = runtime().replace({"1/5/2026": "2/1/2026", "1/6/2026": "2/1/2026"}, regex=True)
+    pd.concat([runtime(), february]).to_csv(raw / "runs.csv", index=False)
+    base = ["--folder", str(raw), "--no-stop-visits", "--output"]
+    whole, split = tmp_path / "whole", tmp_path / "split"
+    assert conversion.main([*base, str(whole)]) == 0
+    assert conversion.main([*base, str(split), "--by-month"]) == 0
+
+    # The 00:10 trip on Feb 1 belongs to the Jan 31 service day, so it stays in January.
+    files = sorted(split.glob("trips_performed*.csv"))
+    assert [p.name for p in files] == ["trips_performed_2026-01.csv", "trips_performed_2026-02.csv"]
+    parts = [pd.read_csv(p, dtype=str) for p in files]
+    assert [len(p) for p in parts] == [3, 1]
+    assert "2026-01-31" in set(parts[0]["service_date"])
+    keys = ["service_date", "trip_id_performed"]
+    joined = pd.concat(parts).sort_values(keys, ignore_index=True)
+    expected = pd.read_csv(whole / "trips_performed.csv", dtype=str)
+    pd.testing.assert_frame_equal(joined, expected.sort_values(keys, ignore_index=True))
+
+
 def test_missing_split_directory(tmp_path: Path) -> None:
     (tmp_path / "runtime").mkdir()
     with pytest.raises(ValueError, match="stop_events"):

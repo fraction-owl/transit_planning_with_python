@@ -18,7 +18,7 @@ proposed_gtfs =
 tods = 
 
 # --- Operations: prepared TIDES OR raw CLEVER exports ---
-# Prepared: TIDES accepts CSV or Parquet files.
+# Prepared: TIDES accepts CSV or Parquet files, or a folder of monthly files.
 stop_visits = 
 trips_performed = 
 # Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.

@@ -22,7 +22,8 @@ day exactly once. A visit falls in a period by its clock time and in an hour of 
 Inputs
 ------
 - TIDES stop_visits and trips_performed files in CSV or Parquet format (for example from
-  ``convert_to_tides_stop_visits.py`` and ``convert_to_tides_trips_performed.py``).
+  ``convert_to_tides_stop_visits.py`` and ``convert_to_tides_trips_performed.py``), or a
+  folder of each, combined by ``STOP_VISITS_PATTERN`` / ``TRIPS_PERFORMED_PATTERN``.
 - Optional: GTFS feeds covering the TIDES dates, and a time-periods ``.txt`` file.
 
 Outputs
@@ -59,6 +60,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fnmatch
+import hashlib
 import itertools
 import logging
 import os
@@ -97,6 +100,14 @@ import pandas as pd
 STOP_VISITS_PATH: str = r"Path\To\Your\stop_visits.csv"
 TRIPS_PERFORMED_PATH: str = r"Path\To\Your\trips_performed.csv"
 OUTPUT_DIR: str = r"Path\To\Your\Output_Folder"
+
+# Either input path may be a folder, such as one of monthly files. Its files whose names
+# match the pattern below (case ignored; subfolders are not searched) are combined, and
+# both paths may name the same folder. Identical files are skipped, and files with
+# different columns or shared service dates are reported. The default patterns also
+# match .parquet. A folder holding both formats of a table is rejected.
+STOP_VISITS_PATTERN: str = "*stop_visits*.csv"
+TRIPS_PERFORMED_PATTERN: str = "*trips_performed*.csv"
 
 # GRAINS ----------------------------------------------------------------------
 # Aggregation levels. Each level switched on is written once for every time cut
@@ -1563,6 +1574,155 @@ def load_tides_csv(path: Path, table: str, keep_text: bool = False) -> pd.DataFr
         return pd.read_csv(path, dtype=str, low_memory=False)
     except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeError) as exc:
         raise InputDataError(f"Could not read {table} from '{path}': {exc}") from exc
+
+
+def tides_input_files(path: Path, pattern: str, table: str) -> List[Path]:
+    """Return the files to read for one table: *path* itself, or its folder's matches.
+
+    Args:
+        path: A CSV or Parquet file, or a folder of them.
+        pattern: ``fnmatch`` filename pattern for a folder, compared without regard
+            to case; subfolders are not searched.
+        table: The table's name, for messages.
+
+    Returns:
+        The files in name order, compared without the extension.
+
+    Raises:
+        InputDataError: If a folder holds no matching file.
+    """
+    if not path.is_dir():
+        return [path]
+    wanted = pattern.casefold()
+    patterns = {wanted}
+    if wanted in {"*stop_visits*.csv", "*trips_performed*.csv"}:
+        patterns.add(wanted[:-4] + ".parquet")
+    files = sorted(
+        (
+            p
+            for p in path.iterdir()
+            if p.is_file() and any(fnmatch.fnmatch(p.name.casefold(), item) for item in patterns)
+        ),
+        # By stem first, so "x.csv" comes before a re-download "x (1).csv".
+        key=lambda p: (p.stem.casefold(), p.name.casefold()),
+    )
+    formats = {p.suffix.casefold() for p in files}
+    if {".csv", ".parquet"} <= formats:
+        raise InputDataError(
+            f"Both CSV and Parquet match {table} in {path}. Select a single file, "
+            "a separate folder or an explicit format-specific pattern."
+        )
+    if not files:
+        raise InputDataError(f"No {table} file in '{path}' matches '{pattern}'.")
+    return files
+
+
+def _file_digest(path: Path) -> str:
+    """Return the SHA-256 of a file's bytes, read in 1 MB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_tides_table(
+    path: Path, table: str, pattern: str, keep_text: bool = False
+) -> Tuple[pd.DataFrame, List[Path]]:
+    """Read one TIDES table from CSV or Parquet, optionally combining matching files.
+
+    Files are read in name order. A file with the same bytes as an earlier one is
+    skipped. Files whose columns differ from the first file's, or that share service
+    dates, are reported: their repeated rows meet the row-level checks
+    (:func:`dedupe_stop_visits`, :func:`join_trips`), which keep the first copy.
+
+    Args:
+        path: A CSV or Parquet file, or a folder of them.
+        table: The table's name, for messages.
+        pattern: Filename pattern for a folder (see :func:`tides_input_files`).
+        keep_text: Passed to :func:`load_tides_csv`.
+
+    Returns:
+        The combined table, all columns as text, and the files read.
+
+    Raises:
+        InputDataError: If no file matches or a file cannot be read.
+    """
+    files = tides_input_files(path, pattern, table)
+    if len(files) == 1:
+        return load_tides_csv(files[0], table, keep_text), files
+
+    # Only files of equal size can be identical, so only those are hashed.
+    sizes = [p.stat().st_size for p in files]
+    first_with: Dict[str, Path] = {}
+    kept: List[Path] = []
+    copies: List[str] = []
+    for file, size in zip(files, sizes):
+        if sizes.count(size) > 1:
+            digest = _file_digest(file)
+            if digest in first_with:
+                copies.append(f"{file.name} = {first_with[digest].name}")
+                continue
+            first_with[digest] = file
+        kept.append(file)
+    if copies:
+        logging.warning(
+            "Skipped %d %s file(s) identical to an earlier one: %s.",
+            len(copies),
+            table,
+            "; ".join(copies),
+        )
+
+    frames: List[pd.DataFrame] = []
+    dates: Dict[Path, set[dt.date]] = {}
+    for file in kept:
+        frame = load_tides_csv(file, table, keep_text)
+        frames.append(frame)
+        if "service_date" in frame.columns:
+            unique = pd.Series(frame["service_date"].dropna().unique())
+            dates[file] = set(_parse_dates(unique).dropna().dt.date)
+        logging.info("Read %d %s row(s) from %s.", len(frame), table, file.name)
+
+    for file, frame in zip(kept[1:], frames[1:]):
+        missing = [c for c in frames[0].columns if c not in frame.columns]
+        extra = [c for c in frame.columns if c not in frames[0].columns]
+        if missing or extra:
+            logging.warning(
+                "%s columns differ from %s (missing: %s; extra: %s); a missing column "
+                "reads as blank for that file's rows.",
+                file.name,
+                kept[0].name,
+                ", ".join(missing) or "none",
+                ", ".join(extra) or "none",
+            )
+
+    overlaps: List[str] = []
+    for (file_a, dates_a), (file_b, dates_b) in itertools.combinations(dates.items(), 2):
+        shared = dates_a & dates_b
+        if shared:
+            overlaps.append(
+                f"{file_a.name} & {file_b.name} ({len(shared)} date(s), "
+                f"{min(shared).isoformat()} to {max(shared).isoformat()})"
+            )
+    if overlaps:
+        logging.warning(
+            "%d pair(s) of %s files share service dates: %s%s. Rows repeated exactly are "
+            "dropped; where copies differ, the earlier file's row is kept.",
+            len(overlaps),
+            table,
+            "; ".join(overlaps[:5]),
+            "; ..." if len(overlaps) > 5 else "",
+        )
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    logging.info("Combined %d %s file(s): %d row(s).", len(kept), table, len(combined))
+    return combined, kept
+
+
+def _input_text(path: Path, files: Sequence[Path]) -> str:
+    """Describe an input for the run log: the file, or the folder and the files read."""
+    if list(files) == [path]:
+        return str(path)
+    return f"{path} ({len(files)} file(s): {', '.join(p.name for p in files)})"
 
 
 def _require_columns(df: pd.DataFrame, columns: Sequence[str], table: str, why: str) -> None:
@@ -4109,8 +4269,12 @@ def run(settings: RunSettings) -> RunResult:
     order = day_type_order(day_types, holiday)
     periods = list(settings.periods)
 
-    stop_visits = load_tides_csv(settings.stop_visits_path, "stop_visits", keep_text=True)
-    trips = load_tides_csv(settings.trips_performed_path, "trips_performed")
+    stop_visits, stop_visit_files = load_tides_table(
+        settings.stop_visits_path, "stop_visits", STOP_VISITS_PATTERN, keep_text=True
+    )
+    trips, trip_files = load_tides_table(
+        settings.trips_performed_path, "trips_performed", TRIPS_PERFORMED_PATTERN
+    )
     if settings.routes_to_include or settings.routes_to_exclude:
         _require_columns(trips, ["route_id"], "trips_performed", "the route filters need")
     # Limit both tables before any date statistic, so other routes cannot flag a date.
@@ -4324,8 +4488,8 @@ def run(settings: RunSettings) -> RunResult:
     # --- run log ---------------------------------------------------------------
     holidays_text = ", ".join(d.isoformat() for d in settings.holidays) or "(none)"
     settings_lines = [
-        f"stop_visits:        {settings.stop_visits_path}",
-        f"trips_performed:    {settings.trips_performed_path}",
+        f"stop_visits:        {_input_text(settings.stop_visits_path, stop_visit_files)}",
+        f"trips_performed:    {_input_text(settings.trips_performed_path, trip_files)}",
         f"Levels:             {', '.join(levels)}",
         f"Time cuts:          {', '.join(cuts)}",
         f"Maximum load:       {settings.export_max_load} "
@@ -4424,12 +4588,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument(
-        "--stop-visits", default=STOP_VISITS_PATH, help="TIDES stop_visits CSV or Parquet."
+        "--stop-visits",
+        default=STOP_VISITS_PATH,
+        help="TIDES stop_visits CSV or Parquet, or a folder.",
     )
     p.add_argument(
         "--trips-performed",
         default=TRIPS_PERFORMED_PATH,
-        help="TIDES trips_performed CSV or Parquet.",
+        help="TIDES trips_performed CSV or Parquet, or a folder.",
     )
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Folder for the tables and run log.")
     p.add_argument(
@@ -4598,7 +4764,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 2
     for path in (settings.stop_visits_path, settings.trips_performed_path):
-        if not path.is_file():
+        if not path.exists():
             logging.error("Input file not found: %s", path)
             return 1
     for feed in settings.gtfs_paths:
