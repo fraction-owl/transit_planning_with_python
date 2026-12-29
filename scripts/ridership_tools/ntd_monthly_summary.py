@@ -22,8 +22,8 @@ Typical usage:
     passed to main() or --config overrides the mode and accepts either format.
 
         python ntd_monthly_summary.py
-        python ntd_monthly_summary.py --config "C:\\reports\\ntd_monthly_config.txt"
-        python ntd_monthly_summary.py --config "C:\\reports\\ntd_monthly_summary_runlog.txt"
+        python ntd_monthly_summary.py --config "C:\reports\ntd_monthly_config.txt"
+        python ntd_monthly_summary.py --config "C:\reports\ntd_monthly_summary_runlog.txt"
         python ntd_monthly_summary.py --validate-config
 
     From a notebook or ArcGIS Python window:

@@ -11,7 +11,7 @@ load-factor violations.  It then exports:
 
 Typical use cases
 - Operational load monitoring.
-- Compliance tracking against agency load-factor standards.
+- Trip screening for planner review. A flag alone cannot establish peak-hour compliance.
 - Automated route-level reporting.
 
 Outputs
@@ -34,7 +34,15 @@ All outputs are written to ``OUTPUT_DIR`` (created if it does not exist):
 Typical usage
 -------------
 Update the paths in the CONFIGURATION section and run from a shell, ArcGIS
-Pro's Python window, or a Jupyter notebook.
+Pro's Python window, or a Jupyter notebook. Supply one Statistics by Route and
+Trip .xlsx detail sheet for the reporting period. Keep the column names in
+row 1, one row per reported trip and no totals or repeated rows. Use Excel
+times or HH:MM[:SS] and preserve route names as text. The calculation uses
+MAX_LOAD, which can be an aggregate. A row does not establish a service date.
+
+Set BUS_CAPACITY to seats per bus. Set EXPRESS_ROUTES_FILE to a text file of
+ROUTE_NAME values or leave it blank and edit LOWER_LIMIT_ROUTES. Edit both
+limits here to use agency-specific screening thresholds.
 """
 
 from __future__ import annotations
@@ -43,6 +51,7 @@ import datetime as dt
 import logging
 import math
 import os
+import zipfile
 from pathlib import Path
 from typing import Final
 
@@ -70,14 +79,12 @@ INPUT_FILE: Final[str] = r"File\Path\To\Your\STATISTICS_BY_ROUTE_AND_TRIP.XLSX"
 OUTPUT_DIR: Final[str] = r"Path\To\Your\Output_Folder"
 
 OUTPUT_FILE: Final[str] = os.path.join(OUTPUT_DIR, Path(INPUT_FILE).stem + "_processed.xlsx")
-BUS_CAPACITY: Final[int] = 39
+BUS_CAPACITY: Final[int] = 39  # Seated passengers only. Check this agency-wide assumption.
 
-# Routes that get the *higher* (1.25) load factor limit
-HIGHER_LIMIT_ROUTES: Final[list[str]] = []
-
-# Routes that get the *lower* (1.0) limit
-LOWER_LIMIT_ROUTES: Final[list[str]] = []
-
+# Optional UTF-8 text file, one ROUTE_NAME per line. Use # for comments.
+# When set, this replaces the manual express list. All other routes use the local limit.
+EXPRESS_ROUTES_FILE: Final[str] = ""
+LOWER_LIMIT_ROUTES: Final[list[str]] = []  # Express
 LOWER_LOAD_FACTOR_LIMIT: Final[float] = 1.0
 HIGHER_LOAD_FACTOR_LIMIT: Final[float] = 1.25
 
@@ -100,6 +107,9 @@ LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 REQUIRE_RUN_LOG: bool = True
 
 # === END CONFIG ===
+
+# The planning runner resolves route lists against GTFS before starting this script.
+GTFS_SHORT_NAMES: list[str] | None = None
 
 # =============================================================================
 # FUNCTIONS
@@ -130,7 +140,10 @@ def load_data(input_file: str) -> pd.DataFrame:
     """
     # Route names are IDs, not numbers: read them as text so a numeric cell (101)
     # matches the configured "101" and text IDs keep any leading zeros.
-    data_frame = pd.read_excel(input_file, dtype={"ROUTE_NAME": str})
+    with pd.ExcelFile(input_file, engine="openpyxl") as workbook:
+        if len(workbook.sheet_names) != 1:
+            raise ValueError("Keep one detail sheet only. Remove summary sheets and totals.")
+        data_frame = workbook.parse(0, dtype={"ROUTE_NAME": str}, keep_default_na=False)
     selected_columns = [
         "SERIAL_NUMBER",
         "ROUTE_NAME",
@@ -141,7 +154,43 @@ def load_data(input_file: str) -> pd.DataFrame:
         "MAX_LOAD_P",
         "ALL_RECORDS_MAX_LOAD",
     ]
-    return data_frame[selected_columns]
+    missing = sorted(set(selected_columns) - set(data_frame))
+    if missing:
+        raise ValueError(
+            f"Put the Statistics by Route and Trip headers in row 1. Missing {missing}."
+        )
+    selected_columns.extend(c for c in ("TRIP_NUMBER", "TRIPS_COUNT") if c in data_frame)
+    data = data_frame[selected_columns].copy()
+    for column in ("SERIAL_NUMBER", "ROUTE_NAME", "DIRECTION_NAME"):
+        blank = data[column].isna() | data[column].astype(str).str.strip().eq("")
+        if blank.any():
+            raise ValueError(
+                f"Fill {column} in row {int(blank.idxmax()) + 2} or remove the non-detail row."
+            )
+    directions = data["DIRECTION_NAME"].astype(str)
+    bad_title = directions.str.contains(r"[\\/*?:\[\]]") | (directions.str.len() > 31)
+    if bad_title.any():
+        raise ValueError(
+            f"Use a valid Excel sheet name (up to 31 characters) for DIRECTION_NAME "
+            f"in row {int(bad_title.idxmax()) + 2}."
+        )
+    duplicates = data.duplicated(keep=False)
+    if duplicates.any():
+        raise ValueError(f"Remove repeated detail rows. Check row {int(duplicates.idxmax()) + 2}.")
+    times = []
+    for row, value in enumerate(data["TRIP_START_TIME"], 2):
+        if isinstance(value, dt.datetime):
+            value = value.time()
+        if not isinstance(value, dt.time):
+            try:
+                value = dt.time.fromisoformat(str(value).strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Set TRIP_START_TIME in row {row} to an Excel time or HH:MM[:SS]."
+                ) from exc
+        times.append(value)
+    data["TRIP_START_TIME"] = pd.Series(times, index=data.index)
+    return data
 
 
 def assign_service_period(ts: pd.Timestamp | dt.time) -> str:
@@ -195,64 +244,12 @@ def _normalized_routes(routes: list) -> set[object]:
     return {normalize_route_name(route) for route in routes}
 
 
-def get_route_load_limit(route_name: str) -> float:
-    """Return the applicable load-factor limit for *route_name*.
-
-    Args:
-    ----------
-    route_name :
-        The short route designator as it appears in the source file.
-
-    Returns:
-    -------
-    float
-        ``LOWER_LOAD_FACTOR_LIMIT`` if the route is in
-        :data:`LOWER_LIMIT_ROUTES`, else ``HIGHER_LOAD_FACTOR_LIMIT``.
-    """
-    if normalize_route_name(route_name) in _normalized_routes(LOWER_LIMIT_ROUTES):
-        return LOWER_LOAD_FACTOR_LIMIT
-    return HIGHER_LOAD_FACTOR_LIMIT
-
-
-def check_load_factor_violation(row: pd.Series) -> str:
-    """Flag a single row as a load-factor violation.
-
-    Args:
-    ----------
-    row :
-        A DataFrame row that already contains ``LOAD_FACTOR`` and
-        ``ROUTE_NAME``.
-
-    Returns:
-    -------
-    str
-        ``"TRUE"`` if the row exceeds its route limit, ``"FALSE"`` if it does
-        not, and ``"UNKNOWN"`` if the load factor is missing (blank
-        ``MAX_LOAD``), so an unobserved trip is never reported as compliant.
-    """
-    load_factor = row["LOAD_FACTOR"]
-    if pd.isna(load_factor):
-        return "UNKNOWN"
-    limit = get_route_load_limit(row["ROUTE_NAME"])
-    return "TRUE" if load_factor > limit else "FALSE"
-
-
-def determine_limit_type(route_name: str) -> str:
-    """Label the limit type used by *route_name*.
-
-    Args:
-    ----------
-    route_name :
-        The short route designator.
-
-    Returns:
-    -------
-    str
-        ``"LOW"`` if the route uses the lower limit, else ``"HIGH"``.
-    """
-    if normalize_route_name(route_name) in _normalized_routes(LOWER_LIMIT_ROUTES):
-        return "LOW"
-    return "HIGH"
+def express_routes() -> list[str]:
+    """Read the optional short-name list once per report, preserving leading zeros."""
+    if not EXPRESS_ROUTES_FILE:
+        return LOWER_LIMIT_ROUTES
+    lines = Path(EXPRESS_ROUTES_FILE).read_text(encoding="utf-8-sig").splitlines()
+    return [name for line in lines if (name := line.partition("#")[0].strip())]
 
 
 def process_data(
@@ -279,8 +276,7 @@ def process_data(
         data_frame (pd.DataFrame):
             Raw trip-level ridership data.
         bus_capacity (int):
-            Seated + crush load used as the divisor when calculating the
-            load factor.
+            Agency-wide number of seats per bus.
         filter_in_routes (list[str]):
             If truthy, **keep only** routes whose short name appears here.
         filter_out_routes (list[str]):
@@ -292,34 +288,62 @@ def process_data(
         pandas.DataFrame:
             A fully processed and neatly sorted DataFrame.
     """
-    # 1) Normalize route names, then apply filters
+    if type(bus_capacity) is not int or bus_capacity <= 0:
+        raise ValueError("Set BUS_CAPACITY to a positive whole number of seats.")
+    for limit in (LOWER_LOAD_FACTOR_LIMIT, HIGHER_LOAD_FACTOR_LIMIT):
+        if not math.isfinite(limit) or limit <= 0:
+            raise ValueError("Set both load factor limits to positive finite numbers.")
+
+    # Use short names consistently for classification and exclusions.
     data_frame = data_frame.copy()
     data_frame["ROUTE_NAME"] = data_frame["ROUTE_NAME"].map(normalize_route_name)
+    if GTFS_SHORT_NAMES is not None:
+        unmatched = ~data_frame["ROUTE_NAME"].isin(GTFS_SHORT_NAMES)
+        if unmatched.any():
+            route = data_frame.loc[unmatched, "ROUTE_NAME"].iloc[0]
+            raise ValueError(
+                f"ROUTE_NAME {route!r} does not match a GTFS route_short_name. "
+                "Check the workbook and feed."
+            )
     if filter_in_routes:
-        data_frame = data_frame[data_frame["ROUTE_NAME"].isin(_normalized_routes(filter_in_routes))]
+        data_frame = data_frame[
+            data_frame["ROUTE_NAME"].isin(_normalized_routes(filter_in_routes))
+        ].copy()
     if filter_out_routes:
         data_frame = data_frame[
             ~data_frame["ROUTE_NAME"].isin(_normalized_routes(filter_out_routes))
-        ]
+        ].copy()
 
-    # 2) Assign service period and calculate load factor
-    data_frame["SERVICE_PERIOD"] = data_frame["TRIP_START_TIME"].apply(assign_service_period)
-    data_frame["LOAD_FACTOR"] = data_frame["MAX_LOAD"] / bus_capacity
-
-    # 3) Mark whether load factor is violated. The unrounded ratio is compared,
-    #    so the display precision below never changes a trip's compliance.
-    data_frame["LOAD_FACTOR_VIOLATION"] = data_frame.apply(check_load_factor_violation, axis=1)
-    unknown = int((data_frame["LOAD_FACTOR_VIOLATION"] == "UNKNOWN").sum())
-    if unknown:
-        logging.warning(
-            "%d trip(s) have no MAX_LOAD; their LOAD_FACTOR_VIOLATION is UNKNOWN.", unknown
+    if data_frame.empty:
+        raise ValueError("No trip rows remain. Check the detail sheet and route filters.")
+    unsafe = data_frame["ROUTE_NAME"].str.contains(r'[<>:"/\\|?*]', na=True)
+    if unsafe.any():
+        raise ValueError("Use nonblank ROUTE_NAME values that are safe workbook filenames.")
+    raw = data_frame["MAX_LOAD"]
+    blank = raw.isna() | raw.astype(str).str.strip().eq("")
+    loads = pd.to_numeric(raw, errors="coerce").astype(float)
+    invalid = ~blank & (~loads.map(math.isfinite) | (loads < 0))
+    if invalid.any():
+        raise ValueError(
+            f"Fix MAX_LOAD in row {int(invalid.idxmax()) + 2}. "
+            "Use a nonnegative number or leave unknown loads blank."
         )
 
-    # Round load factor to specified decimals for display
-    data_frame["LOAD_FACTOR"] = data_frame["LOAD_FACTOR"].round(decimals)
-
-    # 4) Add column for route limit type
-    data_frame["ROUTE_LIMIT_TYPE"] = data_frame["ROUTE_NAME"].apply(determine_limit_type)
+    data_frame["MAX_LOAD"] = loads
+    data_frame["SERVICE_PERIOD"] = data_frame["TRIP_START_TIME"].apply(assign_service_period)
+    express = data_frame["ROUTE_NAME"].isin(_normalized_routes(express_routes()))
+    data_frame["SERVICE_CLASS"] = express.map({True: "Express", False: "Local"})
+    data_frame["ROUTE_LIMIT_TYPE"] = express.map({True: "LOW", False: "HIGH"})
+    limits = express.map({True: LOWER_LOAD_FACTOR_LIMIT, False: HIGHER_LOAD_FACTOR_LIMIT})
+    data_frame["LOAD_FACTOR_LIMIT"] = limits
+    data_frame["BUS_SEATS"] = bus_capacity
+    # Compare before rounding. A missing measurement is never a pass.
+    factors = loads / bus_capacity
+    flags = (factors > limits).map({True: "TRUE", False: "FALSE"})
+    data_frame["LOAD_FACTOR_VIOLATION"] = flags.mask(blank, "UNKNOWN")
+    data_frame["LOAD_FACTOR"] = factors.round(decimals)
+    if blank.any():
+        logging.warning("%d trip(s) have no MAX_LOAD. Review UNKNOWN rows.", blank.sum())
 
     # Sort by 'LOAD_FACTOR' in descending order
     return data_frame.sort_values(by="LOAD_FACTOR", ascending=False)
@@ -437,78 +461,43 @@ def export_to_excel(data_frame: pd.DataFrame, output_file: str) -> None:
             worksheet.column_dimensions[column_letter].width = adjusted_width
 
 
-def print_high_load_trips(data_frame: pd.DataFrame) -> None:
-    """Print trips whose ``MAX_LOAD`` exceeds an absolute threshold.
-
-    Args:
-    ----------
-    data_frame :
-        The processed ridership DataFrame.
-    """
-    high_load_trips = data_frame[data_frame["MAX_LOAD"] > 30]
-    if not high_load_trips.empty:
-        logging.info("Trips with MAX_LOAD over 30:\n%s", high_load_trips)
-
-
 def write_violation_log(data_frame: pd.DataFrame, log_file_path: str) -> None:
-    """Write a plain-text log of trips exceeding their load-factor limit.
-
-    Args:
-    ----------
-    data_frame :
-        The processed ridership DataFrame.
-    log_file_path :
-        Full path to the ``.txt`` file to create or overwrite.
-    """
-    # Filter rows where load‐factor is violated
-    violations_df = data_frame[data_frame["LOAD_FACTOR_VIOLATION"] == "TRUE"]
-    unknown = int((data_frame["LOAD_FACTOR_VIOLATION"] == "UNKNOWN").sum())
-    unknown_note = (
-        f"{unknown} trip(s) have no MAX_LOAD and could not be checked "
-        "(LOAD_FACTOR_VIOLATION = UNKNOWN).\n"
+    """List over-limit rows and missing observations separately, with the applied limits."""
+    flags = data_frame["LOAD_FACTOR_VIOLATION"]
+    over = int((flags == "TRUE").sum())
+    unknown = int((flags == "UNKNOWN").sum())
+    summary = (
+        f"{over} over limit out of {len(flags) - unknown} measured trip rows. {unknown} unknown."
     )
-
-    # Open (or create) the log file and overwrite any existing content
-    with open(log_file_path, "w", encoding="utf-8") as log_file:
-        if violations_df.empty and unknown:
-            log_file.write("No load‐factor violations found among trips with a MAX_LOAD.\n")
-            log_file.write(unknown_note)
-        elif violations_df.empty:
-            log_file.write(
-                "No load‐factor violations found (all trips within permissible limits).\n"
-            )
-        else:
-            # Write a header
-            header = (
-                "Trips with load‐factor violations (greater than route‐specific limit):\n\n"
-                "ROUTE\tDIRECTION\tSTART_TIME\tMAX_LOAD\tLOAD_FACTOR\t"
-                "SERVICE_PERIOD\tROUTE_LIMIT_TYPE\n"
-            )
-            log_file.write(header)
-
-            # Write one line per violating trip
-            for _, row in violations_df.iterrows():
-                # Format TRIP_START_TIME (if it’s a time object)
-                start_val = row.get("TRIP_START_TIME", None)
-                # datetime.time or pandas Timestamp
-                if start_val is not None and hasattr(start_val, "strftime"):
-                    start_str = start_val.strftime("%H:%M")
-                else:
-                    start_str = "" if pd.isna(start_val) else str(start_val)
-
-                line = (
-                    f"{row.get('ROUTE_NAME', '')}\t"
-                    f"{row.get('DIRECTION_NAME', '')}\t"
-                    f"{start_str}\t"
-                    f"{row.get('MAX_LOAD', '')}\t"
-                    f"{row.get('LOAD_FACTOR', '')}\t"
-                    f"{row.get('SERVICE_PERIOD', '')}\t"
-                    f"{row.get('ROUTE_LIMIT_TYPE', '')}\n"
-                )
-                log_file.write(line)
-            if unknown:
-                log_file.write("\n" + unknown_note)
-    logging.info("Exported load‐factor violation log: %s", log_file_path)
+    columns = [
+        "SERIAL_NUMBER",
+        "ROUTE_NAME",
+        "SERVICE_CLASS",
+        "DIRECTION_NAME",
+        "TRIP_NUMBER",
+        "TRIP_START_TIME",
+        "BLOCK",
+        "TRIPS_COUNT",
+        "MAX_LOAD",
+        "BUS_SEATS",
+        "LOAD_FACTOR",
+        "LOAD_FACTOR_LIMIT",
+        "SERVICE_PERIOD",
+    ]
+    with open(log_file_path, "w", encoding="utf-8", newline="") as log_file:
+        log_file.write(summary + "\n")
+        log_file.write(
+            "Review reported peaks individually. Peak-hour compliance requires separate analysis.\n"
+        )
+        for flag, title in (
+            ("TRUE", "Over limit"),
+            ("UNKNOWN", f"{unknown} trip(s) have no MAX_LOAD"),
+        ):
+            rows = data_frame.loc[flags == flag]
+            if not rows.empty:
+                log_file.write(f"\n{title}\n")
+                rows[[c for c in columns if c in rows]].to_csv(log_file, sep="\t", index=False)
+    logging.info("Saved trip review log to %s", log_file_path)
 
 
 # =============================================================================
@@ -553,7 +542,7 @@ def resolve_source_file() -> Path | None:
         return None
 
 
-def write_run_log(output_file: str) -> bool:
+def write_run_log(output_file: str, express_names: list[str] | None = None) -> bool:
     """Write a sidecar _runlog.txt alongside *output_file* capturing the config block.
 
     Returns:
@@ -583,6 +572,11 @@ def write_run_log(output_file: str) -> bool:
         f"Source script:   {source_display}",
         "",
         "-" * 72,
+        f"Effective input: {INPUT_FILE}",
+        f"Seats: {BUS_CAPACITY}, express limit: {LOWER_LOAD_FACTOR_LIMIT}, "
+        f"local limit: {HIGHER_LOAD_FACTOR_LIMIT}",
+        f"Express route names in report: {express_names}",
+        f"Excluded routes: {FILTER_OUT_ROUTES}, included routes: {FILTER_IN_ROUTES}",
         "CONFIGURATION (verbatim from source)",
         "-" * 72,
         config_text,
@@ -603,12 +597,11 @@ def write_run_log(output_file: str) -> bool:
 # =============================================================================
 
 
-def main() -> int:
+def main(*, validate_only: bool = False) -> int:
     """Run the full ETL pipeline and create all exports.
 
     Returns:
-        Process exit code: 0 on success, 1 on failure, 2 if required
-        CONFIGURATION values are still placeholders.
+        Exit code 0 on success, 1 on runtime failure or 2 for invalid inputs.
     """
     logging.basicConfig(
         level=LOG_LEVEL,
@@ -625,19 +618,20 @@ def main() -> int:
         )
         return 2
 
+    try:
+        processed_data = process_data(
+            load_data(INPUT_FILE), BUS_CAPACITY, FILTER_IN_ROUTES, FILTER_OUT_ROUTES, DECIMAL_PLACES
+        )
+        for route in processed_data["ROUTE_NAME"].unique():
+            path = Path(OUTPUT_DIR) / f"{route}.xlsx"
+            if path.resolve() in {Path(INPUT_FILE).resolve(), Path(OUTPUT_FILE).resolve()}:
+                raise ValueError(f"Choose a different folder or filename to protect {path.name}.")
+    except (ValueError, OSError, zipfile.BadZipFile) as exc:
+        logging.error("%s | %s", INPUT_FILE, exc)
+        return 2
+    if validate_only:
+        return 0
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-    # Load data
-    data_frame = load_data(INPUT_FILE)
-
-    # Process data with filtering and limit checks
-    processed_data = process_data(
-        data_frame,
-        BUS_CAPACITY,
-        FILTER_IN_ROUTES,
-        FILTER_OUT_ROUTES,
-        DECIMAL_PLACES,
-    )
 
     # -------------------------------------------------------------------------
     # 1) EXPORT COMBINED CSV (good for programmatic consumption)
@@ -656,18 +650,19 @@ def main() -> int:
     # -------------------------------------------------------------------------
     create_route_workbooks(processed_data)
 
-    # -------------------------------------------------------------------------
-    # PRINT HIGH-LOAD TRIPS TO CONSOLE
-    # -------------------------------------------------------------------------
-    print_high_load_trips(processed_data)
-
-    # -------------------------------------------------------------------------
-    # WRITE TEXT LOG OF VIOLATIONS (good for a human-readable, line-by-line summary)
-    # -------------------------------------------------------------------------
+    # Review the same flags in the console and the text report.
+    over = processed_data["LOAD_FACTOR_VIOLATION"] == "TRUE"
+    if over.any():
+        logging.warning(
+            "%d trip row(s) exceed their load limit. Review the flagged rows.", over.sum()
+        )
     if WRITE_VIOLATION_LOG:
         write_violation_log(processed_data, VIOLATION_LOG_FILE)
 
-    if not write_run_log(OUTPUT_FILE) and REQUIRE_RUN_LOG:
+    express_names = sorted(
+        set(processed_data.loc[processed_data["SERVICE_CLASS"] == "Express", "ROUTE_NAME"])
+    )
+    if not write_run_log(OUTPUT_FILE, express_names) and REQUIRE_RUN_LOG:
         logging.error(
             "Run log could not be written. Set REQUIRE_RUN_LOG = False to "
             "suppress this error when a sidecar file is genuinely impossible."
