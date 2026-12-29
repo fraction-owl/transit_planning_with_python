@@ -70,6 +70,25 @@ For scheduled service and observed operations/ridership, analysis scripts should
 - **Keep the vendor input until the TIDES path matches it.** When an analysis script moves from a vendor export to TIDES, keep the vendor input working until a test shows that the TIDES path produces the same outputs, for example by converting a sample export and comparing the two runs. Then retire the vendor input and remove vendor terms such as `_from_avl` from the script's name.
 - Some scripts still read AVL exports directly: `runtime_workflow.py` (prepared CLEVER trip and timepoint exports, with no TIDES input yet), `trip_runtime_diagnostics_from_avl.py` (vendor trip CSVs as well as TIDES `trips_performed`) and `otp_by_timepoint_from_avl.py` (the vendor OTP-by-timepoint CSV as well as a joined TIDES table).
 
+### Handling agency exports
+
+- **Document the input before adding a workaround.** Say what one row represents, which columns
+  and units are required, what makes a row unique, which identifiers to use, and how to prepare a
+  clean example. For monthly NTD inputs, use one workbook per month with one detail sheet, column
+  names in row 1, and no subtotals, footers or repeated data.
+- **Normalize formatting only when the meaning is clear.** Preserve source identifiers as text.
+  Use documented aliases or explicit mappings. Keep vendor-specific parsing in converters.
+  Preserve the actual detail of aggregate reports. Never invent individual events from averages.
+- **Report ambiguity before it affects a result.** If several files, worksheets or column mappings
+  could supply the same records, stop the affected analysis and explain how to select a single
+  authoritative input. Do not guess a direction, replace an unknown count with zero, or sum
+  duplicate rows unless the documented input rules establish that the rows are additive.
+- **Make problems easy to correct.** Identify the file, sheet, row or record key, field, and
+  corrective action where available. Record any exclusions and their effects on coverage.
+  Mark affected measures as incomplete or unavailable. Keep independent checks running.
+- **Test the boundary.** Use synthetic examples for a valid export, a harmless format variation
+  and an ambiguous or invalid export. Verify the resulting totals and the diagnostic message.
+
 ## ⚙️ Runtime Behavior
 
 - **Never modify input data, in any way.** Don't edit, overwrite, delete, move or rename a file the script reads, or change its attributes (such as a read-only flag). Don't add fields, rows or a spatial index to an input shapefile or feature class: do that work on a copy (`in_memory`, a scratch GDB, a DataFrame). Logs are exempt: a script may write or overwrite a log, including a `_runlog.txt` passed back in as settings. When an input needs fixing, the script may tell the user what to fix: log the problem and exit, or, when `stdin_is_interactive()` (copied from `utils/cli_helpers.py`) is true, prompt for a correction and apply it to the copy only. See `PROMPT_FOR_FIXES` in `scripts/ridership_tools/ntd_monthly_trends_export.py`.
