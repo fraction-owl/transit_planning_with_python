@@ -289,6 +289,37 @@ def test_all_routes_inventory_uses_actual_calls_and_keeps_unserved(tmp_path: Pat
     assert set(data["Routes and directions"]) == {"10 (0) Center"}
 
 
+@pytest.mark.parametrize("key, expected", [("stop_code", "0012"), ("stop_id", "E")])
+def test_inventory_warns_only_for_platforms_without_any_stop_times(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, key: str, expected: str
+) -> None:
+    feed = _write_feed(tmp_path)
+    with (feed / "stops.txt").open("a", encoding="utf-8") as stops:
+        stops.write("E,0012,Event Park,38.95,-77.01,0\nF,1011,Park Station,38.95,-77.01,1\n")
+    out = tmp_path / "out"
+    # D has trips, but none on route 10 or on Saturday. F is a parent station.
+    target.run(
+        feed,
+        out,
+        route_names=["10"],
+        service_ids=["SAT"],
+        platform_stops_only=False,
+        stop_inventory="all",
+        primary_stop_key=key,
+    )
+    inventory = pd.read_csv(out / target.INVENTORY_FILENAME, dtype=str).set_index(key)
+    assert inventory.loc[expected, "Routes and directions"] == "No scheduled trips"
+    assert len(caplog.messages) == 1
+    warning = caplog.messages[0]
+    assert "No scheduled trips in this feed for 1 boarding stop" in warning
+    assert f"{key}: {expected} (Event Park)" in warning
+    assert f"WARNING: {warning}" in (out / target.RUN_LOG_FILENAME).read_text()
+    caplog.clear()
+    target.run(feed, out, route_names=["10"], stop_inventory="served")
+    assert not caplog.messages
+    assert "WARNING:" not in (out / target.RUN_LOG_FILENAME).read_text()
+
+
 def test_inventory_excludes_non_revenue_and_unselected_routes(tmp_path: Path) -> None:
     feed = _write_feed(tmp_path)
     routes = feed / "routes.txt"

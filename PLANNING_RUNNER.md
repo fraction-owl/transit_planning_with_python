@@ -522,6 +522,11 @@ case and outer whitespace). In `all` mode, stops with only these trips show
 names contain the word “test”. “No selected service” means the stop has stop
 times outside the selection. “No scheduled trips” means it has no stop times.
 
+In `all` mode, the exporter keeps boarding stops missing from the full
+`stop_times.txt` and logs a warning with the count and up to five stop keys
+and names. Event or seasonal stops may be valid even when this feed has no
+trips for them. Route and calendar filters alone never trigger this warning.
+
 To run the exporter directly, use a feed folder or ZIP and choose either
 `--all-routes` or an explicit route list. This example includes every route
 and uses the repository's sample feed.

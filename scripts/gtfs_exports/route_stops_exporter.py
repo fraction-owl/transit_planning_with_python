@@ -89,7 +89,8 @@ ROUTE_NAMES_FILE: Optional[str] = None
 ALL_ROUTES: bool = False
 
 # Optional five-column CSV: "off", "served" (selected passenger trips) or
-# "all" (also keep stops with no selected passenger service).
+# "all" (also keep stops with no selected passenger service and warn about
+# boarding stops absent from the entire feed's stop_times.txt).
 STOP_INVENTORY: str = "off"
 PRIMARY_STOP_KEY: str = "stop_code"  # or "stop_id". Joins always use stop_id.
 
@@ -921,15 +922,34 @@ def run(
         )
     unique = build_unique_stop_table(detail, visits, routes, target_route_ids)
     inventory = None
+    inventory_warning = ""
     if stop_inventory != "off":
+        scheduled_stops = set(stop_times["stop_id"])
         inventory = build_stop_inventory(
             stops,
             visits,
             detail,
             primary_stop_key,
             stop_inventory == "all",
-            set(stop_times["stop_id"]),
+            scheduled_stops,
         )
+        if stop_inventory == "all":
+            # Stations and entrances need not have stop times. Route and calendar
+            # filters must not turn a scheduled platform into a warning.
+            platforms = filter_platform_stops(stops)
+            unscheduled = platforms[~platforms["stop_id"].isin(scheduled_stops)]
+            if not unscheduled.empty:
+                examples = ", ".join(
+                    f"{key} ({name})"
+                    for key, name in unscheduled[[primary_stop_key, "stop_name"]]
+                    .head(5)
+                    .itertuples(index=False, name=None)
+                )
+                inventory_warning = (
+                    f"No scheduled trips in this feed for {len(unscheduled)} boarding stop(s). "
+                    f"Kept in inventory. Check for event or seasonal service. "
+                    f"{primary_stop_key}: {examples}"
+                )
 
     for (rid, short), grp in detail.groupby(["route_id", "route_short_name"], sort=True):
         logging.info(
@@ -969,6 +989,9 @@ def run(
         summary_lines.extend(
             [f"Inventory rows:     {len(inventory)}", f"Inventory CSV:      {inventory_path}"]
         )
+        if inventory_warning:
+            logging.warning("%s", inventory_warning)
+            summary_lines.append(f"WARNING: {inventory_warning}")
     if not write_run_log(output_dir, summary_lines, config_text, source_label) and REQUIRE_RUN_LOG:
         raise OSError(
             f"Run log could not be written to '{output_dir}' and REQUIRE_RUN_LOG is True."
