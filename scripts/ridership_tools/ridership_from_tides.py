@@ -1649,8 +1649,6 @@ def load_tides_table(
         InputDataError: If no file matches or a file cannot be read.
     """
     files = tides_input_files(path, pattern, table)
-    if len(files) == 1:
-        return load_tides_csv(files[0], table, keep_text), files
 
     # Only files of equal size can be identical, so only those are hashed.
     sizes = [p.stat().st_size for p in files]
@@ -1677,10 +1675,13 @@ def load_tides_table(
     dates: Dict[Path, set[dt.date]] = {}
     for file in kept:
         frame = load_tides_csv(file, table, keep_text)
+        # Concatenating first would fill absent keys with nulls, which pandas can join.
+        _require_columns(frame, ["service_date", "trip_id_performed"], str(file), "the join needs")
+        if len(kept) == 1:
+            return frame, kept
         frames.append(frame)
-        if "service_date" in frame.columns:
-            unique = pd.Series(frame["service_date"].dropna().unique())
-            dates[file] = set(_parse_dates(unique).dropna().dt.date)
+        unique = pd.Series(frame["service_date"].dropna().unique())
+        dates[file] = set(_parse_dates(unique).dropna().dt.date)
         logging.info("Read %d %s row(s) from %s.", len(frame), table, file.name)
 
     for file, frame in zip(kept[1:], frames[1:]):
@@ -1736,7 +1737,9 @@ def _parse_dates(values: pd.Series) -> pd.Series:
     """Parse a service_date column to midnight timestamps (NaT where unreadable)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        return pd.to_datetime(values, errors="coerce").dt.normalize()
+        # Pandas 2 otherwise applies the first month's format to every export.
+        fmt = "mixed" if _PANDAS_MAJOR >= 2 else None
+        return pd.to_datetime(values, format=fmt, errors="coerce").dt.normalize()
 
 
 def _casefolded(values: pd.Series, blank: str) -> pd.Series:

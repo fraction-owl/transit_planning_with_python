@@ -342,6 +342,17 @@ class Check(unittest.TestCase):
         self.assertIn("more than one trips_performed file", " ".join(logs.output))
         self.assertIn("ambiguous", self.result("analysis_readiness")[0]["notes"])
 
+    def test_data_folder_includes_standard_and_monthly_names(self) -> None:
+        """Standard filenames must not hide later months or a second format."""
+        self.put("trips_performed_2026-11.csv", TRIPS + T.replace("2026-10-05", "2026-11-05"))
+        self.put("stop_visits_2026-11.csv", VISITS + V.replace("10/5/2026", "11/5/2026"))
+        self.assertEqual(qa.main(self.options), 0)
+        self.assertEqual(self.months()["01", "2026-11"]["trips_with_visits"], "1")
+
+        self.put("trips_performed_2026-12.parquet", "")
+        with self.assertRaisesRegex(ValueError, "Both CSV and Parquet"):
+            qa._table_path(self.root, "trips_performed")
+
     def test_cancellation(self) -> None:
         """Keep explicit cancellations distinct from unknown service."""
         self.put("trips_performed.csv", TRIPS + T + "2026-10-06,01,P,A,Canceled,,,\n")

@@ -1636,6 +1636,7 @@ def load(
 ) -> dict[str, pd.DataFrame]:
     """Read both file families across all folders before resolving trip IDs."""
     data: dict[str, list[pd.DataFrame]] = {"runtime": [], "visits": []}
+    operator = COLUMN_MAP["operator"]
     audit = []
     errors = []
     if not folder.is_dir():
@@ -1682,8 +1683,8 @@ def load(
         audit.append(item)
         try:
             kind, df = read_report(path, runtime, visits)
-            if drop_operator:
-                df = df.drop(columns="Operator", errors="ignore")
+            if drop_operator and kind == "runtime" and operator:
+                df = df.drop(columns=operator, errors="ignore")
             item.update(report=kind, rows=len(df))
             if kind == "disabled":
                 continue
@@ -1756,7 +1757,7 @@ def load(
                     "source_file",
                     "reason",
                     "service_date",
-                    *[c for c in COLUMNS[kind] if c != "Operator"],
+                    *[c for c in COLUMNS[kind] if c != operator],
                 ]
                 rejected.reindex(columns=fields).to_csv(
                     reject_path, mode="a", header=not reject_path.exists(), index=False

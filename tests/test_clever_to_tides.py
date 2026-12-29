@@ -256,12 +256,21 @@ def test_excel_exports_are_reported(tmp_path: Path, caplog: pytest.LogCaptureFix
     assert "~$feb.xlsx" not in caplog.text
 
 
-def test_drop_operator_removes_driver_ids_everywhere(tmp_path: Path, feed: Path) -> None:
+@pytest.mark.parametrize("operator", ["Operator", "Driver ID"])
+def test_drop_operator_removes_driver_ids_everywhere(
+    tmp_path: Path, feed: Path, monkeypatch: pytest.MonkeyPatch, operator: str
+) -> None:
+    # Match the column list built at import when the agency edits the source mapping.
+    monkeypatch.setitem(conversion.COLUMN_MAP, "operator", operator)
+    monkeypatch.setitem(
+        conversion.COLUMNS, "runtime", [c for c in conversion.COLUMN_MAP.values() if c]
+    )
     raw = tmp_path / "raw"
     raw.mkdir()
     rows = pd.concat([runtime(), runtime().iloc[[1]]], ignore_index=True)
-    rows["OPERATOR"] = ["DRIVER1", "DRIVER2", "DRIVER3"]  # Header case varies by export
-    rejected = rows.iloc[[0]].assign(Vehicle="", OPERATOR="DRIVER4")
+    rows[operator.upper()] = ["DRIVER1", "DRIVER2", "DRIVER3"]
+    rejected = rows.iloc[[0]].assign(Vehicle="")
+    rejected[operator.upper()] = "DRIVER4"
     pd.concat([rows, rejected]).to_csv(raw / "runs.csv", index=False)
     base = ["--folder", str(raw), "--gtfs", str(feed), "--output"]
 
@@ -269,6 +278,7 @@ def test_drop_operator_removes_driver_ids_everywhere(tmp_path: Path, feed: Path)
     kept = tmp_path / "kept"
     assert conversion.main([*base, str(kept)]) == 1
     assert "DRIVER3" in (kept / "trips_conflicts.csv").read_text(encoding="utf-8")
+    assert "DRIVER4" not in (kept / "rejected_runtime.csv").read_text(encoding="utf-8")
 
     dest = tmp_path / "dropped"
     assert conversion.main([*base, str(dest), "--drop-operator"]) == 0

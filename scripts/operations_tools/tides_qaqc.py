@@ -169,7 +169,7 @@ def _parquet_rows(
         raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
 
 
-def _table_files(path: Path, stem: str) -> list[Path]:
+def _table_files(path: Path, stem: str, *, optional: bool = False) -> list[Path]:
     """Return a table file, or a folder's files whose names contain the table name."""
     if not path.is_dir():
         return [path]
@@ -178,15 +178,22 @@ def _table_files(path: Path, stem: str) -> list[Path]:
         for p in path.iterdir()
         if p.is_file() and stem in p.name.casefold() and p.suffix.casefold() in {".csv", ".parquet"}
     )
-    if not files:
+    if not files and not optional:
         raise ValueError(f"No {stem} CSV or Parquet file in {path}")
     if len({p.suffix.casefold() for p in files}) > 1:
-        raise ValueError(f"Both CSV and Parquet match {stem} in {path}. Keep one format.")
+        raise ValueError(
+            f"Multiple {stem} formats in {path}. Both CSV and Parquet match. Keep one format."
+        )
     return files
 
 
 def _table_path(base: Path, stem: str) -> Path:
-    """Refuse competing copies of the same table. Without one, use a folder's monthly files."""
+    """Use the same folder matches as explicit inputs, keeping diagnostics single-file."""
+    if stem in MONTHLY_TABLES:
+        files = _table_files(base, stem, optional=True)
+        if len(files) > 1:
+            return base
+        return files[0] if files else base / (stem + ".csv")
     choices = [
         p
         for p in base.iterdir()
@@ -194,13 +201,7 @@ def _table_path(base: Path, stem: str) -> Path:
     ]
     if len(choices) > 1:
         raise ValueError(f"Multiple {stem} files in {base}. Specify the file explicitly.")
-    if choices:
-        return choices[0]
-    monthly = any(
-        stem in p.name.casefold() and p.suffix.casefold() in {".csv", ".parquet"}
-        for p in base.iterdir()
-    )
-    return base if monthly and stem in MONTHLY_TABLES else base / (stem + ".csv")
+    return choices[0] if choices else base / (stem + ".csv")
 
 
 def read(path: Path, required: str = "") -> Iterator[Row]:
@@ -219,7 +220,7 @@ def read_table(path: Path, stem: str, required: str) -> Iterator[Row]:
     files = _table_files(path, stem)
     for file in files:
         for row in read(file, required):
-            d = row["service_date"]
+            d = day(row["service_date"])
             if first_seen.setdefault(d, file) != file:
                 shared.add(d)
             yield row

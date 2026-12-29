@@ -224,11 +224,19 @@ trips_performed = ../monthly
 stop_visits = ../monthly
 ```
 
-QA, OTP, ridership and `runtime_by_route.py` combine every file whose name contains the
-table name. Subfolders are not searched. Keep one format per folder, so pair `--parquet`
-with `--no-csv`. To add a month, convert it with `--start` and `--end` into a new folder,
-then copy its two tables in. Service dates found in more than one file are reported.
-Ridership, OTP and runtime drop exact copies. QA marks trips repeated across files as ambiguous.
+QA (including `--data-folder`), OTP, ridership and `runtime_by_route.py` combine every
+file whose name contains the table name, including unsuffixed files such as
+`trips_performed.csv`. Subfolders are not searched. Keep one format per table in a
+folder, so pair `--parquet` with `--no-csv`. To add a month, convert it with `--start`
+and `--end` into a new folder, then copy its two tables in.
+
+Each file needs `service_date` and `trip_id_performed`. Exports can use different
+date formats, such as `2026-01-05` and `2/2/2026`. The reports warn about overlapping
+service dates. Ridership, OTP and runtime drop exact copies. QA marks repeated trip
+keys as ambiguous. If two versions of a trip or stop sequence disagree on fields
+used by `runtime_by_route.py`, that report stops and identifies the conflicting key.
+Keep only the authoritative export for that record before rerunning.
+
 The converter reads all exports before splitting, so `--by-month` alone does not reduce memory.
 The runner converts raw CLEVER exports to single tables regardless of this setting.
 
@@ -380,7 +388,8 @@ python scripts/conversion_tools/clever_to_tides.py --folder exports --output vis
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output archive --gtfs feeds --parquet --no-csv --no-diagnostics --no-run-log
 ```
 
-Use `--drop-operator` to keep driver IDs out of every output file, or set
+Use `--drop-operator` to omit the driver IDs mapped by `COLUMN_MAP["operator"]`
+(default `Operator`) from every output file, or set
 `DROP_OPERATOR = True` in the script to apply it to runner conversions too. The
 `operator_id` column stays but is blank. Rows that differ only by driver then merge
 as duplicates instead of stopping the run as a conflict. Vehicle, block and trip times
