@@ -10,7 +10,8 @@
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # Set allow_unfiltered_census to true only to allow all counties with no codes.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
-# route_stops can add stop_inventory.csv. Choose off, served or all (includes unserved stops).
+# route_stops can add stop_inventory.csv. Choose off, served, all or passenger.
+# passenger keeps unscheduled stops and omits stops used only by non_revenue_routes.txt.
 archive_operating_days = 1111111
 clever_routes = ""
 tides_routes = 

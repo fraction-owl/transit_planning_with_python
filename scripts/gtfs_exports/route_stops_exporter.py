@@ -94,6 +94,9 @@ ALL_ROUTES: bool = False
 STOP_INVENTORY: str = "off"
 PRIMARY_STOP_KEY: str = "stop_code"  # or "stop_id". Joins always use stop_id.
 
+# Exact route_ids to omit from the inventory. Keep shared and unscheduled stops.
+INVENTORY_NON_REVENUE_IDS: List[str] = []
+
 # Optional service_id filter (values from trips.txt). Leave empty to consider
 # every calendar; set e.g. ["WKD"] to list only the stops served on weekdays.
 SERVICE_IDS: List[str] = []
@@ -818,6 +821,7 @@ def run(
     all_routes: bool | None = None,
     stop_inventory: str | None = None,
     primary_stop_key: str | None = None,
+    inventory_non_revenue_ids: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the feed, resolve the routes, and write both stop tables.
 
@@ -834,6 +838,7 @@ def run(
         all_routes: Select every route in routes.txt instead of using a list.
         stop_inventory: Additional CSV scope (off, served or all).
         primary_stop_key: Inventory identifier (stop_code or stop_id).
+        inventory_non_revenue_ids: Route IDs excluded only from the inventory.
 
     Returns:
         Tuple of (detail table, unique-stop table).
@@ -852,6 +857,11 @@ def run(
     all_routes = ALL_ROUTES if all_routes is None else all_routes
     stop_inventory = STOP_INVENTORY if stop_inventory is None else stop_inventory
     primary_stop_key = PRIMARY_STOP_KEY if primary_stop_key is None else primary_stop_key
+    non_revenue = set(
+        INVENTORY_NON_REVENUE_IDS
+        if inventory_non_revenue_ids is None
+        else inventory_non_revenue_ids
+    )
     if stop_inventory not in {"off", "served", "all"}:
         raise ValueError("STOP_INVENTORY must be off, served or all.")
     if primary_stop_key not in {"stop_code", "stop_id"}:
@@ -923,12 +933,27 @@ def run(
     unique = build_unique_stop_table(detail, visits, routes, target_route_ids)
     inventory = None
     inventory_warning = ""
+    excluded_stops: set[str] = set()
     if stop_inventory != "off":
         scheduled_stops = set(stop_times["stop_id"])
+        inventory_detail = detail
+        if non_revenue:
+            unknown = non_revenue - set(routes["route_id"])
+            if unknown:
+                raise ValueError(
+                    f"Unknown non-revenue route_id values in inventory: {sorted(unknown)}"
+                )
+            # Classify against all visits, even if a service, event or route
+            # selection hides the passenger trip at a shared stop.
+            internal_trips = trips.loc[trips["route_id"].isin(non_revenue), "trip_id"]
+            other = ~stop_times["trip_id"].isin(internal_trips)
+            excluded_stops = scheduled_stops - set(stop_times.loc[other, "stop_id"])
+            inventory_detail = detail[~detail["route_id"].isin(non_revenue)]
+        inventory_stops = stops[~stops["stop_id"].isin(excluded_stops)]
         inventory = build_stop_inventory(
-            stops,
+            inventory_stops,
             visits,
-            detail,
+            inventory_detail,
             primary_stop_key,
             stop_inventory == "all",
             scheduled_stops,
@@ -936,7 +961,7 @@ def run(
         if stop_inventory == "all":
             # Stations and entrances need not have stop times. Route and calendar
             # filters must not turn a scheduled platform into a warning.
-            platforms = filter_platform_stops(stops)
+            platforms = filter_platform_stops(inventory_stops)
             unscheduled = platforms[~platforms["stop_id"].isin(scheduled_stops)]
             if not unscheduled.empty:
                 examples = ", ".join(
@@ -989,6 +1014,14 @@ def run(
         summary_lines.extend(
             [f"Inventory rows:     {len(inventory)}", f"Inventory CSV:      {inventory_path}"]
         )
+        if non_revenue:
+            summary_lines.append(
+                f"Inventory non-revenue route_ids: {', '.join(sorted(non_revenue))}"
+            )
+            omitted = stops.loc[stops["stop_id"].isin(excluded_stops), "stop_id"]
+            summary_lines.append(
+                f"Non-revenue-only stop_ids ({len(omitted)}): {', '.join(sorted(omitted))}"
+            )
         if inventory_warning:
             logging.warning("%s", inventory_warning)
             summary_lines.append(f"WARNING: {inventory_warning}")
@@ -1042,6 +1075,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["off", "served", "all"],
         default=STOP_INVENTORY,
         help="Add a stop inventory for selected passenger service or all kept stops.",
+    )
+    parser.add_argument(
+        "--inventory-non-revenue-ids",
+        nargs="+",
+        default=INVENTORY_NON_REVENUE_IDS,
+        metavar="ROUTE_ID",
+        help="Omit these routes and their exclusive stops from the inventory only.",
     )
     parser.add_argument(
         "--primary-stop-key",
@@ -1119,6 +1159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             all_routes=args.all_routes,
             stop_inventory=args.stop_inventory,
             primary_stop_key=args.primary_stop_key,
+            inventory_non_revenue_ids=args.inventory_non_revenue_ids,
         )
     except (OSError, ValueError) as exc:
         logging.error("%s", exc)

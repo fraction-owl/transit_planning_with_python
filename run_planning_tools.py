@@ -204,7 +204,8 @@ GUIDE = {
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # Set allow_unfiltered_census to true only to allow all counties with no codes.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
-# route_stops can add stop_inventory.csv. Choose off, served or all (includes unserved stops).
+# route_stops can add stop_inventory.csv. Choose off, served, all or passenger.
+# passenger keeps unscheduled stops and omits stops used only by non_revenue_routes.txt.
 """,
     "agency_settings": """# stop_key = stop_code or stop_id. Use a projected EPSG in feet.
 # route_key = auto, route_id or route_short_name sets how route lists are read.
@@ -712,7 +713,9 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         "tods_flag": lambda: choice("tods_movements_complete", {"true", "false"}),
         "layover_policy": lambda: choice("layover_in_revenue_hours", {"true", "false"}),
         "stop_scope": lambda: choice("stop_scope", {"all_stops", "after_routes"}),
-        "route_stop_inventory": lambda: choice("route_stop_inventory", {"off", "served", "all"}),
+        "route_stop_inventory": lambda: choice(
+            "route_stop_inventory", {"off", "served", "all", "passenger"}
+        ),
     }
     problems = {}
     for need, check in checks.items():
@@ -1695,13 +1698,16 @@ def arguments(
                 "so route_stops would select the excluded routes too."
             )
         args = ["--gtfs-path", gtfs, *output]
-        if cfg["route_stop_inventory"] != "off":
+        scope = cfg["route_stop_inventory"]
+        if scope != "off":
             args += [
                 "--stop-inventory",
-                cfg["route_stop_inventory"],
+                "all" if scope == "passenger" else scope,
                 "--primary-stop-key",
                 cfg["stop_key"],
             ]
+            if scope == "passenger" and inv.routes["non_revenue_routes"]:
+                args += ["--inventory-non-revenue-ids", *inv.routes["non_revenue_routes"]]
         args += ["--routes", *eligible]
     elif name == "interlining":
         args = ["--gtfs-path", gtfs, *output]

@@ -371,6 +371,31 @@ def test_inventory_rejects_bad_codes_before_writing(tmp_path: Path, replacement:
     assert pd.read_csv(out / target.INVENTORY_FILENAME).stop_id.tolist() == ["A", "B", "C", "D"]
 
 
+def test_inventory_non_revenue_ids_use_full_feed_before_service_filter(tmp_path: Path) -> None:
+    feed = _write_feed(tmp_path)
+    out = tmp_path / "out"
+    # Route 20 is internal. D also has Sunday service on 30, hidden on weekdays.
+    # STN has only 20. The original route reports still show all selected trips.
+    detail, _ = target.run(
+        feed,
+        out,
+        all_routes=True,
+        stop_inventory="all",
+        service_ids=["WKD"],
+        platform_stops_only=False,
+        inventory_non_revenue_ids=["R20"],
+    )
+    assert "STN" in set(detail.stop_id)
+    data = pd.read_csv(out / target.INVENTORY_FILENAME, dtype=str).set_index("stop_code")
+    assert data.index.tolist() == ["1001", "1002", "1003", "1004"]
+    assert data.loc["1002", "Routes and directions"] == "10 (0) | 10 (1)"
+    assert data.loc["1004", "Routes and directions"] == "No selected service"
+    with pytest.raises(ValueError, match="Unknown non-revenue route_id"):
+        target.run(
+            feed, out, all_routes=True, stop_inventory="all", inventory_non_revenue_ids=["20"]
+        )
+
+
 def test_inventory_zip_and_route_scope(tmp_path: Path) -> None:
     feed = _write_feed(tmp_path, zipped=True)
     out = tmp_path / "out"

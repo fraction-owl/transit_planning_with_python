@@ -257,6 +257,33 @@ def test_route_stop_inventory_uses_profile_and_exclusions(tmp_path: Path) -> Non
         ]
 
 
+def test_passenger_inventory_preserves_event_shared_and_unscheduled_stops(tmp_path: Path) -> None:
+    runner.templates(tmp_path)
+    feed = tiny_feed(tmp_path)
+    with (feed / "stops.txt").open("a") as stops:
+        stops.write("s2,Garage,2\ns3,Event Center,3\ns4,Seasonal,4\n")
+    with (feed / "stop_times.txt").open("a") as times:
+        times.write(
+            "t4,s1,1,09:00:00,09:00:00\nt4,s2,2,09:05:00,09:05:00\nt2,s3,1,10:00:00,10:00:00\n"
+        )
+    (tmp_path / "non_revenue_routes.txt").write_text("40\n")
+    (tmp_path / "event_routes.txt").write_text("R2\n")
+    edit(tmp_path, "input_paths", "gtfs_current", "feed")
+    edit(tmp_path, "run_settings", "exclude_events", "true")
+    edit(tmp_path, "run_settings", "route_stop_inventory", "passenger")
+    assert runner.main(run_args(tmp_path, "--only", "route_stops")) == 0
+    path = next((tmp_path / "runs").rglob("stop_inventory.csv"))
+    with path.open(newline="", encoding="utf-8") as inventory:
+        assert list(csv.reader(inventory))[1:] == [
+            ["1", "One", "10", "", ""],
+            ["3", "Event Center", "No selected service", "", ""],
+            ["4", "Seasonal", "No scheduled trips", "", ""],
+        ]
+    log = (path.parent / "route_stops_exporter_runlog.txt").read_text(encoding="utf-8")
+    assert "Non-revenue-only stop_ids (1): s2" in log
+    assert "stop_code: 4 (Seasonal)" in log
+
+
 def test_route_stop_inventory_legacy_and_invalid_settings(tmp_path: Path) -> None:
     config(tmp_path)
     path = tmp_path / "run_settings.txt"

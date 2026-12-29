@@ -505,7 +505,15 @@ route exclusions. The job still writes its two route reports.
 | --- | --- |
 | `off` (default) | No additional CSV. Existing settings folders keep this behavior. |
 | `served` | Boarding stops served by selected passenger trips. |
+| `passenger` | All boarding stops except those used exclusively by routes in `non_revenue_routes.txt`. |
 | `all` | All boarding stops, including stops with no selected passenger trips. |
+
+Use `route_stop_inventory = passenger` for a passenger stop list that retains
+unscheduled stops. This checks every trip in the feed before route and calendar
+filters. A shared stop stays in the inventory even if its passenger trips fall
+outside the selection. The log lists the omitted stop IDs. For a standalone
+export, use `--stop-inventory all --inventory-non-revenue-ids R1 R2` with the
+exact GTFS route IDs for your system.
 
 Each row contains the configured `stop_code` or `stop_id`, stop name, routes and
 directions, X (longitude) and Y (latitude) in WGS 84 decimal degrees. Import the
@@ -522,7 +530,7 @@ case and outer whitespace). In `all` mode, stops with only these trips show
 names contain the word “test”. “No selected service” means the stop has stop
 times outside the selection. “No scheduled trips” means it has no stop times.
 
-In `all` mode, the exporter keeps boarding stops missing from the full
+In `all` and `passenger` modes, the exporter keeps boarding stops missing from the full
 `stop_times.txt` and logs a warning with the count and up to five stop keys
 and names. Event or seasonal stops may be valid even when this feed has no
 trips for them. Route and calendar filters alone never trigger this warning.
