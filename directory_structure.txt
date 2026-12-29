@@ -43,6 +43,8 @@ transit_planning_with_python/
 │   ├── stop_improvement_standards.txt
 │   └── time_periods.txt
 ├── sample_data/
+│   ├── census/
+│   │   └── README.md
 │   ├── gtfs/
 │   │   ├── current/
 │   │   │   └── dc_2026.zip
@@ -87,6 +89,8 @@ transit_planning_with_python/
 │   │   ├── ntd_ridership_by_route_2026_10_oct.xlsx
 │   │   ├── ntd_ridership_by_route_2026_11_nov.xlsx
 │   │   └── ntd_ridership_by_route_2026_12_dec.xlsx
+│   ├── policy_and_planning_docs/
+│   │   └── README.md
 │   ├── tides/
 │   │   ├── stop_visits.csv
 │   │   └── trips_performed.csv
