@@ -1,4 +1,4 @@
-"""Compare observed stop ridership across consecutive service periods.
+r"""Compare observed stop ridership across consecutive service periods.
 
 Inputs
 ------
