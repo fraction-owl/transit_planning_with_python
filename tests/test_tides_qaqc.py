@@ -233,6 +233,89 @@ class Check(unittest.TestCase):
         self.assertEqual(self.result("block_date")[1]["schedule_flag"], "NO_RECORDS")
         self.assertEqual(row["otp"], "REVIEW")
 
+    def months(self) -> dict[tuple[str, str], dict[str, str]]:
+        return {(r["route_id"], r["month"]): r for r in self.result("route_month")}
+
+    def monthly_feed(self) -> None:
+        """Schedule routes 01 and 02 daily from October to December, and 03 in October only."""
+        week = "monday,tuesday,wednesday,thursday,friday,saturday,sunday"
+        self.put(
+            "calendar.txt",
+            f"service_id,start_date,end_date,{week}\n"
+            "S,20261001,20261231,1,1,1,1,1,1,1\nO,20261001,20261031,1,1,1,1,1,1,1\n",
+        )
+        self.put("calendar_dates.txt", "service_id,date,exception_type\n")
+        self.put("trips.txt", "route_id,service_id,trip_id\n01,S,A\n02,S,B\n03,O,C\n")
+        self.put(
+            "stop_times.txt",
+            "trip_id,stop_sequence,departure_time,timepoint\n"
+            + "".join(f"{t},1,08:00:00,1\n{t},2,08:10:00,1\n" for t in "ABC"),
+        )
+
+    def daily(self, route: str, tid: str, month: int, days: range) -> str:
+        """Build one trip per day."""
+        return "".join(
+            f"2026-{month}-{d:02},{route},{tid}{month}{d},{tid},Scheduled,08:00:00,08:10:00,1\n"
+            for d in days
+        )
+
+    def test_route_month_with_gtfs(self) -> None:
+        """Separate empty, thin, gapped, unmatched and unscheduled months."""
+        self.monthly_feed()
+        self.put(
+            "trips_performed.csv",
+            TRIPS
+            + self.daily("01", "A", 10, range(1, 32))
+            + self.daily("01", "A", 11, range(1, 30))  # One day short of 30
+            + self.daily("02", "B", 10, range(1, 11))
+            + self.daily("02", "X", 11, range(1, 31))  # IDs from another feed
+            + self.daily("03", "C", 10, range(1, 32)),
+        )
+        self.put(
+            "stop_visits.csv",
+            VISITS
+            + "".join(f"2026-10-{d:02},A10{d},1,08:00:00,08:00:00,,,,true\n" for d in range(1, 32))
+            + "2026-11-01,A111,1,08:00:00,08:00:00,,,,true\n",
+        )
+        self.check("--start-date", "2026-10-01", "--end-date", "2026-12-31")
+        rows = self.months()
+        self.assertEqual(
+            {k: r["schedule_flag"] for k, r in rows.items()},
+            {
+                ("01", "2026-10"): "OK",
+                ("01", "2026-11"): "MISSING_DAYS",
+                ("01", "2026-12"): "NO_RECORDS",
+                ("02", "2026-10"): "LOW_COVERAGE",
+                ("02", "2026-11"): "UNMATCHED_RECORDS",
+                ("02", "2026-12"): "NO_RECORDS",
+                ("03", "2026-10"): "OK",
+                ("03", "2026-11"): "NOT_SCHEDULED",
+                ("03", "2026-12"): "NOT_SCHEDULED",
+            },
+        )
+        november = rows["01", "2026-11"]
+        self.assertEqual((november["scheduled"], november["recorded"]), ("30", "29"))
+        self.assertEqual(november["days_without_records"], "1")
+        self.assertEqual(november["visit_flag"], "LOW_COVERAGE")
+        self.assertEqual(rows["01", "2026-10"]["visit_flag"], "OK")
+        self.assertEqual(rows["02", "2026-10"]["visit_flag"], "NO_VISITS")
+        self.assertEqual(rows["01", "2026-12"]["visit_flag"], "")
+        notes = {r["route_id"]: r["notes"] for r in self.result("analysis_readiness")}
+        self.assertIn("no records in 2026-12", notes["01"])
+        self.assertNotIn("no records in", notes["03"])
+
+    def test_route_month_without_gtfs(self) -> None:
+        """An empty month is flagged, but nothing is called complete without a schedule."""
+        self.put("trips_performed.csv", TRIPS + self.daily("01", "A", 10, range(1, 32)))
+        dates = ["--start-date", "2026-10-01", "--end-date", "2026-11-30"]
+        self.assertEqual(qa.main([*self.options, *dates]), 0)
+        rows = self.months()
+        self.assertEqual(rows["01", "2026-10"]["schedule_flag"], "NOT_COMPARED")
+        self.assertEqual(rows["01", "2026-11"]["schedule_flag"], "NO_RECORDS")
+        self.assertEqual(rows["01", "2026-11"]["scheduled"], "")
+        self.assertEqual(rows["01", "2026-11"]["days_without_records"], "30")
+        self.assertIn("no records in 2026-11", self.result("analysis_readiness")[0]["notes"])
+
     def test_cancellation(self) -> None:
         """Keep explicit cancellations distinct from unknown service."""
         self.put("trips_performed.csv", TRIPS + T + "2026-10-06,01,P,A,Canceled,,,\n")

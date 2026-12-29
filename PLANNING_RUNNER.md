@@ -214,6 +214,26 @@ Archive mode checks each table after writing. It preserves ordered text fields i
 
 Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
 
+### Check for missing months
+
+`route_month.csv` has one row per route and calendar month in the period.
+`schedule_flag` compares trip records with GTFS.
+
+| Flag | Meaning |
+| --- | --- |
+| NO_RECORDS | The route has no trip records that month |
+| UNMATCHED_RECORDS | Trips exist but none match the scheduled trips. Check the feed version and trip IDs |
+| LOW_COVERAGE | Fewer scheduled trips are recorded than `--min-coverage` (90% by default) |
+| MISSING_DAYS | Coverage passes, but at least one scheduled day has no records |
+| NOT_SCHEDULED | GTFS has no service for the route that month |
+| NOT_COMPARED | Records exist, but no GTFS was supplied to judge them |
+
+`visit_flag` checks separately whether recorded trips have stop visits.
+Set both dates, or a month missing from every route at the start or end of the
+period cannot be seen. Without GTFS, a route absent from the whole export is listed only if
+named in `--routes`, and `NO_RECORDS` may just mean there was no service.
+`days_without_records` counts scheduled days with GTFS and all calendar days without it.
+
 ### Check AVL coverage on one service day
 
 With GTFS, TIDES `trips_performed` and `stop_visits`, the QA job writes
