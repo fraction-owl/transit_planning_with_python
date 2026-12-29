@@ -1513,6 +1513,7 @@ COLUMNS = {
     "runtime": [v for v in COLUMN_MAP.values() if v],
     "visits": [name for name in VISIT_COLUMN_MAP.values() if name],
 }
+EXCEL_SUFFIXES = {".xls", ".xlsx", ".xlsm", ".xlsb"}  # Reported, never read
 TIME_FIELDS = {
     "Scheduled Passing Time",
     "Actual Time",
@@ -1638,16 +1639,27 @@ def load(
     for root in roots:
         if not root.is_dir():
             raise ValueError(f"Missing CLEVER input directory {root}.")
-    files = sorted(
+    found = sorted(
         (
             p
             for root in roots
             for p in root.rglob("*")
-            if p.is_file() and p.suffix.lower() == ".csv" and not p.name.startswith(("~$", "."))
+            if p.is_file() and not p.name.startswith(("~$", "."))
         ),
         key=lambda p: str(p).casefold(),
     )
+    files = [p for p in found if p.suffix.lower() == ".csv"]
     logger.info("Found %d CLEVER CSV files.", len(files))
+    workbooks = [str(p.relative_to(folder)) for p in found if p.suffix.lower() in EXCEL_SUFFIXES]
+    if workbooks:
+        more = f" and {len(workbooks) - 5} more" if len(workbooks) > 5 else ""
+        logger.warning(
+            "Skipped %d Excel file(s). Only .csv is read, so export them as CSV to include "
+            "their data: %s%s",
+            len(workbooks),
+            ", ".join(workbooks[:5]),
+            more,
+        )
     for path in files:
         item = {
             "file": str(path.relative_to(folder)),

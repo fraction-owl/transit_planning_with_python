@@ -298,7 +298,7 @@ To run just the combined converter, choose a new output directory outside the ra
 python scripts/conversion_tools/clever_to_tides.py --folder exports --gtfs current/gtfs.zip --output converted --start 2026-01-05 --end 2026-01-11
 ```
 
-The converter reads nested CSVs by header, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
+The converter reads nested CSVs by header, warns about any Excel files it skips, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
 
 For a standalone run, download just `clever_to_tides.py`. Set the paths and export
 switches at the top or pass flags. The runner still uses CSV and diagnostics by default.

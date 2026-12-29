@@ -239,6 +239,23 @@ def test_split_daytime_exports(tmp_path: Path, feed: Path) -> None:
     assert data["visits"]["Actual Time"].iloc[1] == "2026-01-05 09:21:00"
 
 
+def test_excel_exports_are_reported(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    raw = tmp_path / "raw"
+    (raw / "nested").mkdir(parents=True)
+    runtime().to_csv(raw / "runs.csv", index=False)
+    args = ["--folder", str(raw), "--no-stop-visits", "--output"]
+    assert conversion.main([*args, str(tmp_path / "csv_only")]) == 0
+    assert "Excel" not in caplog.text
+
+    for name in ("feb.xlsx", "nested/mar.XLS", "~$feb.xlsx"):
+        (raw / name).write_bytes(b"not read")
+    assert conversion.main([*args, str(tmp_path / "mixed")]) == 0
+    assert "Skipped 2 Excel file(s)" in caplog.text
+    assert "feb.xlsx" in caplog.text
+    assert "mar.XLS" in caplog.text
+    assert "~$feb.xlsx" not in caplog.text
+
+
 def test_missing_split_directory(tmp_path: Path) -> None:
     (tmp_path / "runtime").mkdir()
     with pytest.raises(ValueError, match="stop_events"):
