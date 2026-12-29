@@ -115,6 +115,7 @@ DEFAULTS = {
         "allow_unfiltered_census": "false",
         "coverage_service_ids": "",
         "stop_scope": "all_stops",
+        "route_stop_inventory": "off",
     },
 }
 OPERATING = "operating_non_revenue_routes"
@@ -203,6 +204,8 @@ GUIDE = {
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # Set allow_unfiltered_census to true only to allow all counties with no codes.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
+# route_stops can add stop_inventory.csv. Choose off, served, all or passenger.
+# passenger keeps unscheduled stops and omits stops used only by non_revenue_routes.txt.
 """,
     "agency_settings": """# stop_key = stop_code or stop_id. Use a projected EPSG in feet.
 # route_key = auto, route_id or route_short_name sets how route lists are read.
@@ -281,7 +284,9 @@ JOBS = {
     "archive": Job("history", "field_tools/gtfs_service_change_dates", "pandas openpyxl"),
     "calendar": Job("qa", "gtfs_data_quality/gtfs_calendar_inspector", needs="exclusions"),
     "headways": Job("scheduled", "gtfs_exports/headway_span_exporter", needs="exclusions"),
-    "route_stops": Job("scheduled", "gtfs_exports/route_stops_exporter", needs="exclusions"),
+    "route_stops": Job(
+        "scheduled", "gtfs_exports/route_stops_exporter", needs="exclusions route_stop_inventory"
+    ),
     "interlining": Job(
         "scheduled", "gtfs_exports/interlined_routes_exporter", needs="blocks exclusions"
     ),
@@ -396,6 +401,7 @@ min_daily_trips =
 
 # Settings files written before a key existed fall back to its default.
 OPTIONAL_SETTINGS = {
+    "route_stop_inventory",
     "bus_seats",
     "express_load_factor_limit",
     "local_load_factor_limit",
@@ -708,6 +714,9 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         "tods_flag": lambda: choice("tods_movements_complete", {"true", "false"}),
         "layover_policy": lambda: choice("layover_in_revenue_hours", {"true", "false"}),
         "stop_scope": lambda: choice("stop_scope", {"all_stops", "after_routes"}),
+        "route_stop_inventory": lambda: choice(
+            "route_stop_inventory", {"off", "served", "all", "passenger"}
+        ),
     }
     problems = {}
     for need, check in checks.items():
@@ -1689,7 +1698,18 @@ def arguments(
                 f"Excluded route short names {clash} equal retained route_ids, "
                 "so route_stops would select the excluded routes too."
             )
-        args = ["--gtfs-path", gtfs, *output, "--routes", *eligible]
+        args = ["--gtfs-path", gtfs, *output]
+        scope = cfg["route_stop_inventory"]
+        if scope != "off":
+            args += [
+                "--stop-inventory",
+                "all" if scope == "passenger" else scope,
+                "--primary-stop-key",
+                cfg["stop_key"],
+            ]
+            if scope == "passenger" and inv.routes["non_revenue_routes"]:
+                args += ["--inventory-non-revenue-ids", *inv.routes["non_revenue_routes"]]
+        args += ["--routes", *eligible]
     elif name == "interlining":
         args = ["--gtfs-path", gtfs, *output]
     elif name == "hours":

@@ -493,6 +493,55 @@ The runner dispatches only the registered jobs. It never discovers and executes 
 - **OTP.** The 85% target is a performance benchmark. The child script retains its default scoring window and timepoint rules. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
 - **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Configure [Census inputs](#prepare-census-data-for-coverage) for coverage. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.
 
+## Export a stop inventory
+
+Set `route_stop_inventory = all` in `run_settings.txt` and run
+`python run_planning_tools.py --only route_stops`. The runner uses `gtfs_current`
+(or legacy `gtfs`) from `input_paths.txt`, the agency's `stop_key` and the usual
+route exclusions. The job still writes its two route reports.
+
+| Setting | Rows in the additional `route_stops/stop_inventory.csv` |
+| --- | --- |
+| `off` (default) | No additional CSV. Existing settings folders keep this behavior. |
+| `served` | Boarding stops served by selected passenger trips. |
+| `passenger` | All boarding stops except those used exclusively by routes in `non_revenue_routes.txt`. |
+| `all` | All boarding stops, including stops with no selected passenger trips. |
+
+Use `route_stop_inventory = passenger` for a passenger stop list that retains
+unscheduled stops. This checks every trip in the feed before route and calendar
+filters. A shared stop stays in the inventory even if its passenger trips fall
+outside the selection. The log lists the omitted stop IDs. For a standalone
+export, use `--stop-inventory all --inventory-non-revenue-ids R1 R2` with the
+exact GTFS route IDs for your system.
+
+Each row contains the configured `stop_code` or `stop_id`, stop name, routes and
+directions, X (longitude) and Y (latitude) in WGS 84 decimal degrees. Import the
+identifier column as text to preserve leading zeros. The key must be populated
+and unique among exported stops. GTFS joins always use `stop_id`.
+
+For example, `10 (0) Northbound | 20 (1) Westbound` lists two routes with their
+GTFS direction IDs in parentheses. Each distinct trip headsign appears only at
+stops that trip visits. Missing directions and headsigns are omitted.
+
+The inventory omits trips whose headsign is exactly “Not In Service” (ignoring
+case and outer whitespace). In `all` mode, stops with only these trips show
+“Non-revenue trips only”, or “Test trips only” if all corresponding route long
+names contain the word “test”. “No selected service” means the stop has stop
+times outside the selection. “No scheduled trips” means it has no stop times.
+
+In `all` and `passenger` modes, the exporter keeps boarding stops missing from the full
+`stop_times.txt` and logs a warning with the count and up to five stop keys
+and names. Event or seasonal stops may be valid even when this feed has no
+trips for them. Route and calendar filters alone never trigger this warning.
+
+To run the exporter directly, use a feed folder or ZIP and choose either
+`--all-routes` or an explicit route list. This example includes every route
+and uses the repository's sample feed.
+
+```sh
+python scripts/gtfs_exports/route_stops_exporter.py --gtfs-path sample_data/gtfs/current/dc_2026.zip --output-dir planning_runs/stops --all-routes --stop-inventory all --primary-stop-key stop_code
+```
+
 ## How route lists reach each report
 
 The runner resolves each list to `route_id` values once, then passes each report what its script matches on.
