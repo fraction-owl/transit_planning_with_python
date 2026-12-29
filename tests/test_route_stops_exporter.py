@@ -293,6 +293,7 @@ def test_all_routes_inventory_uses_actual_calls_and_keeps_unserved(tmp_path: Pat
 def test_inventory_warns_only_for_platforms_without_any_stop_times(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, key: str, expected: str
 ) -> None:
+    caplog.set_level(logging.WARNING)
     feed = _write_feed(tmp_path)
     with (feed / "stops.txt").open("a", encoding="utf-8") as stops:
         stops.write("E,0012,Event Park,38.95,-77.01,0\nF,1011,Park Station,38.95,-77.01,1\n")
@@ -310,6 +311,7 @@ def test_inventory_warns_only_for_platforms_without_any_stop_times(
     inventory = pd.read_csv(out / target.INVENTORY_FILENAME, dtype=str).set_index(key)
     assert inventory.loc[expected, "Routes and directions"] == "No scheduled trips"
     assert len(caplog.messages) == 1
+    assert caplog.records[0].levelno == logging.WARNING
     warning = caplog.messages[0]
     assert "No scheduled trips in this feed for 1 boarding stop" in warning
     assert f"{key}: {expected} (Event Park)" in warning
