@@ -256,6 +256,37 @@ def test_excel_exports_are_reported(tmp_path: Path, caplog: pytest.LogCaptureFix
     assert "~$feb.xlsx" not in caplog.text
 
 
+def test_drop_operator_removes_driver_ids_everywhere(tmp_path: Path, feed: Path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = pd.concat([runtime(), runtime().iloc[[1]]], ignore_index=True)
+    rows["OPERATOR"] = ["DRIVER1", "DRIVER2", "DRIVER3"]  # Header case varies by export
+    rejected = rows.iloc[[0]].assign(Vehicle="", OPERATOR="DRIVER4")
+    pd.concat([rows, rejected]).to_csv(raw / "runs.csv", index=False)
+    base = ["--folder", str(raw), "--gtfs", str(feed), "--output"]
+
+    # Kept by default. The same trip under two drivers is a conflict.
+    kept = tmp_path / "kept"
+    assert conversion.main([*base, str(kept)]) == 1
+    assert "DRIVER3" in (kept / "trips_conflicts.csv").read_text(encoding="utf-8")
+
+    dest = tmp_path / "dropped"
+    assert conversion.main([*base, str(dest), "--drop-operator"]) == 0
+    trips_out = pd.read_csv(dest / "trips_performed.csv", dtype=str)
+    assert len(trips_out) == 2
+    assert trips_out["operator_id"].isna().all()
+    assert (dest / "rejected_runtime.csv").is_file()
+    for path in dest.iterdir():
+        assert "DRIVER" not in path.read_text(encoding="utf-8"), path
+
+    # Conflicts other than the driver still stop the run, without exposing driver IDs.
+    rows.loc[2, "Actual Finish Time"] = "1/5/2026 09:30"
+    rows.to_csv(raw / "runs.csv", index=False)
+    clash = tmp_path / "clash"
+    assert conversion.main([*base, str(clash), "--drop-operator"]) == 1
+    assert "DRIVER" not in (clash / "trips_conflicts.csv").read_text(encoding="utf-8")
+
+
 def test_missing_split_directory(tmp_path: Path) -> None:
     (tmp_path / "runtime").mkdir()
     with pytest.raises(ValueError, match="stop_events"):

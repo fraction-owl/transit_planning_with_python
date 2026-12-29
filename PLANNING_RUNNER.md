@@ -310,6 +310,13 @@ python scripts/conversion_tools/clever_to_tides.py --folder exports --output vis
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output archive --gtfs feeds --parquet --no-csv --no-diagnostics --no-run-log
 ```
 
+Use `--drop-operator` to keep driver IDs out of every output file, or set
+`DROP_OPERATOR = True` in the script to apply it to runner conversions too. The
+`operator_id` column stays but is blank. Rows that differ only by driver then merge
+as duplicates instead of stopping the run as a conflict. Vehicle, block and trip times
+remain, so anyone holding the driver roster could still link a trip to a driver. The
+source exports and earlier outputs are not changed.
+
 Use `--no-stop-visits` for runtime alone. Parquet needs PyArrow and tries Zstandard,
 Snappy, gzip and finally uncompressed output. A folder of ZIPs uses the feeds'
 calendars and exceptions. Overlapping feeds must agree on the trip matching

@@ -13,6 +13,10 @@ Use --same-day-clocks only when visit clocks always fall on the calendar date
 in Date. For overnight service supply complete timestamps. Runtime records
 always require dated timestamps. Inspect source_files.csv for per-field counts
 after row filtering and before deduplication. Blank fields are not parse errors.
+
+Use --drop-operator to discard driver IDs as each file is read. operator_id stays
+in trips_performed as a blank column. Vehicle, block and trip times remain, so
+records can still be linked to a driver by anyone holding the roster.
 """
 
 from __future__ import annotations
@@ -43,6 +47,7 @@ OUTPUT_DIR: Path | None = None  # Empty destination outside the export tree
 CROSSWALK_PATH: Path | None = None
 SPLIT_FOLDERS = False
 SAME_DAY_CLOCKS = False
+DROP_OPERATOR = False  # True leaves operator_id blank and driver IDs out of every output
 ROUTES: list[str] = []  # Optional source route IDs that agree with GTFS route_id
 START_DATE = ""
 END_DATE = ""
@@ -1622,6 +1627,7 @@ def load(
     runtime: bool = True,
     visits: bool = True,
     same_day_clocks: bool = False,
+    drop_operator: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Read both file families across all folders before resolving trip IDs."""
     data: dict[str, list[pd.DataFrame]] = {"runtime": [], "visits": []}
@@ -1671,6 +1677,8 @@ def load(
         audit.append(item)
         try:
             kind, df = read_report(path, runtime, visits)
+            if drop_operator:
+                df = df.drop(columns="Operator", errors="ignore")
             item.update(report=kind, rows=len(df))
             if kind == "disabled":
                 continue
@@ -1869,6 +1877,7 @@ def convert(args: argparse.Namespace, dest: Path) -> str:
         args.end,
         split_folders=args.split_folders,
         same_day_clocks=args.same_day_clocks,
+        drop_operator=args.drop_operator,
         runtime=args.trips_performed,
         visits=args.stop_visits,
     )
@@ -2135,6 +2144,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=SAME_DAY_CLOCKS,
         help="Use Date for visit clocks on same-day service",
+    )
+    parser.add_argument(
+        "--drop-operator",
+        action=argparse.BooleanOptionalAction,
+        default=DROP_OPERATOR,
+        help="Discard driver IDs and leave operator_id blank",
     )
     for option, default, help_text in [
         ("trips-performed", EXPORT_TRIPS_PERFORMED, "Convert runtime reports"),
