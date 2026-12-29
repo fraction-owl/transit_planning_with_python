@@ -387,11 +387,12 @@ python scripts/conversion_tools/clever_to_tides.py --folder exports --output vis
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output archive --gtfs feeds --parquet --no-csv --no-diagnostics --no-run-log
 ```
 
-Use `--drop-operator` to omit the driver IDs mapped by `COLUMN_MAP["operator"]`
-(default `Operator`) from every output file, or set
-`DROP_OPERATOR = True` in the script to apply it to runner conversions too. The
+By default the converter omits the driver IDs mapped by `COLUMN_MAP["operator"]`
+(default `Operator`) from every output file, including runner conversions. The
 `operator_id` column stays but is blank. Rows that differ only by driver then merge
-as duplicates instead of stopping the run as a conflict. Vehicle, block and trip times
+as duplicates instead of stopping the run as a conflict. To keep driver IDs, pass
+`--no-drop-operator`, or set `DROP_OPERATOR = False` in the script to apply it to
+runner conversions too. Vehicle, block and trip times
 remain, so anyone holding the driver roster could still link a trip to a driver. The
 source exports and earlier outputs are not changed.
 
