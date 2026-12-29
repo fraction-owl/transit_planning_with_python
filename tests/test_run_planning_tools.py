@@ -52,9 +52,23 @@ def test_profile_errors(tmp_path: Path) -> None:
         runner.selection(cfg, "otpp")
 
 
+def test_profiles_ignore_retired_spare_ratio_but_reject_unknown_keys(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    profile = tmp_path / "agency_settings.txt"
+    assert "spare_ratio_pct" not in profile.read_text()
+    assert "spare_ratio_pct" not in cfg
+    with profile.open("a") as f:
+        f.write("spare_ratio_pct = 20\n")
+    assert runner.settings_from(tmp_path) == cfg
+    with profile.open("a") as f:
+        f.write("unknown_setting = 20\n")
+    with pytest.raises(ValueError, match="unknown setting"):
+        runner.settings_from(tmp_path)
+
+
 def test_optional_hours_policy(tmp_path: Path) -> None:
     cfg = config(tmp_path)
-    assert cfg["spare_ratio_pct"] == cfg["min_recovery_pct"] == ""
+    assert cfg["min_recovery_pct"] == ""
     assert cfg["recovery_basis"] == "running_time"
     assert cfg["layover_in_revenue_hours"] == "true"
     profile = tmp_path / "agency_settings.txt"

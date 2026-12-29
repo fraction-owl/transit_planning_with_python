@@ -31,7 +31,6 @@ from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -104,7 +103,7 @@ def operating_settings(folder: Path) -> dict[str, str]:
     if cfg["recovery_basis"] not in {"running_time", "cycle_time"}:
         raise ValueError("recovery_basis must be running_time or cycle_time.")
     limits = ("min_recovery_pct", "target_recovery_pct", "max_recovery_pct")
-    for key in ("spare_ratio_pct", "min_layover_minutes", "min_interline_minutes", *limits):
+    for key in ("min_layover_minutes", "min_interline_minutes", *limits):
         if cfg[key]:
             try:
                 value = float(cfg[key])
@@ -663,9 +662,6 @@ def operating_day(
         unresolved_gap_hours=unresolved,
         vehicle_revenue_hours=passenger + (layover if include_layover else 0),
     )
-    if cfg["spare_ratio_pct"]:
-        spares = math.ceil(peak * Decimal(cfg["spare_ratio_pct"]) / 100)
-        result.update(spares=spares, estimated_fleet=peak + spares)
     return result, turns
 
 
@@ -677,7 +673,6 @@ def fiscal_year(service_date: date, start_month: int) -> int:
 def operating_review(args: argparse.Namespace) -> str:
     """Calculate each schedule pattern once and map it to all its GTFS service dates."""
     days, turns, notes = [], [], []
-    ratio = args.settings["spare_ratio_pct"]
     month = args.settings["fiscal_year_start_month"]
     if month:
         notes.append(
@@ -724,17 +719,9 @@ def operating_review(args: argparse.Namespace) -> str:
             if month:
                 record["fiscal_year"] = fiscal_year(service_date, int(month))
             days.append(record)
-        valid = [entry for entry in cache.values() if not entry["skipped_reason"]]
+        valid = [entry["pvr"] for entry in cache.values() if not entry["skipped_reason"]]
         if valid:
-            peak = max(valid, key=lambda entry: entry["pvr"])
-            fleet = (
-                f" With {ratio}% spares the estimated fleet is {peak['estimated_fleet']}."
-                if ratio
-                else ""
-            )
-            notes.append(
-                f"- {side.title()} maximum PVR across screened dates is {peak['pvr']}.{fleet}"
-            )
+            notes.append(f"- {side.title()} maximum PVR across screened dates is {max(valid)}.")
     if days:
         pd.DataFrame(days).to_csv(
             args.out / "operating_days.csv", index=False, encoding="utf-8-sig"
@@ -748,7 +735,8 @@ def operating_review(args: argparse.Namespace) -> str:
     return f"""
 ## Operations
 
-PVR counts blocks from first departure to last arrival, including gaps. Spares are separate.
+Peak vehicle requirement (PVR) is the most vehicles needed at once for scheduled service.
+It excludes spares. Each block counts from first departure to last arrival, including gaps.
 GTFS may omit garage movements and releases. Check blocking before using the estimates.
 Recovery uses `{basis}`. A blank layover means the location change is unresolved.
 

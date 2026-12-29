@@ -154,14 +154,13 @@ The new rules in [agency_settings.txt](planning_settings_example/agency_settings
 | File | Setting | How the runner uses it |
 | --- | --- | --- |
 | `agency_settings.txt` | `fiscal_year_start_month` | Omit to keep calendar dates only. Set 1–12 to add `fiscal_year` to `operating_days.csv`, labeled by ending year. With 7, July 1, 2026 through June 30, 2027 fall in FY2027. Dates, hours and PVR stay unchanged. |
-| `agency_settings.txt` | `spare_ratio_pct` | Leave unset for raw PVR alone. With a value, spares equal PVR times the percent divided by 100, rounded up. Estimated fleet equals PVR plus spares. Zero explicitly requests no spares. |
 | `agency_settings.txt` | `layover_in_revenue_hours` | Defaults to `true`. Set to `false` to omit same-place layover from vehicle revenue hours in both the pre-check and the batch hours report. |
 | `service_standards.txt` | `min_daily_trips` | Blank by default. A positive integer enables the [per-stop minimum and additional coverage comparison](#systemwide-demographics-and-title-vi). |
 | `service_standards.txt` | `min_layover_minutes`, `min_interline_minutes` | Separate minimums for same-route and route-changing turns. Each applies only when supplied. |
 | `service_standards.txt` | `recovery_basis` | `running_time` (default) divides the layover by the preceding trip duration. `cycle_time` divides by that duration plus layover. Multiply by 100 to get percent. |
 | `service_standards.txt` | `min_recovery_pct`, `target_recovery_pct`, `max_recovery_pct` | Set any combination in increasing or equal order. The target has its own comparison. Unset rules leave checks blank. |
 
-Open `operating_days.csv` for each active service date, including weekends and calendar exceptions. PVR counts simultaneous block spans from first departure to last arrival. A block ending as another starts counts once. Scheduled trip hours include designated internal trips. Vehicle revenue hours exclude those trips. Blocks can include long gaps, and GTFS may omit garage movements. Use the standalone PVR and hours reports with TODS for detailed movement analysis.
+Open `operating_days.csv` for each active service date, including weekends and calendar exceptions. PVR is the maximum number of vehicles needed at the same time to run scheduled service. It excludes spares. The pre-check counts each block from first departure to last arrival. A block ending as another starts counts once. Scheduled trip hours include designated internal trips. Vehicle revenue hours exclude those trips. Blocks can include long gaps, and GTFS may omit garage movements. Use the standalone PVR and hours reports with TODS for detailed movement analysis.
 
 Open `layovers.csv` for consecutive passenger trips on the same block. Each combination of active service IDs is evaluated once per feed. Join on `feed` and `service_ids` to identify the dates. Only a common stop ID or identical coordinates establish a layover. Other gaps remain unresolved. These checks screen the vehicle schedule and cannot establish operator break compliance.
 
