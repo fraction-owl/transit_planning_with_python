@@ -13,6 +13,14 @@ Use --same-day-clocks only when visit clocks always fall on the calendar date
 in Date. For overnight service supply complete timestamps. Runtime records
 always require dated timestamps. Inspect source_files.csv for per-field counts
 after row filtering and before deduplication. Blank fields are not parse errors.
+
+Use --drop-operator to discard driver IDs as each file is read. operator_id stays
+in trips_performed as a blank column. Vehicle, block and trip times remain, so
+records can still be linked to a driver by anyone holding the roster.
+
+Use --by-month for one file per table and service month, such as
+stop_visits_2026-01.parquet. All exports are still read together first, so
+combine it with --start and --end to limit memory on long periods.
 """
 
 from __future__ import annotations
@@ -43,6 +51,7 @@ OUTPUT_DIR: Path | None = None  # Empty destination outside the export tree
 CROSSWALK_PATH: Path | None = None
 SPLIT_FOLDERS = False
 SAME_DAY_CLOCKS = False
+DROP_OPERATOR = False  # True leaves operator_id blank and driver IDs out of every output
 ROUTES: list[str] = []  # Optional source route IDs that agree with GTFS route_id
 START_DATE = ""
 END_DATE = ""
@@ -50,6 +59,7 @@ EXPORT_STOP_VISITS = True  # Also allow runtime-only folders when both are selec
 EXPORT_TRIPS_PERFORMED = True
 EXPORT_CSV = True
 EXPORT_PARQUET = False
+SPLIT_BY_MONTH = False  # True writes table_YYYY-MM files by service_date
 SAVE_DIAGNOSTICS = True
 SAVE_RUN_LOG = True
 REQUIRE_RUN_LOG = True  # Fail if a requested log cannot be written
@@ -1513,6 +1523,7 @@ COLUMNS = {
     "runtime": [v for v in COLUMN_MAP.values() if v],
     "visits": [name for name in VISIT_COLUMN_MAP.values() if name],
 }
+EXCEL_SUFFIXES = {".xls", ".xlsx", ".xlsm", ".xlsb"}  # Reported, never read
 TIME_FIELDS = {
     "Scheduled Passing Time",
     "Actual Time",
@@ -1621,9 +1632,11 @@ def load(
     runtime: bool = True,
     visits: bool = True,
     same_day_clocks: bool = False,
+    drop_operator: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Read both file families across all folders before resolving trip IDs."""
     data: dict[str, list[pd.DataFrame]] = {"runtime": [], "visits": []}
+    operator = COLUMN_MAP["operator"]
     audit = []
     errors = []
     if not folder.is_dir():
@@ -1638,16 +1651,27 @@ def load(
     for root in roots:
         if not root.is_dir():
             raise ValueError(f"Missing CLEVER input directory {root}.")
-    files = sorted(
+    found = sorted(
         (
             p
             for root in roots
             for p in root.rglob("*")
-            if p.is_file() and p.suffix.lower() == ".csv" and not p.name.startswith(("~$", "."))
+            if p.is_file() and not p.name.startswith(("~$", "."))
         ),
         key=lambda p: str(p).casefold(),
     )
+    files = [p for p in found if p.suffix.lower() == ".csv"]
     logger.info("Found %d CLEVER CSV files.", len(files))
+    workbooks = [str(p.relative_to(folder)) for p in found if p.suffix.lower() in EXCEL_SUFFIXES]
+    if workbooks:
+        more = f" and {len(workbooks) - 5} more" if len(workbooks) > 5 else ""
+        logger.warning(
+            "Skipped %d Excel file(s). Only .csv is read, so export them as CSV to include "
+            "their data: %s%s",
+            len(workbooks),
+            ", ".join(workbooks[:5]),
+            more,
+        )
     for path in files:
         item = {
             "file": str(path.relative_to(folder)),
@@ -1659,6 +1683,8 @@ def load(
         audit.append(item)
         try:
             kind, df = read_report(path, runtime, visits)
+            if drop_operator and kind == "runtime" and operator:
+                df = df.drop(columns=operator, errors="ignore")
             item.update(report=kind, rows=len(df))
             if kind == "disabled":
                 continue
@@ -1731,7 +1757,7 @@ def load(
                     "source_file",
                     "reason",
                     "service_date",
-                    *[c for c in COLUMNS[kind] if c != "Operator"],
+                    *[c for c in COLUMNS[kind] if c != operator],
                 ]
                 rejected.reindex(columns=fields).to_csv(
                     reject_path, mode="a", header=not reject_path.exists(), index=False
@@ -1857,6 +1883,7 @@ def convert(args: argparse.Namespace, dest: Path) -> str:
         args.end,
         split_folders=args.split_folders,
         same_day_clocks=args.same_day_clocks,
+        drop_operator=args.drop_operator,
         runtime=args.trips_performed,
         visits=args.stop_visits,
     )
@@ -1937,16 +1964,24 @@ def convert(args: argparse.Namespace, dest: Path) -> str:
         runtime_summary(tr, dest)
         coverage(tr, sv, raw, args, dest)
     codec = parquet_compression() if args.parquet else None
-    for name, frame in tables.items():
-        if args.csv:
-            frame.to_csv(dest / f"{name}.csv", index=False)
-        if args.parquet:
-            import pyarrow.parquet as pq
+    for table, whole in tables.items():
+        parts = {table: whole}
+        if args.by_month:
+            months = whole["service_date"].astype(str).str[:7]
+            parts = {f"{table}_{month}": part for month, part in whole.groupby(months)}
+            if sum(map(len, parts.values())) != len(whole):
+                raise ValueError(f"Some {table} rows have no service month.")
+            logger.info("%s: %d monthly files.", table, len(parts))
+        for name, frame in parts.items():
+            if args.csv:
+                frame.to_csv(dest / f"{name}.csv", index=False)
+            if args.parquet:
+                import pyarrow.parquet as pq
 
-            path = dest / f"{name}.parquet"
-            frame.to_parquet(path, engine="pyarrow", index=False, compression=codec)
-            if pq.read_metadata(path).num_rows != len(frame):
-                raise OSError(f"Row count mismatch for {name}")
+                path = dest / f"{name}.parquet"
+                frame.to_parquet(path, engine="pyarrow", index=False, compression=codec)
+                if pq.read_metadata(path).num_rows != len(frame):
+                    raise OSError(f"Row count mismatch for {name}")
     return ", ".join(f"{name} {len(frame):,} rows" for name, frame in tables.items())
 
 
@@ -2124,11 +2159,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=SAME_DAY_CLOCKS,
         help="Use Date for visit clocks on same-day service",
     )
+    parser.add_argument(
+        "--drop-operator",
+        action=argparse.BooleanOptionalAction,
+        default=DROP_OPERATOR,
+        help="Discard driver IDs and leave operator_id blank",
+    )
     for option, default, help_text in [
         ("trips-performed", EXPORT_TRIPS_PERFORMED, "Convert runtime reports"),
         ("stop-visits", EXPORT_STOP_VISITS, "Convert stop events"),
         ("csv", EXPORT_CSV, "Write CSV tables"),
         ("parquet", EXPORT_PARQUET, "Write Parquet tables"),
+        ("by-month", SPLIT_BY_MONTH, "Write one file per table and service month"),
         ("diagnostics", SAVE_DIAGNOSTICS, "Save audits and rejected vehicle rows"),
         ("run-log", SAVE_RUN_LOG, "Write configuration sidecars"),
     ]:
@@ -2182,7 +2224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     json.dumps({"detail": detail}, indent=2), encoding="utf-8"
                 )
             for file in list(stage.iterdir()):
-                table = file.stem in {"stop_visits", "trips_performed"}
+                table = file.stem.startswith(("stop_visits", "trips_performed"))
                 if (table and status == 0) or (not table and args.diagnostics):
                     file.rename(args.output / file.name)
         except OSError as err:

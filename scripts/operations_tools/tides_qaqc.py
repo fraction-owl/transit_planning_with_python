@@ -11,6 +11,10 @@ Outputs
 -------
 analysis_readiness.csv summarizes evidence by route. Detail tables identify
 dates, blocks, directions, hours, vehicles, unmatched rows and shared slots.
+route_month.csv shows trip and visit coverage for each route and calendar month.
+Set both dates to include months missing from every route. Without GTFS, a month
+with no records is flagged but may have had no service, and other months read
+NOT_COMPARED.
 With GTFS and visits, avl_coverage.csv screens each service day for missing
 actual observations by route, GTFS timepoint and scheduled timepoint hour.
 The run log records the period, input paths, thresholds and counting rules.
@@ -26,6 +30,7 @@ This is a planning diagnostic, not a certification of schema compliance.
 Typical usage
 -------------
 Set DATA_FOLDER to a completed pilot run or a folder with CSV or Parquet trip records.
+A folder of monthly files such as trips_performed_2026-01.parquet is read as one table.
 Paste into a notebook cell or use --help at the command line. To examine an
 incomplete export, set both dates and the expected route IDs explicitly.
 For one day, use --service-date 2026-01-05 with --data-folder and --gtfs.
@@ -73,6 +78,7 @@ LOG = logging.getLogger("tides_qaqc")
 Row = dict[str, str]
 Key = tuple[str, str]
 WEEK = "monday tuesday wednesday thursday friday saturday sunday".split()
+MONTHLY_TABLES = ("trips_performed", "stop_visits")
 TIME_FIELDS = (
     "schedule_arrival_time",
     "schedule_departure_time",
@@ -163,8 +169,31 @@ def _parquet_rows(
         raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
 
 
+def _table_files(path: Path, stem: str, *, optional: bool = False) -> list[Path]:
+    """Return a table file, or a folder's files whose names contain the table name."""
+    if not path.is_dir():
+        return [path]
+    files = sorted(
+        p
+        for p in path.iterdir()
+        if p.is_file() and stem in p.name.casefold() and p.suffix.casefold() in {".csv", ".parquet"}
+    )
+    if not files and not optional:
+        raise ValueError(f"No {stem} CSV or Parquet file in {path}")
+    if len({p.suffix.casefold() for p in files}) > 1:
+        raise ValueError(
+            f"Multiple {stem} formats in {path}. Both CSV and Parquet match. Keep one format."
+        )
+    return files
+
+
 def _table_path(base: Path, stem: str) -> Path:
-    """Refuse competing copies of the same table."""
+    """Use the same folder matches as explicit inputs, keeping diagnostics single-file."""
+    if stem in MONTHLY_TABLES:
+        files = _table_files(base, stem, optional=True)
+        if len(files) > 1:
+            return base
+        return files[0] if files else base / (stem + ".csv")
     choices = [
         p
         for p in base.iterdir()
@@ -182,6 +211,28 @@ def read(path: Path, required: str = "") -> Iterator[Row]:
         return
     with path.open(encoding="utf-8-sig", newline="") as handle:
         yield from rows(handle, path.name, required)
+
+
+def read_table(path: Path, stem: str, required: str) -> Iterator[Row]:
+    """Stream a table from one file or a folder, reporting dates found in several files."""
+    first_seen: dict[str, Path] = {}
+    shared = set()
+    files = _table_files(path, stem)
+    for file in files:
+        for row in read(file, required):
+            d = day(row["service_date"])
+            if first_seen.setdefault(d, file) != file:
+                shared.add(d)
+            yield row
+    if len(files) > 1:
+        LOG.info("Read %d %s files from %s", len(files), stem, path)
+    if shared:
+        LOG.warning(
+            "%d service dates appear in more than one %s file. Trips repeated across files "
+            "are reported as ambiguous.",
+            len(shared),
+            stem,
+        )
 
 
 def table(gtfs: Path, name: str, required: str, optional: bool = False) -> Iterator[Row]:
@@ -766,13 +817,118 @@ def schedule_reports(
     return totals
 
 
+def route_month(
+    args: argparse.Namespace,
+    dates: list[str],
+    routes: set[str],
+    slots: dict[Key, Slot],
+    hits: dict[Key, list[Row]],
+    data: list[Row],
+    events: dict[Key, list[Visit]],
+    scores: dict[Key, int],
+    out: Path,
+) -> dict[str, list[str]]:
+    """Summarize every route and month in the period, including those without records.
+
+    GTFS decides which months should have service. Without it, only a month with
+    no records at all can be flagged, and it may simply have had no service.
+
+    Returns:
+        The months flagged NO_RECORDS for each route.
+    """
+    scope = Counter(d[:7] for d in dates)
+    counts: dict[Key, Counter] = defaultdict(Counter)
+    scheduled_days: dict[Key, set[str]] = defaultdict(set)
+    record_days: dict[Key, set[str]] = defaultdict(set)
+    for r in data:
+        d = r["_day"]
+        group = (r["route_id"], d[:7])
+        record_days[group].add(d)
+        c = counts[group]
+        c["records"] += 1
+        if r["_cancel"] != "yes":
+            key = (d, r["trip_id_performed"])
+            c["active"] += 1
+            c["visited"] += int(key in events)
+            c["otp"] += int(scores.get(key, 0) > 0)
+    for (d, tid), slot in slots.items():
+        group = (slot.route, d[:7])
+        scheduled_days[group].add(d)
+        counts[group]["scheduled"] += 1
+        counts[group]["recorded"] += int((d, tid) in hits)
+    missing: dict[str, list[str]] = defaultdict(list)
+    detail = []
+    for route in sorted(routes):
+        for month in sorted(scope):
+            group = (route, month)
+            c, days = counts[group], record_days[group]
+            gaps = len(scheduled_days[group] - days) if args.gtfs else scope[month] - len(days)
+            if args.gtfs and not c["scheduled"]:
+                flag = "NOT_SCHEDULED"
+            elif not c["records"]:
+                flag = "NO_RECORDS"
+                missing[route].append(month)
+            elif not args.gtfs:
+                flag = "NOT_COMPARED"
+            elif not c["recorded"]:
+                flag = "UNMATCHED_RECORDS"
+            elif c["recorded"] * 100 < args.min_coverage * c["scheduled"]:
+                flag = "LOW_COVERAGE"
+            elif gaps:
+                flag = "MISSING_DAYS"
+            else:
+                flag = "OK"
+            show = args.stop_visits and route not in args.no_events
+            visit_flag = ""
+            if show and c["active"]:
+                visit_flag = "OK"
+                if not c["visited"]:
+                    visit_flag = "NO_VISITS"
+                elif c["visited"] * 100 < args.min_coverage * c["active"]:
+                    visit_flag = "LOW_COVERAGE"
+            detail.append(
+                (
+                    *group,
+                    scope[month],
+                    len(scheduled_days[group]) if args.gtfs else "",
+                    len(days),
+                    gaps,
+                    c["scheduled"] if args.gtfs else "",
+                    c["recorded"] if args.gtfs else "",
+                    c["scheduled"] - c["recorded"] if args.gtfs else "",
+                    percent(c["recorded"], c["scheduled"]),
+                    c["records"],
+                    c["visited"] if show else "",
+                    percent(c["visited"], c["active"]) if show else "",
+                    c["otp"] if show else "",
+                    percent(c["otp"], c["active"]) if show else "",
+                    flag,
+                    visit_flag,
+                )
+            )
+    write(
+        out,
+        "route_month",
+        "route_id month days_in_period scheduled_days days_with_records days_without_records "
+        "scheduled recorded missing coverage_pct trip_records trips_with_visits "
+        "trip_visit_pct trips_with_otp trip_otp_pct schedule_flag visit_flag",
+        detail,
+    )
+    if missing:
+        LOG.warning(
+            "%d route-months have no trip records. See route_month.csv.",
+            sum(len(months) for months in missing.values()),
+        )
+    return missing
+
+
 def analyze(args: argparse.Namespace, out: Path) -> None:
     """Audit TIDES joins before counting eligible evidence at each level."""
     data = []
     skipped = set()
     required = "service_date route_id trip_id_performed"
     dates_seen = set()
-    for r in read(Path(args.trips_performed), required):
+    for r in read_table(Path(args.trips_performed), "trips_performed", required):
         d = day(r["service_date"])
         perf, route = r["trip_id_performed"], r["route_id"]
         if (r.get("trip_type") or "In service").lower() != "in service" or (
@@ -822,7 +978,8 @@ def analyze(args: argparse.Namespace, out: Path) -> None:
     events: dict[Key, list[Visit]] = defaultdict(list)
     orphan: Counter = Counter()
     if args.stop_visits:
-        for v in read(Path(args.stop_visits), "service_date trip_id_performed trip_stop_sequence"):
+        visit_fields = "service_date trip_id_performed trip_stop_sequence"
+        for v in read_table(Path(args.stop_visits), "stop_visits", visit_fields):
             d, perf = day(v["service_date"]), v["trip_id_performed"]
             if not args.start_date <= d <= args.end_date:
                 continue
@@ -971,10 +1128,11 @@ def analyze(args: argparse.Namespace, out: Path) -> None:
         ),
     )
     totals = schedule_reports(args, slots, hits, scores, out)
+    months = route_month(args, dates, routes, slots, hits, data, events, scores, out)
     if args.gtfs and args.stop_visits:
         avl_coverage(args, slots, hits, events, out)
     rejects = rejected_visits(args, slots, hits, out)
-    readiness(args, out, routes, totals, stats, samples, rejects)
+    readiness(args, out, routes, totals, stats, samples, rejects, months)
 
 
 def readiness(
@@ -985,6 +1143,7 @@ def readiness(
     stats: dict[str, Counter],
     samples: Any,
     rejects: Counter,
+    months: dict[str, list[str]],
 ) -> None:
     """Separate data availability from execution success and missing schedules."""
     result = []
@@ -1018,6 +1177,8 @@ def readiness(
             schedule = "REVIEW"
         else:
             schedule = "PASS"
+        if c["rows"] and months.get(route):
+            notes.append("no records in " + ", ".join(months[route]))
         if t["low_otp_days"]:
             notes.append(f"{t['low_otp_days']} days with low OTP observation coverage")
         planned = route in args.no_events and not c["visits"]
@@ -1195,16 +1356,16 @@ def resolve(args: argparse.Namespace) -> Path:
                 and (run / "settings").is_dir()
             ):
                 p = run / "clever" / "unmatched_visits.csv"
-            if not getattr(args, k) and p.is_file():
+            if not getattr(args, k) and p.exists():
                 setattr(args, k, str(p))
     for field in ("trips_performed", "stop_visits", "unmatched_visits", "crosswalk", "gtfs"):
         value = getattr(args, field)
         if value:
             path = Path(value).expanduser().resolve()
-            if not path.is_file() and not (field == "gtfs" and path.is_dir()):
+            if not path.is_file() and not (field in ("gtfs", *MONTHLY_TABLES) and path.is_dir()):
                 raise ValueError(f"Check {field} path {path}")
             setattr(args, field, str(path))
-    trips = Path(args.trips_performed)
+    trips = _table_files(Path(args.trips_performed), "trips_performed")[0]
     if trips.suffix.casefold() == ".parquet":
         columns = list(next(_parquet_rows(trips, header=True)))
     else:
@@ -1237,8 +1398,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     for flag, default, help_text in (
         ("data-folder", DATA_FOLDER, "Run folder or TIDES directory"),
-        ("trips-performed", TRIPS_PERFORMED, "Trip CSV, Parquet or converter match audit"),
-        ("stop-visits", STOP_VISITS, "Visit CSV or Parquet"),
+        ("trips-performed", TRIPS_PERFORMED, "Trip CSV, Parquet, folder or converter match audit"),
+        ("stop-visits", STOP_VISITS, "Visit CSV, Parquet or folder"),
         ("gtfs", GTFS, "GTFS ZIP, folder or signup CSV (signup,start_date,end_date,gtfs)"),
         ("unmatched-visits", UNMATCHED_VISITS, "Optional converter rejects"),
         ("crosswalk", CROSSWALK, "Optional trip crosswalk"),

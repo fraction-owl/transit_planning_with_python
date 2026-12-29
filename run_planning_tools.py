@@ -235,7 +235,7 @@ INPUT_GROUPS = {
 """,
     "stop_visits": """
 # --- Operations: prepared TIDES OR raw CLEVER exports ---
-# Prepared: TIDES accepts CSV or Parquet files.
+# Prepared: TIDES accepts CSV or Parquet files, or a folder of monthly files.
 """,
     "clever_folder": """\
 # Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.
@@ -1027,12 +1027,29 @@ def _parquet_rows(
         raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
 
 
-def _inspect_rows(path: Path, keys: str, optional: str) -> Iterator[dict[str, str]]:
+def _table_files(path: Path, stem: str) -> list[Path]:
+    """Return a table file, or a folder's files whose names contain the table name."""
+    if not path.is_dir():
+        return [path]
+    files = sorted(
+        p
+        for p in path.iterdir()
+        if p.is_file() and stem in p.name.casefold() and p.suffix.casefold() in {".csv", ".parquet"}
+    )
+    if not files:
+        raise ValueError(f"No {stem} CSV or Parquet file in {path}")
+    if len({p.suffix.casefold() for p in files}) > 1:
+        raise ValueError(f"Both CSV and Parquet match {stem} in {path}. Keep one format.")
+    return files
+
+
+def _inspect_rows(path: Path, keys: str, optional: str, stem: str = "") -> Iterator[dict[str, str]]:
     """Read only the fields needed by the TIDES preflight from Parquet."""
-    if path.suffix.casefold() == ".parquet":
-        yield from _parquet_rows(path, keys, set((keys + " " + optional).split()))
-    else:
-        yield from rows(path.parent, path.name, keys)
+    for file in _table_files(path, stem):
+        if file.suffix.casefold() == ".parquet":
+            yield from _parquet_rows(file, keys, set((keys + " " + optional).split()))
+        else:
+            yield from rows(file.parent, file.name, keys)
 
 
 def tides_routes(cfg: dict[str, str], inv: Inventory) -> list[str]:
@@ -1074,7 +1091,9 @@ def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
     revenue = set()
     unknown = set()
     dates = set()
-    for row in _inspect_rows(trips, keys + " route_id", "schedule_relationship trip_type"):
+    for row in _inspect_rows(
+        trips, keys + " route_id", "schedule_relationship trip_type", "trips_performed"
+    ):
         if row.get("schedule_relationship", "").lower() == "canceled":
             continue
         if (row.get("trip_type") or "In service").lower() != "in service":
@@ -1109,6 +1128,7 @@ def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
         "timepoint schedule_arrival_time actual_arrival_time "
         "schedule_departure_time actual_departure_time "
         "boarding_1 boarding_2 alighting_1 alighting_2",
+        "stop_visits",
     ):
         day = service_day(row["service_date"])
         if (day, row["trip_id_performed"]) not in revenue:
@@ -1966,8 +1986,10 @@ def command(
     gis = gis_backend(cfg, available)
     required = set(job.modules.split())
     if name in {"otp", "ridership", "tides_qaqc"} and any(
-        Path(cfg.get(k, "")).suffix.casefold() == ".parquet"
+        file.suffix.casefold() == ".parquet"
         for k in ("stop_visits", "trips_performed")
+        if cfg.get(k)
+        for file in _table_files(Path(cfg[k]), k)
     ):
         required.add("pyarrow")
     if spatial:
@@ -2148,6 +2170,7 @@ def prepare_clever(
         cfg["period_start"],
         "--end",
         cfg["period_end"],
+        "--no-by-month",
     ]
     if cfg["clever_routes"]:
         cmd.extend(["--routes", *split(cfg["clever_routes"])])

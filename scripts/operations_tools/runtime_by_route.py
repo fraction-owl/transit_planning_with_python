@@ -34,6 +34,8 @@ ridership model.
 Inputs:
     - A TIDES ``stop_visits`` CSV or Parquet (stop-level actual arrival/departure events).
     - A TIDES ``trips_performed`` CSV or Parquet (trip-level attributes incl. ``route_id``).
+    - Either may be a folder, such as one of monthly files. Files whose names contain the
+      table name are combined. Conflicting records for a trip or stop sequence stop the run.
 
 Outputs:
     - ``route_runtime_monthly.csv`` - the route x month panel.
@@ -147,9 +149,15 @@ class Config:
 TRIP_KEY: List[str] = ["service_date", "trip_id_performed"]
 
 
+def _parse_datetimes(values: pd.Series) -> pd.Series:
+    """Allow each export to use its own date and timestamp formats on pandas 1 and 2."""
+    fmt = "mixed" if int(pd.__version__.split(".", 1)[0]) >= 2 else None
+    return pd.to_datetime(values, format=fmt, errors="coerce")
+
+
 def _parse_service_date(df: pd.DataFrame) -> pd.DataFrame:
     """Return a copy of *df* with ``service_date`` parsed, so both tables key alike."""
-    return df.assign(service_date=pd.to_datetime(df["service_date"], errors="coerce"))
+    return df.assign(service_date=_parse_datetimes(df["service_date"]).dt.normalize())
 
 
 def _parquet_frame(
@@ -203,45 +211,101 @@ def _parquet_frame(
         raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
 
 
+def _table_files(path: Path, table: str) -> List[Path]:
+    """Return *path*, or the files in that folder whose names contain *table*."""
+    if not path.is_dir():
+        return [path]
+    files = sorted(
+        p
+        for p in path.iterdir()
+        if p.is_file()
+        and table in p.name.casefold()
+        and p.suffix.casefold() in {".csv", ".parquet"}
+    )
+    if not files:
+        raise ValueError(f"No {table} CSV or Parquet file in {path}.")
+    if len({p.suffix.casefold() for p in files}) > 1:
+        raise ValueError(f"Both CSV and Parquet match {table} in {path}. Keep one format.")
+    return files
+
+
+def _read_table(path: Path, table: str, required: List[str], optional: List[str]) -> pd.DataFrame:
+    """Validate each input and reject conflicting versions of a trip or stop visit."""
+    files = _table_files(path, table)
+    columns = required + optional
+    visits = table == "stop_visits"
+    keys = TRIP_KEY + ["trip_stop_sequence"] if visits else TRIP_KEY
+    frames: List[pd.DataFrame] = []
+    seen: set[pd.Timestamp] = set()
+    shared: set[pd.Timestamp] = set()
+    for file in files:
+        if file.suffix.casefold() == ".parquet":
+            frame = _parquet_frame(file, columns=columns)
+        else:
+            frame = pd.read_csv(file, dtype=str, usecols=lambda c: c in columns)
+        missing = [c for c in required if c not in frame.columns]
+        if missing:
+            raise ValueError(f"{file} is missing required columns: {', '.join(missing)}")
+        frame = _parse_service_date(frame)
+        if visits:
+            for col in ("actual_arrival_time", "actual_departure_time"):
+                frame[col] = _parse_datetimes(frame[col])
+            frame["trip_stop_sequence"] = pd.to_numeric(
+                frame["trip_stop_sequence"], errors="coerce"
+            )
+        frames.append(frame)
+        days = set(frame["service_date"].dropna().drop_duplicates())
+        shared.update(seen & days)
+        seen.update(days)
+    combined = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True, sort=False)
+    rows = len(combined)
+    if combined.duplicated(keys).any():
+        combined = combined.drop_duplicates(ignore_index=True)
+        # Otherwise the first departure and last arrival could come from different trips.
+        conflicts = combined.duplicated(keys)
+        if conflicts.any():
+            example = combined.loc[conflicts, keys].iloc[0]
+            detail = ", ".join(f"{key}={example[key]}" for key in keys)
+            raise ValueError(
+                f"Conflicting {table} records in {path} for {detail}. "
+                "Keep only one version of each record."
+            )
+    if shared:
+        logging.warning(
+            "%d service date(s) appear in more than one %s file. Dropped %d repeated row(s).",
+            len(shared),
+            table,
+            rows - len(combined),
+        )
+    if len(files) > 1:
+        logging.info("Combined %d %s files: %d rows.", len(files), table, len(combined))
+    return combined
+
+
 def load_stop_visits(path: Path) -> pd.DataFrame:
     """Read ``stop_visits`` and parse the actual timestamps + stop sequence."""
-    if path.suffix.casefold() == ".parquet":
-        df = _parquet_frame(
-            path,
-            columns=TRIP_KEY
-            + [
-                "actual_arrival_time",
-                "actual_departure_time",
-                "trip_stop_sequence",
-                "schedule_relationship",
-            ],
-        )
-    else:
-        df = pd.read_csv(path, dtype=str)
-    for col in ("actual_arrival_time", "actual_departure_time"):
-        if col in df.columns:
-            df[col] = pd.to_datetime(df[col], errors="coerce")
-    df["service_date"] = pd.to_datetime(df["service_date"], errors="coerce")
-    df["trip_stop_sequence"] = pd.to_numeric(df["trip_stop_sequence"], errors="coerce")
-    return df
+    return _read_table(
+        path,
+        "stop_visits",
+        TRIP_KEY + ["trip_stop_sequence", "actual_arrival_time", "actual_departure_time"],
+        ["schedule_relationship"],
+    )
 
 
 def load_trips_performed(path: Path) -> pd.DataFrame:
     """Read ``trips_performed`` (trip-level attributes; timestamps left as str)."""
-    if path.suffix.casefold() == ".parquet":
-        return _parquet_frame(
-            path,
-            columns=TRIP_KEY
-            + [
-                "route_id",
-                "direction_id",
-                "trip_id_scheduled",
-                "schedule_trip_start",
-                "schedule_relationship",
-                "trip_type",
-            ],
-        )
-    return pd.read_csv(path, dtype=str)
+    return _read_table(
+        path,
+        "trips_performed",
+        TRIP_KEY + ["route_id"],
+        [
+            "direction_id",
+            "trip_id_scheduled",
+            "schedule_trip_start",
+            "schedule_relationship",
+            "trip_type",
+        ],
+    )
 
 
 def compute_trip_runtimes(stop_visits: pd.DataFrame) -> pd.DataFrame:
@@ -738,12 +802,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument(
-        "--stop-visits", default=STOP_VISITS_PATH, help="Path to stop_visits CSV or Parquet."
+        "--stop-visits",
+        default=STOP_VISITS_PATH,
+        help="Path to stop_visits CSV or Parquet, or a folder.",
     )
     p.add_argument(
         "--trips-performed",
         default=TRIPS_PERFORMED_PATH,
-        help="Path to trips_performed CSV or Parquet.",
+        help="Path to trips_performed CSV or Parquet, or a folder.",
     )
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Directory for outputs.")
     p.add_argument(

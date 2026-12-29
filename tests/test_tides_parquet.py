@@ -236,7 +236,8 @@ def test_qa_direct_pair(tmp_path: Path) -> None:
     assert results[0] == results[1]
 
 
-def test_runner_direct_archive(tmp_path: Path) -> None:
+@pytest.mark.parametrize("monthly", [False, True])
+def test_runner_direct_archive(tmp_path: Path, monthly: bool) -> None:
     """Exercise real preflight and child processes with no CSVs in the data folder."""
     pytest.importorskip("matplotlib")
     from scripts.conversion_tools import tides_to_parquet
@@ -252,13 +253,20 @@ def test_runner_direct_archive(tmp_path: Path) -> None:
         "../sample_data/", (root / "sample_data").as_posix() + "/"
     )
     for table in ("stop_visits", "trips_performed"):
-        text = text.replace(
-            (source / (table + ".csv")).as_posix(), (archive / (table + ".parquet")).as_posix()
-        )
+        file = archive / (table + ".parquet")
+        target = file
+        if monthly:
+            rows = pq.read_table(file).to_pylist()
+            for month in sorted({qa.day(r["service_date"])[:7] for r in rows}):
+                part = [r for r in rows if qa.day(r["service_date"]).startswith(month)]
+                pq.write_table(pa.Table.from_pylist(part), archive / f"{table}_{month}.parquet")
+            file.unlink()
+            target = archive
+        text = text.replace((source / (table + ".csv")).as_posix(), target.as_posix())
     paths.write_text(text, encoding="utf-8")
     settings = runner.settings_from(config)
     for name in ("stop_visits", "trips_performed"):
-        assert Path(settings[name]).suffix == ".parquet"
+        assert Path(settings[name]).suffix == ("" if monthly else ".parquet")
     output = tmp_path / "out"
     assert (
         runner.main(

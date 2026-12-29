@@ -193,7 +193,7 @@ Run `python run_planning_tools.py --only archive --validate-only` first. Read `a
 
 ## Analyze prepared TIDES data
 
-Set both paths in `input_paths.txt` and leave `clever_folder` blank. A path names one table. Keep alternate copies in separate directories to avoid ambiguous folder discovery. CSV remains supported without PyArrow. Parquet requires PyArrow in both the runner and the interpreter running each report.
+Set both paths in `input_paths.txt` and leave `clever_folder` blank. A path names one table file, or a folder of [monthly files](#use-monthly-files). Keep alternate copies in separate directories to avoid ambiguous folder discovery. CSV remains supported without PyArrow. Parquet requires PyArrow in both the runner and the interpreter running each report.
 
 ```text
 trips_performed = ../archive/trips_performed.parquet
@@ -212,6 +212,52 @@ python run_planning_tools.py --only tides_qaqc,otp
 Archive mode checks each table after writing. It preserves ordered text fields including leading zeros. It cannot recover identifiers Excel has already rounded or converted to numbers. Verify against the summary supplied with the archive. A restore produces CSV files. Analysis reads the Parquet tables directly. File size and elapsed time depend on the data, storage and report workload.
 
 Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
+
+### Use monthly files
+
+Add `--by-month` to `clever_to_tides.py` to write one file per table and service
+month, such as `stop_visits_2026-01.parquet`. Then point both settings at the folder.
+
+```text
+trips_performed = ../monthly
+stop_visits = ../monthly
+```
+
+QA (including `--data-folder`), OTP, ridership and `runtime_by_route.py` combine every
+file whose name contains the table name, including unsuffixed files such as
+`trips_performed.csv`. Subfolders are not searched. Keep one format per table in a
+folder, so pair `--parquet` with `--no-csv`. To add a month, convert it with `--start`
+and `--end` into a new folder, then copy its two tables in.
+
+Each file needs `service_date` and `trip_id_performed`. Exports can use different
+date formats, such as `2026-01-05` and `2/2/2026`. The reports warn about overlapping
+service dates. Ridership, OTP and runtime drop exact copies. QA marks repeated trip
+keys as ambiguous. If two versions of a trip or stop sequence disagree on fields
+used by `runtime_by_route.py`, that report stops and identifies the conflicting key.
+Keep only the authoritative export for that record before rerunning.
+
+The converter reads all exports before splitting, so `--by-month` alone does not reduce memory.
+The runner converts raw CLEVER exports to single tables regardless of this setting.
+
+### Check for missing months
+
+`route_month.csv` has one row per route and calendar month in the period.
+`schedule_flag` compares trip records with GTFS.
+
+| Flag | Meaning |
+| --- | --- |
+| NO_RECORDS | The route has no trip records that month |
+| UNMATCHED_RECORDS | Trips exist but none match the scheduled trips. Check the feed version and trip IDs |
+| LOW_COVERAGE | Fewer scheduled trips are recorded than `--min-coverage` (90% by default) |
+| MISSING_DAYS | Coverage passes, but at least one scheduled day has no records |
+| NOT_SCHEDULED | GTFS has no service for the route that month |
+| NOT_COMPARED | Records exist, but no GTFS was supplied to judge them |
+
+`visit_flag` checks separately whether recorded trips have stop visits.
+Set both dates, or a month missing from every route at the start or end of the
+period cannot be seen. Without GTFS, a route absent from the whole export is listed only if
+named in `--routes`, and `NO_RECORDS` may just mean there was no service.
+`days_without_records` counts scheduled days with GTFS and all calendar days without it.
 
 ### Check AVL coverage on one service day
 
@@ -329,7 +375,7 @@ To run just the combined converter, choose a new output directory outside the ra
 python scripts/conversion_tools/clever_to_tides.py --folder exports --gtfs current/gtfs.zip --output converted --start 2026-01-05 --end 2026-01-11
 ```
 
-The converter reads nested CSVs by header, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
+The converter reads nested CSVs by header, warns about any Excel files it skips, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
 
 For a standalone run, download just `clever_to_tides.py`. Set the paths and export
 switches at the top or pass flags. The runner still uses CSV and diagnostics by default.
@@ -340,6 +386,14 @@ active routes by date but cannot assign a trip from runtime bounds.
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output visits --no-trips-performed
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output archive --gtfs feeds --parquet --no-csv --no-diagnostics --no-run-log
 ```
+
+Use `--drop-operator` to omit the driver IDs mapped by `COLUMN_MAP["operator"]`
+(default `Operator`) from every output file, or set
+`DROP_OPERATOR = True` in the script to apply it to runner conversions too. The
+`operator_id` column stays but is blank. Rows that differ only by driver then merge
+as duplicates instead of stopping the run as a conflict. Vehicle, block and trip times
+remain, so anyone holding the driver roster could still link a trip to a driver. The
+source exports and earlier outputs are not changed.
 
 Use `--no-stop-visits` for runtime alone. Parquet needs PyArrow and tries Zstandard,
 Snappy, gzip and finally uncompressed output. A folder of ZIPs uses the feeds'

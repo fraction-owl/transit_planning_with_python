@@ -239,6 +239,86 @@ def test_split_daytime_exports(tmp_path: Path, feed: Path) -> None:
     assert data["visits"]["Actual Time"].iloc[1] == "2026-01-05 09:21:00"
 
 
+def test_excel_exports_are_reported(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    raw = tmp_path / "raw"
+    (raw / "nested").mkdir(parents=True)
+    runtime().to_csv(raw / "runs.csv", index=False)
+    args = ["--folder", str(raw), "--no-stop-visits", "--output"]
+    assert conversion.main([*args, str(tmp_path / "csv_only")]) == 0
+    assert "Excel" not in caplog.text
+
+    for name in ("feb.xlsx", "nested/mar.XLS", "~$feb.xlsx"):
+        (raw / name).write_bytes(b"not read")
+    assert conversion.main([*args, str(tmp_path / "mixed")]) == 0
+    assert "Skipped 2 Excel file(s)" in caplog.text
+    assert "feb.xlsx" in caplog.text
+    assert "mar.XLS" in caplog.text
+    assert "~$feb.xlsx" not in caplog.text
+
+
+@pytest.mark.parametrize("operator", ["Operator", "Driver ID"])
+def test_drop_operator_removes_driver_ids_everywhere(
+    tmp_path: Path, feed: Path, monkeypatch: pytest.MonkeyPatch, operator: str
+) -> None:
+    # Match the column list built at import when the agency edits the source mapping.
+    monkeypatch.setitem(conversion.COLUMN_MAP, "operator", operator)
+    monkeypatch.setitem(
+        conversion.COLUMNS, "runtime", [c for c in conversion.COLUMN_MAP.values() if c]
+    )
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rows = pd.concat([runtime(), runtime().iloc[[1]]], ignore_index=True)
+    rows[operator.upper()] = ["DRIVER1", "DRIVER2", "DRIVER3"]
+    rejected = rows.iloc[[0]].assign(Vehicle="")
+    rejected[operator.upper()] = "DRIVER4"
+    pd.concat([rows, rejected]).to_csv(raw / "runs.csv", index=False)
+    base = ["--folder", str(raw), "--gtfs", str(feed), "--output"]
+
+    # Kept by default. The same trip under two drivers is a conflict.
+    kept = tmp_path / "kept"
+    assert conversion.main([*base, str(kept)]) == 1
+    assert "DRIVER3" in (kept / "trips_conflicts.csv").read_text(encoding="utf-8")
+    assert "DRIVER4" not in (kept / "rejected_runtime.csv").read_text(encoding="utf-8")
+
+    dest = tmp_path / "dropped"
+    assert conversion.main([*base, str(dest), "--drop-operator"]) == 0
+    trips_out = pd.read_csv(dest / "trips_performed.csv", dtype=str)
+    assert len(trips_out) == 2
+    assert trips_out["operator_id"].isna().all()
+    assert (dest / "rejected_runtime.csv").is_file()
+    for path in dest.iterdir():
+        assert "DRIVER" not in path.read_text(encoding="utf-8"), path
+
+    # Conflicts other than the driver still stop the run, without exposing driver IDs.
+    rows.loc[2, "Actual Finish Time"] = "1/5/2026 09:30"
+    rows.to_csv(raw / "runs.csv", index=False)
+    clash = tmp_path / "clash"
+    assert conversion.main([*base, str(clash), "--drop-operator"]) == 1
+    assert "DRIVER" not in (clash / "trips_conflicts.csv").read_text(encoding="utf-8")
+
+
+def test_by_month_splits_tables_by_service_date(tmp_path: Path) -> None:
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    february = runtime().replace({"1/5/2026": "2/1/2026", "1/6/2026": "2/1/2026"}, regex=True)
+    pd.concat([runtime(), february]).to_csv(raw / "runs.csv", index=False)
+    base = ["--folder", str(raw), "--no-stop-visits", "--output"]
+    whole, split = tmp_path / "whole", tmp_path / "split"
+    assert conversion.main([*base, str(whole)]) == 0
+    assert conversion.main([*base, str(split), "--by-month"]) == 0
+
+    # The 00:10 trip on Feb 1 belongs to the Jan 31 service day, so it stays in January.
+    files = sorted(split.glob("trips_performed*.csv"))
+    assert [p.name for p in files] == ["trips_performed_2026-01.csv", "trips_performed_2026-02.csv"]
+    parts = [pd.read_csv(p, dtype=str) for p in files]
+    assert [len(p) for p in parts] == [3, 1]
+    assert "2026-01-31" in set(parts[0]["service_date"])
+    keys = ["service_date", "trip_id_performed"]
+    joined = pd.concat(parts).sort_values(keys, ignore_index=True)
+    expected = pd.read_csv(whole / "trips_performed.csv", dtype=str)
+    pd.testing.assert_frame_equal(joined, expected.sort_values(keys, ignore_index=True))
+
+
 def test_missing_split_directory(tmp_path: Path) -> None:
     (tmp_path / "runtime").mkdir()
     with pytest.raises(ValueError, match="stop_events"):
