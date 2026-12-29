@@ -17,7 +17,6 @@ from run_planning_tools import templates
 from run_pre_service_change import (
     Unavailable,
     fiscal_year,
-    fleet_sizing_review,
     main,
     operating_day,
     operating_settings,
@@ -57,7 +56,7 @@ def simple(path: Path, last: str, lat: str = "38.1") -> Path:
     [
         ("agency_settings", "fiscal_year_start_month = 0", "fiscal_year_start_month"),
         ("agency_settings", "fiscal_year_start_month = 13", "fiscal_year_start_month"),
-        ("agency_settings", "spare_ratio_pct = -5", "spare_ratio_pct"),
+        ("service_standards", "min_interline_minutes = -5", "min_interline_minutes"),
         ("agency_settings", "layover_in_revenue_hours = yes", "layover_in_revenue_hours"),
         ("service_standards", "min_layover_minutes = nan", "min_layover_minutes"),
         ("service_standards", "recovery_basis = span", "recovery_basis"),
@@ -94,7 +93,7 @@ def test_optional_rules_and_fiscal_year_rollover(tmp_path: Path) -> None:
     assert fiscal_year(date(2026, 12, 31), 1) == 2026
 
 
-def test_turn_checks_and_operating_totals_ignore_spare_ratio(tmp_path: Path) -> None:
+def test_turn_checks_are_optional(tmp_path: Path) -> None:
     templates(tmp_path)
     cfg = operating_settings(tmp_path)
     routes = {"excluded": [], "operating": []}
@@ -111,8 +110,6 @@ def test_turn_checks_and_operating_totals_ignore_spare_ratio(tmp_path: Path) -> 
     counts, turns = operating_day(trips, {}, routes, cfg)
     assert counts["pvr"] == 1
     assert {"spares", "estimated_fleet"}.isdisjoint(counts)
-    cfg["spare_ratio_pct"] = "20"
-    assert operating_day(trips, {}, routes, cfg) == (counts, turns)
     assert counts["vehicle_revenue_hours"] == pytest.approx((3120 + 420) / 3600)
     assert counts["unresolved_gap_hours"] == pytest.approx(1 / 60)
     assert turns[0]["layover_minutes"] == 5 and turns[0]["recovery_pct"] == 25
@@ -141,20 +138,6 @@ def test_turn_checks_and_operating_totals_ignore_spare_ratio(tmp_path: Path) -> 
         operating_day(trips, {}, routes, cfg)
 
 
-def test_fleet_sizing_requires_a_ratio_and_a_screened_peak(tmp_path: Path) -> None:
-    assert fleet_sizing_review(tmp_path, {"after": 32}, "") == ""
-    assert fleet_sizing_review(tmp_path, {}, "20") == ""
-    assert not (tmp_path / "fleet_sizing.csv").exists()
-
-
-@pytest.mark.parametrize(("ratio", "spares"), [("0", 0), ("12.5", 4), ("20", 7)])
-def test_fleet_sizing_rounds_up_spares(tmp_path: Path, ratio: str, spares: int) -> None:
-    fleet_sizing_review(tmp_path, {"after": 32}, ratio)
-    fleet = pd.read_csv(tmp_path / "fleet_sizing.csv")
-    assert fleet["spares"].tolist() == [spares]
-    assert fleet["estimated_fleet"].tolist() == [32 + spares]
-
-
 def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None:
     folder = tmp_path / "settings"
     templates(folder)
@@ -177,7 +160,7 @@ def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None
             f.write(f"\n{route},W,{route},0,{route}")
         with (after / "stop_times.txt").open("a") as f:
             f.write(f"\n{route},08:00:00,08:00:00,01,1,,\n{route},09:00:00,09:00:00,02,2,,")
-    # The proposed Sunday service needs only one vehicle. Size the fleet at Wednesday's peak.
+    # Sunday needs one vehicle. Wednesday still sets the proposed peak.
     with (after / "trips.txt").open("a") as f:
         f.write("\nR,S,V,0,02")
     with (after / "stop_times.txt").open("a") as f:
@@ -195,28 +178,21 @@ def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None
     ]
     assert main(args) == 0
     assert not read_impacts(out, "stop_code")
-    operations, sizing = (out / "review.md").read_text().split("## Fleet sizing")
-    assert "Eliminated 0 · Added 0" in operations
-    assert "After maximum PVR across screened dates is 2." in operations
-    assert "spare ratio" not in operations
-    assert "(fleet_sizing.csv)" in sizing
-    assert "2 scheduled + 1 spare = 3 vehicles" in sizing
+    review = (out / "review.md").read_text()
+    assert "Eliminated 0 · Added 0" in review
+    assert "After maximum PVR across screened dates is 2." in review
+    assert "## Fleet sizing" not in review and "estimated fleet" not in review
+    assert not (out / "fleet_sizing.csv").exists()
     days = pd.read_csv(out / "operating_days.csv")
     assert days["fiscal_year"].tolist() == [2026, 2026, 2026]
     assert days["pvr"].tolist() == [1, 2, 1]
     assert {"spares", "estimated_fleet", "spare_ratio_pct"}.isdisjoint(days.columns)
     assert not (out / "daily_trips.csv").exists()
-    fleet = pd.read_csv(out / "fleet_sizing.csv")
-    assert fleet["feed"].tolist() == ["before", "after"]
-    assert fleet["max_pvr"].tolist() == [1, 2]
-    assert fleet["spare_ratio_pct"].tolist() == [20, 20]
-    assert fleet["spares"].tolist() == [1, 1]
-    assert fleet["estimated_fleet"].tolist() == [2, 3]
     assert days["operating_non_revenue_hours"].tolist() == [0, 1, 0]
     assert days["scheduled_trip_hours"].tolist() == pytest.approx([1 / 3, 4 / 3, 1 / 6])
     assert pd.read_csv(out / "layovers.csv")["layover_minutes"].tolist() == [1, 1]
-    log = (out / "fleet_sizing_runlog.txt").read_text()
-    assert '"spare_ratio_pct": "20"' in log and "Standby" in log
+    log = (out / "operating_days_runlog.txt").read_text()
+    assert "spare_ratio_pct" not in log and "Standby" in log
     assert "Standby" in (after / "trips.txt").read_text()
 
 

@@ -357,7 +357,6 @@ INCOME_LIMITS = (
 OPTIONAL_PROFILE_SETTINGS = {
     "agency_settings": {
         "fiscal_year_start_month": "",
-        "spare_ratio_pct": "",
         "layover_in_revenue_hours": "true",
         "low_income_cutoff": "",
         "title_vi_service_area": "",
@@ -377,8 +376,6 @@ OPTIONAL_PROFILE_GUIDE = {
     "agency_settings": """# Optional operating rules.
 # fiscal_year_start_month = 7
 # layover_in_revenue_hours = true
-# Optional fleet sizing. This adds fleet_sizing.csv and leaves scheduled PVR unchanged.
-# spare_ratio_pct = 20
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg
@@ -513,6 +510,9 @@ def read_settings(
         for line in lines(path):
             key, sep, value = line.partition("=")
             key = key.strip().lower()
+            # Keep older agency profiles usable without carrying retired settings into runs.
+            if sep and section == "agency_settings" and key == "spare_ratio_pct":
+                continue
             if not sep or (key not in defaults and key not in optional) or key in cfg:
                 raise ValueError(f"{path.name}: duplicate or unknown setting {key!r}")
             cfg[key] = value.strip().strip('"')
