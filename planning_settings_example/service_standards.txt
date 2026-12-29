@@ -1,5 +1,8 @@
 # Short and long spacing are separate tests. OTP is a percent.
+# Load limits are passengers per seat. Routes outside express_routes.txt use the local limit.
 otp_target_pct = 85
+express_load_factor_limit = 1.00
+local_load_factor_limit = 1.25
 min_spacing_ft = 1000
 long_spacing_ft = 1500
 coverage_miles = 0.25

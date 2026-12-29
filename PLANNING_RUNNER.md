@@ -278,6 +278,38 @@ feed directory paths relative to the CSV. Use the feed versions that produced
 the scheduled trip IDs. A replacement feed with different identifiers can
 create false gaps. A missing record alone cannot establish cancellation.
 
+## Check monthly trip loads
+
+Run the synthetic example from the repository root.
+
+```shell
+python run_planning_tools.py --sample --only max_load
+```
+
+The [Statistics by Route and Trip fixture](tests/fixtures/avl_apc_exports/mock_statistics_by_route_and_trip_dc.xlsx) has ten scheduled trip rows. Seven exceed their limits with the example settings. Route 20 is express. Open `max_load/load_flags.txt` in the newest run folder to find each flagged departure. The fixture's `MAX_LOAD` is the mean of the maximum loads observed across runs of a scheduled trip. `ALL_RECORDS_MAX_LOAD` is the highest single observation. Check how your export defines these fields.
+
+### Set up an agency run
+
+1. Supply the matching GTFS feed and set `max_load_workbook` in `input_paths.txt` to one Statistics by Route and Trip `.xlsx` file. Prepare the month and day type in the export. This job uses the workbook’s reporting window. The TIDES date and route filters do not apply.
+2. Keep one detail sheet with headers in row 1, one row per reported trip, no totals and no repeated rows. Keep `SERIAL_NUMBER`, `ROUTE_NAME`, `DIRECTION_NAME`, `TRIP_START_TIME`, `BLOCK`, `MAX_LOAD`, `MAX_LOAD_P` and `ALL_RECORDS_MAX_LOAD`. Use GTFS short names for `ROUTE_NAME` and store leading zeros as text. Use Excel times or HH:MM[:SS]. Keep `TRIP_NUMBER` and `TRIPS_COUNT` when available so planners can see the departure identifier and number of observations.
+3. Set `bus_seats` in `agency_settings.txt` to the seated capacity to use for every trip. The example uses 39. This screen assumes one bus size across the agency.
+4. List express routes in `express_routes.txt` using the configured `route_key`. An empty list gives every route the local limit. Set `express_load_factor_limit` and `local_load_factor_limit` in `service_standards.txt`. The defaults are 1.00 and 1.25 passengers per seat. Older settings folders can add these keys directly. Running `--init` preserves existing files.
+
+```shell
+python run_planning_tools.py --only max_load --validate-only
+python run_planning_tools.py --only max_load
+```
+
+Validation checks the workbook without writing trip reports. Resolve unmatched route names and express list entries before running. When a short name covers several route IDs, they must agree on express status and exclusions. Invalid inputs block the load check. Independent jobs can still run.
+
+### Read the results
+
+The check divides `MAX_LOAD` by `bus_seats` and compares the unrounded ratio with the applicable limit. A value exactly at the limit passes. Each higher value gets a review flag. A blank load is `UNKNOWN` and appears separately. Zero is a measured load. Correct negative or malformed counts in a clean copy before rerunning.
+
+`run_summary.csv` shows how many rows exceeded their limits, how many were measured and how many lacked a load. A successful job can have flags. In `max_load/`, open `load_flags.txt` for the affected trips, the processed CSV or workbook for all rows, and the route workbooks for direction detail. Each row represents a reported trip. A flag alone cannot establish how often crowding occurred or whether a peak-hour standard was breached.
+
+For [standalone use](scripts/ridership_tools/load_factor_monitor.py), set `BUS_CAPACITY` and the two load factor limits in the script. Set `EXPRESS_ROUTES_FILE` to a text file of exact workbook route names, one per line, or leave it blank to use `LOWER_LIMIT_ROUTES`. The standalone script has no GTFS lookup. Only the runner translates GTFS route IDs to short names.
+
 ## Convert raw CLEVER exports
 
 In `input_paths.txt`, set `clever_folder` to the folder containing Event Runtime Analysis and optional Stop Visit Events CSVs. Leave `stop_visits` and `trips_performed` blank. Add the new keys manually to existing settings files if needed. Relative paths start at the settings folder.
@@ -430,7 +462,7 @@ Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. E
 
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. Setting `max_load_workbook` adds [crowding](#check-monthly-trip-loads) independently of TIDES. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage.
 
 The `auto` profile adds facilities when you set `stop_amenities` or `stop_ridership`, or when the GTFS folder or ZIP contains `stop_amenities.txt`. An explicit `stop_amenities` path takes precedence. Without `stop_ridership`, `auto` runs `stop_survey` and skips `stop_flags`.
 
@@ -443,18 +475,19 @@ Add `spacing` to `include` for regular spatial QA. Use `all` to assess every reg
 | scheduled | headways, route_stops, interlining, hours | Representative weekday headways and span, stop lists, shared blocks and scheduled service hours |
 | operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, and an agency target comparison |
 | ridership | ridership | TIDES ridership and load summaries where counts are available |
+| crowding | max_load | Trip load flags from one prepared Statistics by Route and Trip workbook |
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
 | coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
 | changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
 | facilities | stop_survey, stop_flags | Amenity status of every served stop, and stops whose daily average boardings meet a standard but lack the amenity |
 
-The runner dispatches only these 13 jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
+The runner dispatches only the registered jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, trip loads, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
 
 ## Settings that affect results
 
-- **Scope.** GTFS is required. Supply a pair of TIDES files or the raw CLEVER exports described above. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
+- **Scope.** GTFS is required. For operations, supply a pair of TIDES files or the raw CLEVER exports described above. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
 - **Holidays.** GTFS determines scheduled service, including date exceptions. The TIDES scripts infer a separate Holiday category when regular service is replaced. Add dates to the optional `holidays.txt` if you want a date in that category even when ordinary service runs. Dates in this file also label the service-hours calendar. That report uses weekday/weekend labels otherwise, so add any dates you want explicitly labeled Holiday there. The runner disables the automatic federal holiday list for hours. The calendar inspector retains its own federal holiday reference for QA. No listed date is dropped or assigned a different schedule.
-- **Route lists.** One route per line. `route_key` in `agency_settings.txt` sets how each line is read. `auto`, the default and the value used when the key is missing, matches `route_id` or `route_short_name` and rejects a line that matches more than one route. `route_id` and `route_short_name` match only that field, and a short name can select several route IDs. Each run writes `route_lists.csv` with every entry, its status (`matched`, `no match` or `ambiguous`) and the matched route IDs and short names. [How route lists reach each report](#how-route-lists-reach-each-report) shows what each report receives. Event routes stay in service unless `exclude_events = true`. The express list is resolved and passed to GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
+- **Route lists.** One route per line. `route_key` in `agency_settings.txt` sets how each line is read. `auto`, the default and the value used when the key is missing, matches `route_id` or `route_short_name` and rejects a line that matches more than one route. `route_id` and `route_short_name` match only that field, and a short name can select several route IDs. Each run writes `route_lists.csv` with every entry, its status (`matched`, `no match` or `ambiguous`) and the matched route IDs and short names. [How route lists reach each report](#how-route-lists-reach-each-report) shows what each report receives. Event routes stay in service unless `exclude_events = true`. The express list supplies the trip load screen and GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
 - **Schedule tables.** Where exclusions apply, the runner saves `schedule_tables.zip` for calendar, hours and interlining. It contains only the tables these tools need. Never publish it as a GTFS feed. If excluded trips share blocks with retained trips, check the blocked reports before using block-based results. The other filtered jobs use native route selectors.
 - **Internal operating work.** List internal routes in `non_revenue_routes.txt` and repeat only the routes to retain in hours in `operating_non_revenue_routes.txt`. These must occupy isolated, continuous blocks. Inspect `hours/operating_non_revenue_by_date.csv` for recorded movements. These durations do not establish pay.
 - **TODS.** Supply a matching TODS 2.1 movement supplement folder or ZIP. Only use `tods_movements_complete = true` when every pull-out, pull-in and deadhead is present. Shared block IDs alone cannot prove completeness. Without confirmation, total vehicle and non-revenue hours stay blank. A configured invalid supplement blocks hours instead of falling back silently.
@@ -472,6 +505,7 @@ The runner resolves each list to `route_id` values once, then passes each report
 | route_stops | `--routes` with the kept `route_id` values. The exporter matches each against short names and route IDs. |
 | tides_qaqc | `--routes` with the kept `route_id` values, or the `tides_routes` list when set |
 | otp, ridership | `--routes-exclude` with `route_id` values, and `--routes-include` with the `tides_routes` list when set |
+| max_load | Exclusions and express classifications use GTFS short names matched to `ROUTE_NAME`. |
 | spacing | `FILTER_OUT_LIST` with `route_id` values |
 | coverage (GeoPandas) | `--routes-exclude` with short names. `--express-routes` takes `route_id` values. |
 | coverage (ArcPy) | `GTFS_ROUTE_SHORT_NAMES` with the kept short names |
@@ -481,7 +515,7 @@ The runner resolves each list to `route_id` values once, then passes each report
 
 Where a script matches short names, the report is blocked rather than run when that matching can't be exact:
 
-- headways, stop_survey and GeoPandas coverage block when an excluded route's short name is blank or shared with a kept route.
+- headways, max_load, stop_survey and GeoPandas coverage block when an excluded route's short name is blank or shared with a kept route.
 - route_stops blocks when an excluded route's short name equals a kept route's ID.
 - ArcPy coverage blocks when a kept route's short name is blank or shared with an excluded route.
 

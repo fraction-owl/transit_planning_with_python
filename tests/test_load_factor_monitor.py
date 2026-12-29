@@ -197,7 +197,7 @@ def test_numeric_excel_route_gets_its_configured_limit(tmp_path, monkeypatch) ->
         ],
     )
     data = load_factor_monitor.load_data(path)
-    data["TRIP_START_TIME"] = pd.to_datetime(data["TRIP_START_TIME"], format="%H:%M")
+    assert data.iloc[0]["TRIP_START_TIME"].strftime("%H:%M") == "08:00"
     processed = load_factor_monitor.process_data(
         data, bus_capacity=39, filter_in_routes=[], filter_out_routes=[], decimals=4
     ).set_index("SERIAL_NUMBER")
@@ -278,3 +278,45 @@ def test_display_precision_does_not_change_compliance(monkeypatch, decimals: int
     row = processed.iloc[0]
     assert row["LOAD_FACTOR"] == round(40 / 39, decimals)
     assert row["LOAD_FACTOR_VIOLATION"] == "TRUE"
+
+
+def test_manual_limits_and_express_file_precedence(tmp_path, monkeypatch) -> None:
+    """Use exact short names, classify before rounding and respect a blank list file."""
+    names = tmp_path / "express.txt"
+    names.write_text("# Express\n007 # peak\n\n", encoding="utf-8-sig")
+    monkeypatch.setattr(load_factor_monitor, "LOWER_LIMIT_ROUTES", ["7"])
+    monkeypatch.setattr(load_factor_monitor, "LOWER_LOAD_FACTOR_LIMIT", 1.1)
+    monkeypatch.setattr(load_factor_monitor, "HIGHER_LOAD_FACTOR_LIMIT", 1.4)
+    trips = pd.concat([_one_trip(v) for v in (44, 44.01, 56, 56.01, 0)], ignore_index=True)
+    trips["ROUTE_NAME"] = ["007", "007", "7", "7", "NA"]
+
+    def results() -> list[str]:
+        table = load_factor_monitor.process_data(trips, 40, [], [], 1)
+        return list(table.sort_index()["LOAD_FACTOR_VIOLATION"])
+
+    assert results() == ["FALSE", "FALSE", "TRUE", "TRUE", "FALSE"]
+    monkeypatch.setattr(load_factor_monitor, "EXPRESS_ROUTES_FILE", str(names))
+    assert results() == ["FALSE", "TRUE", "FALSE", "TRUE", "FALSE"]
+    names.write_text("# No express routes\n")
+    assert results() == ["FALSE", "FALSE", "FALSE", "TRUE", "FALSE"]
+    monkeypatch.setattr(load_factor_monitor, "EXPRESS_ROUTES_FILE", str(tmp_path / "missing.txt"))
+    with pytest.raises(FileNotFoundError):
+        results()
+
+
+@pytest.mark.parametrize("bad_load", ["bad", "NA", -1, float("inf")])
+def test_invalid_max_load_names_source_row(bad_load) -> None:
+    with pytest.raises(ValueError, match="MAX_LOAD in row 2"):
+        load_factor_monitor.process_data(_one_trip(bad_load), 39, [], [], 4)
+
+
+def test_reject_multisheet_and_repeated_detail(tmp_path) -> None:
+    detail = [1, "007", "Inbound", "08:00", 1, 42, 1.05, 43]
+    path = _write_workbook(tmp_path / "repeat.xlsx", [detail, detail])
+    with pytest.raises(ValueError, match="repeated detail"):
+        load_factor_monitor.load_data(path)
+    book = openpyxl.load_workbook(path)
+    book.create_sheet("Summary")
+    book.save(path)
+    with pytest.raises(ValueError, match="one detail sheet"):
+        load_factor_monitor.load_data(path)

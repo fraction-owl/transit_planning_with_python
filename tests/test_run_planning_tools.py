@@ -1236,3 +1236,146 @@ def test_show_failed_coverage_without_warnings(
     assert "OSError: work layer does not exist" in text and "first line" not in text
     assert runner.main(["--coverage-log", str(tmp_path)]) == 0
     assert "OSError: work layer does not exist" in capsys.readouterr().out
+
+
+LOAD_FIXTURE = FIXTURES / "avl_apc_exports" / "mock_statistics_by_route_and_trip_dc.xlsx"
+
+
+def test_sample_max_load(tmp_path: Path) -> None:
+    """Exercise the aggregate fixture, GTFS ID to short name conversion and actual child."""
+    before = LOAD_FIXTURE.read_bytes()
+    assert runner.main(["--sample", "--only", "max_load", "--output-dir", str(tmp_path)]) == 0
+    assert LOAD_FIXTURE.read_bytes() == before
+    report = summary_rows(tmp_path)["max_load"]
+    assert report["status"] == "SUCCESS"
+    assert "7 over limit out of 10 measured trip rows. 0 unknown." in report["detail"]
+    assert "max_load/load_flags.txt" in report["detail"]
+    folder = next(tmp_path.glob("run_*")) / "max_load"
+    log = (folder / "load_flags.txt").read_text(encoding="utf-8")
+    assert "1000009" in log and "1000004" not in log
+    assert "TRIPS_COUNT" in log and "TRIP_NUMBER" in log
+    with next(folder.glob("*_processed.csv")).open(encoding="utf-8-sig") as handle:
+        trips = list(csv.DictReader(handle))
+    assert len(trips) == 10
+    for row in trips:
+        express = row["ROUTE_NAME"] == "20"
+        assert float(row["LOAD_FACTOR_LIMIT"]) == (1.0 if express else 1.25)
+        assert row["BUS_SEATS"] == "39"
+        assert row["LOAD_FACTOR_VIOLATION"] == ("FALSE" if express else "TRUE")
+    assert len(list(folder.glob("*.xlsx"))) == 4
+    assert "['20']" in next(folder.glob("*_runlog.txt")).read_text(encoding="utf-8")
+
+
+def test_max_load_selection_and_old_settings(tmp_path: Path) -> None:
+    config(tmp_path)
+    for name in ("input_paths", "agency_settings", "service_standards"):
+        path = tmp_path / f"{name}.txt"
+        path.write_text(
+            re.sub(
+                r"(?m)^(bus_seats|max_load_workbook|\w+_load_factor_limit) = .*\n",
+                "",
+                path.read_text(),
+            )
+        )
+    cfg = runner.settings_from(tmp_path)
+    assert cfg["bus_seats"] == "39"
+    assert "max_load" not in runner.selection(cfg)
+    assert runner.main(run_args(tmp_path, "--only", "max_load", "--validate-only")) == 2
+    assert "max_load_workbook" in summary_rows(tmp_path)["max_load"]["detail"]
+    cfg["max_load_workbook"] = str(LOAD_FIXTURE)
+    jobs = runner.selection(cfg)
+    assert "max_load" in jobs and "ridership" not in jobs and "otp" not in jobs
+    cfg["exclude"] = "max_load"
+    assert "max_load" not in runner.selection(cfg)
+    assert runner.selection(cfg, "max_load") == ["max_load"]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("bus_seats", "0"),
+        ("bus_seats", "2.5"),
+        ("express_load_factor_limit", "nan"),
+        ("local_load_factor_limit", "inf"),
+        ("local_load_factor_limit", "-1"),
+    ],
+)
+def test_bad_load_settings_are_isolated(tmp_path: Path, name: str, value: str) -> None:
+    cfg = config(tmp_path)
+    cfg[name] = value
+    problems = runner.setting_problems(cfg)
+    assert set(problems) == {"max_load"}
+    assert name in problems["max_load"]
+
+
+def test_mixed_service_class_cannot_share_a_short_name(tmp_path: Path) -> None:
+    config(tmp_path)
+    edit(tmp_path, "input_paths", "gtfs", str(tiny_feed(tmp_path)))
+    edit(tmp_path, "input_paths", "max_load_workbook", str(LOAD_FIXTURE))
+    edit(tmp_path, "agency_settings", "route_key", "route_id")
+    (tmp_path / "express_routes.txt").write_text("R1\n")
+    assert runner.main(run_args(tmp_path, "--only", "calendar,max_load", "--validate-only")) == 2
+    rows = summary_rows(tmp_path)
+    assert rows["calendar"]["status"] == "READY"
+    assert rows["max_load"]["status"] == "BLOCKED"
+    assert "express_routes.txt" in rows["max_load"]["detail"]
+
+
+def test_load_alerts_and_unknowns(tmp_path: Path) -> None:
+    """Apply agency overrides to a prepared month without TIDES and respect exclusions."""
+    from openpyxl import load_workbook
+
+    config(tmp_path)
+    book = load_workbook(LOAD_FIXTURE)
+    sheet = book.worksheets[0]
+    # Three local and three express trips. Exclude the remaining route.
+    for row, value in enumerate((60, 60.01, None, 40, 40.01, 0), 2):
+        sheet[f"O{row}"].value = value
+    book.save(tmp_path / "month.xlsx")
+    edit(tmp_path, "input_paths", "max_load_workbook", "month.xlsx")
+    edit(tmp_path, "agency_settings", "bus_seats", "50")
+    edit(tmp_path, "service_standards", "express_load_factor_limit", "0.8")
+    edit(tmp_path, "service_standards", "local_load_factor_limit", "1.2")
+    (tmp_path / "express_routes.txt").write_text("20 # express\n")
+    (tmp_path / "non_revenue_routes.txt").write_text("DC_R30\n")
+    assert runner.main(run_args(tmp_path, "--only", "max_load")) == 0
+    report = summary_rows(tmp_path)["max_load"]
+    assert report["status"] == "SUCCESS"
+    assert "2 over limit out of 5 measured trip rows. 1 unknown." in report["detail"]
+    folder = next(tmp_path.glob("runs/run_*/max_load"))
+    over, unknown = (folder / "load_flags.txt").read_text().split("1 trip(s) have no MAX_LOAD")
+    assert "1000002" in over and "1000005" in over
+    assert "1000003" in unknown and "1000003" not in over
+    assert not (folder / "30.xlsx").exists()
+    assert "Seats: 50" in (folder / "month_processed_runlog.txt").read_text()
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_invalid_workbook_blocks_only_max_load(tmp_path: Path, validate: bool) -> None:
+    from openpyxl import load_workbook
+
+    config(tmp_path)
+    book = load_workbook(LOAD_FIXTURE)
+    book.create_sheet("Totals")
+    book.save(tmp_path / "month.xlsx")
+    edit(tmp_path, "input_paths", "max_load_workbook", "month.xlsx")
+    args = run_args(tmp_path, "--only", "calendar,max_load")
+    assert runner.main([*args, "--validate-only"] if validate else args) == 2
+    rows = summary_rows(tmp_path)
+    assert rows["calendar"]["status"] == ("READY" if validate else "SUCCESS")
+    assert rows["max_load"]["status"] == "BLOCKED"
+    assert "one detail sheet" in rows["max_load"]["detail"]
+    assert not list(tmp_path.rglob("*_processed.xlsx"))
+
+
+def test_validate_max_load_does_not_export_trips(tmp_path: Path) -> None:
+    config(tmp_path)
+    edit(tmp_path, "input_paths", "max_load_workbook", str(LOAD_FIXTURE))
+    args = run_args(tmp_path, "--only", "max_load", "--validate-only")
+    assert runner.main(args) == 0
+    assert summary_rows(tmp_path)["max_load"]["status"] == "READY"
+    assert not list(tmp_path.rglob("*_processed.*"))
+    assert not list(tmp_path.rglob("load_flags.txt"))
+    (tmp_path / "express_routes.txt").write_text("missing_route\n")
+    assert runner.main([*args, "--output-dir", str(tmp_path / "retry")]) == 2
+    assert "missing_route" in summary_rows(tmp_path / "retry")["max_load"]["detail"]
