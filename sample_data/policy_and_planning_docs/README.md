@@ -1,6 +1,6 @@
 # Policy and planning documents (placeholder)
 
-This folder holds no documents. It is a prompt to create a `policy_and_planning_docs` folder of your own, outside this repository, and gather your agency's adopted policies and plans in it.
+This folder holds no documents. It is a prompt to create a `policy_and_planning_docs` folder in [your own data folder](../README.md#your-own-data-folder) and gather your agency's adopted policies and plans in it.
 
 No script reads these documents. They are where you look up the values to enter in the settings files, and what you check results against. The numbers in `planning_settings_example/` are examples, not recommendations.
 

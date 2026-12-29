@@ -15,12 +15,30 @@ The GTFS, TODS, TIDES and NTD files are copies of fixtures in [`tests/fixtures/`
 | `ntd/ntd_ridership_by_route_*.xlsx` | Monthly NTD ridership-by-route workbooks, one per month from January 2024 to December 2026. See [NTD workbooks](#ntd-workbooks). | Extracted from `tests/fixtures/ntd/mock_ntd_dc.zip` |
 | `ntd/ntd_monthly_config_example.txt` | Settings for `ntd_monthly_summary.py` that run it on those workbooks. | Edited from `tests/fixtures/ntd/ntd_monthly_config_example.txt` |
 
-Two folders are placeholders with no data, only a README on what to collect in a folder of your own:
+Two folders are placeholders with no data, only a README on what to collect in [your own data folder](#your-own-data-folder):
 
 - [`census/`](census/README.md): Census tables and TIGER block shapefiles for your service area.
 - [`policy_and_planning_docs/`](policy_and_planning_docs/README.md): your agency's service standards, Title VI program and other adopted documents, the source for the values in `planning_settings/`.
 
 The county FIPS list for the `uscensus_*` scripts is in [`planning_settings_example/county_fips.txt`](../planning_settings_example/county_fips.txt), and the time periods for `ridership_from_tides.py` and `otp_runtime_from_tides.py` (`TIME_PERIODS_FILE`) are in [`planning_settings_example/time_periods.txt`](../planning_settings_example/time_periods.txt). `python run_planning_tools.py --init` writes editable copies to `planning_settings/`.
+
+## Your own data folder
+
+Keep your agency's data in a folder that mirrors this one, such as `system_data/`. It can sit inside or outside the repository. With the same structure, people and AI tools can find each input in the same place as its sample.
+
+```text
+system_data/
+├── census/
+├── gtfs/
+│   ├── current/
+│   └── historical/
+├── ntd/
+├── policy_and_planning_docs/
+├── tides/
+└── tods/
+```
+
+Create only the folders you need, then enter their paths in `planning_settings/input_paths.txt` or in a script's settings. Git does not ignore `system_data/`, so if you keep it inside the repository, take care not to commit data you don't want to publish.
 
 ## Historical editions
 

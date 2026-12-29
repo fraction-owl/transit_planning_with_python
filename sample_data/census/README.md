@@ -1,9 +1,9 @@
 # Census data (placeholder)
 
-This folder holds no data. It is a prompt to create a `Census` folder of your own, outside this repository, and fill it with downloads for your service area:
+This folder holds no data. It is a prompt to create a `census` folder in [your own data folder](../README.md#your-own-data-folder) and fill it with downloads for your service area:
 
 ```text
-Census/
+census/
 ├── census_csv/   tables, as downloaded (CSV, CSV.GZ or ZIP)
 └── census_shp/   TIGER/Line shapefiles of 2020 blocks, extracted (tl_*_*_tabblock20.shp and sidecars)
 ```
