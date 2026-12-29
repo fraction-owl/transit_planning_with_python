@@ -24,7 +24,7 @@ The county FIPS list for the `uscensus_*` scripts is in [`planning_settings_exam
 
 ## Your own data folder
 
-Keep your agency's data in a folder that mirrors this one, such as `system_data/`. It can sit inside or outside the repository. With the same structure, people and AI tools can find each input in the same place as its sample.
+Keep your agency's data in a folder that mirrors this one, such as `system_data/`. It can sit inside or outside the repository. With the same structure, people and AIs can find each input in the same place as its sample.
 
 ```text
 system_data/

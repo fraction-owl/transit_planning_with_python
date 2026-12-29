@@ -12,7 +12,7 @@ Workflow:
 Outputs:
     One workbook per route/direction, plus run.log and settings.json,
     under OUTPUT_DIR/runtime_workflow/run_<timestamp>/. Its data/ subfolder holds
-    the same results as CSV tables for scripts and AI tools, including one row per
+    the same results as CSV tables for scripts and AIs, including one row per
     service date for pooling trips into periods. People edit the workbooks; the
     CSVs are read-only copies and do not pick up those edits. A possible later
     step reverses this: a long CSV becomes the editable source and the workbooks
@@ -1550,7 +1550,7 @@ def build_recommendation_sheets(summary: pd.DataFrame, route: str, cfg: Settings
 
 
 # =============================================================================
-# CSV OUTPUT: READ-ONLY COPIES FOR SCRIPTS AND AI TOOLS
+# CSV OUTPUT: READ-ONLY COPIES FOR SCRIPTS AND AIs
 # =============================================================================
 
 
@@ -1841,7 +1841,7 @@ def notes(cfg: Settings, route: str, direction: str, status: dict[int, str]) -> 
             [
                 "CSV data",
                 "The run folder's data/ subfolder holds these results as CSV tables for scripts "
-                "and AI tools, one file per table for all routes, with plain minutes and stop IDs "
+                "and AIs, one file per table for all routes, with plain minutes and stop IDs "
                 "(GTFS, or CLEVER timepoint IDs where Basis is not GTFS). *_by_date files list "
                 "every service date before trimming: to test a planner period, pool its trips' "
                 "rows and recompute the percentile. The CSVs are read-only; edits here are not "
