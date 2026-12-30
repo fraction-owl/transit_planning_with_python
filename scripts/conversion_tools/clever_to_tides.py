@@ -2,7 +2,9 @@
 
 Run from run_planning_tools.py or with --folder and a fresh --output directory.
 This file includes both converters. Select either table or both. Omitting GTFS
-leaves scheduled trip IDs blank. For visits alone GTFS checks route/date coverage.
+leaves scheduled trip IDs blank and limits daily checks to missing data. With GTFS,
+runtime trips and timepoint observations have separate coverage warnings. Visits
+alone can be compared by volume but cannot establish individual trip matches.
 Point GTFS_PATH or --gtfs to a folder of ZIPs with non-overlapping service dates.
 If overlapping schedules disagree, specify dated signup windows in a CSV. Parquet requires
 pyarrow. For data files only, select --no-diagnostics --no-run-log.
@@ -1153,16 +1155,36 @@ def read_feed(
         raise ValueError("Duplicate stop_sequence within a GTFS trip.")
     if not schedule.trip_id.isin(times.trip_id).all():
         raise ValueError("Some GTFS trips have no stop_times records.")
-    bounds = (
-        times.sort_values(["trip_id", "sequence"])
-        .groupby("trip_id", sort=False)
-        .agg(start=("departure_time", "first"), finish=("arrival_time", "last"))
+    times = times.sort_values(["trip_id", "sequence"])
+    bounds = times.groupby("trip_id", sort=False).agg(
+        start=("departure_time", "first"), finish=("arrival_time", "last")
     )
     for col in ("start", "finish"):
         bounds[col] = service_seconds(pd.to_timedelta(bounds[col])).astype("int64")
     schedule = schedule.merge(
         bounds, how="left", left_on="trip_id", right_index=True, validate="one_to_one"
     )
+    # CLEVER timepoint order can differ from GTFS stop_sequence. Keep the stop
+    # and scheduled service clock for matching, including times after midnight.
+    points: dict[str, list[tuple]] = defaultdict(list)
+    if "timepoint" in times:
+        marked = times.loc[times.timepoint.eq("1")]
+        clock = marked.departure_time.replace("", pd.NA).fillna(marked.arrival_time)
+        seconds = service_seconds(pd.to_timedelta(clock))
+        for row, stamp in zip(marked.itertuples(), seconds):
+            points[str(row.trip_id)].append(
+                (row.sequence, getattr(row, "stop_id", ""), int(stamp) if pd.notna(stamp) else None)
+            )
+    schedule["points"] = pd.Series(
+        [tuple(points.get(tid, ())) for tid in schedule.trip_id], index=schedule.index, dtype=object
+    )
+    # Only unknown (vendor) IDs can use the clock alone. A known ordinary stop
+    # can share a scheduled minute with a nearby timepoint.
+    ordinary = {}
+    if points and "stop_id" in times:
+        regular = times.loc[times.timepoint.ne("1"), ["trip_id", "stop_id"]]
+        ordinary = regular.groupby("trip_id", sort=False).stop_id.agg(frozenset).to_dict()
+    schedule["ordinary_stops"] = schedule.trip_id.map(ordinary.get)
     schedule["source_id"] = ""
     if crosswalk_path is not None and not version:
         logger.warning("Ignored trip crosswalk because feed_info.txt lacks feed_version.")
@@ -1269,6 +1291,8 @@ def combined_schedules(
         "direction_id",
         "shape_id",
         "source_id",
+        "points",
+        "ordinary_stops",
     ]
     empty = pd.DataFrame(columns=fields)
     plans: dict[str, pd.DataFrame] = {}
@@ -1318,7 +1342,7 @@ def combined_schedules(
                 continue
             if services not in cache:
                 active = schedule.loc[schedule.service_id.isin(services), fields]
-                cache[services] = active.sort_values(fields, ignore_index=True)
+                cache[services] = active.sort_values("trip_id", ignore_index=True)
             plan = cache[services]
             if day in plans and not plans[day].equals(plan):
                 raise ValueError(
@@ -1365,6 +1389,22 @@ def active_schedules(
             yield day, signup, schedule[schedule.service_id.isin(ids)]
 
 
+def match_timepoint(
+    points: tuple, ordinary: frozenset | None, stop: str, order: int, clock: float
+) -> int | None:
+    """Match a unique stop on a linked trip, disambiguating loops and vendor IDs."""
+    candidates = [p for p in points if p[1] == stop]
+    if len(candidates) == 1:
+        return candidates[0][0]
+    for seq, _, _ in candidates:
+        if seq == order:
+            return seq
+    if pd.isna(clock) or (not candidates and ordinary and stop in ordinary):
+        return None
+    timed = [seq for seq, _, stamp in (candidates or points) if stamp == clock]
+    return timed[0] if len(timed) == 1 else None
+
+
 class Audit:
     """Collect small run-wide counts while trip and visit records stay in their batch."""
 
@@ -1372,12 +1412,68 @@ class Audit:
         """Start an audit for one run."""
         self.active_pairs = 0
         self.flags: Counter[str] = Counter()
+        self.visit_flags: Counter[str] = Counter()
         self.daily: list[tuple] = []
         self.service: list[tuple] = []
         self.checks: list[pd.DataFrame] = []
         self.routes: list[pd.DataFrame] = []
         self.visit_routes: set[str] = set()
         self.scheduled_routes: set[str] = set()
+        self.visit_plan: list[tuple] = []
+        self.visit_counts: Counter[tuple] = Counter()
+        self.visit_input: Counter[tuple] = Counter()
+        self.actual_visit_dates: set[str] = set()
+
+    def plan_visits(self, day: str, signup: str, active: pd.DataFrame) -> None:
+        """Use explicit GTFS calls, falling back to trips for routes without markers."""
+        trips = Counter(active.route_id)
+        calls: Counter[str] = Counter()
+        for route, points in zip(active.route_id, active.points):
+            calls[route] += len(points)
+        for route in sorted(trips):
+            basis = "timepoint_calls" if calls[route] else "trips_with_visits"
+            self.visit_plan.append((day, route, signup, basis, calls[route] or trips[route]))
+
+    def count_visits(self, visits: pd.DataFrame, tokens: pd.Series, links: dict | None) -> None:
+        """Count each observed call once, even across vehicles on the same departure."""
+        dates = ["service_date", "route_id"]
+        data = visits[[*KEY, "route_id", "stop_id", "trip_stop_sequence"]].copy()
+        data["token"] = tokens.loc[data.index]
+        counts = (
+            data.drop_duplicates([*dates, "token", "trip_stop_sequence"])
+            .groupby(dates, as_index=False)
+            .agg(events=("token", "size"), trips=("token", "nunique"))
+        )
+        for day, route, events, trips in counts.itertuples(index=False, name=None):
+            self.visit_input[day, route] += events
+            if links is None:
+                # Visits alone cannot verify trip assignments. Compare input volumes.
+                self.visit_counts[day, route, "timepoint_calls"] += events
+                self.visit_counts[day, route, "trips_with_visits"] += trips
+        if links is None:
+            return
+
+        stamps = pd.to_datetime(visits.schedule_departure_time, errors="coerce")
+        data["clock"] = service_seconds(stamps - pd.to_datetime(data.service_date))
+        # Keep only one day's worth of distinct scheduled calls in memory.
+        fields = ["route_id", "trip_id_performed", "stop_id", "trip_stop_sequence", "clock"]
+        for day, group in data.groupby("service_date", sort=False):
+            seen = set()
+            for route, performed, stop, order, clock in group[fields].itertuples(
+                index=False, name=None
+            ):
+                link = links.get((day, route, performed))
+                if not link:
+                    continue
+                trip, points, ordinary = link
+                seq = match_timepoint(points, ordinary, stop, order, clock) if points else None
+                if points and seq is None:
+                    continue
+                slot = (trip, seq)
+                if slot not in seen:
+                    seen.add(slot)
+                    basis = "timepoint_calls" if points else "trips_with_visits"
+                    self.visit_counts[day, route, basis] += 1
 
     def record_day(
         self, day: str, signup: str, active: pd.DataFrame, observed: pd.DataFrame, mapped: set[str]
@@ -1410,6 +1506,7 @@ def reconcile(
     schedules: Iterator[tuple[str, str, pd.DataFrame]],
     dest: Path,
     summary: Audit,
+    links: dict | None = None,
 ) -> pd.DataFrame:
     """Match only an active service with consistent identifiers and exact scheduled times."""
     out = tr.reset_index(drop=True).copy()
@@ -1438,6 +1535,8 @@ def reconcile(
     dates = audit.groupby("service_date").indices
     for day, signup, active in schedules:
         signups[day] = signup
+        if links is not None:
+            summary.plan_visits(day, signup, active)
         daily = audit.iloc[dates.get(day, [])]
         mapped: set[str] = set()
         # Missing dates still count against coverage but need no per-trip lookup.
@@ -1505,6 +1604,13 @@ def reconcile(
                             )
                 if chosen:
                     mapped.add(str(chosen))
+                    if links is not None:
+                        slot = details[chosen]
+                        links[day, route, item.trip_id_performed] = (
+                            chosen,
+                            slot.points,
+                            slot.ordinary_stops,
+                        )
                 # Resolve attributes here. A trip ID can be reused by another signup.
                 match = details.get(proposed) if proposed else None
                 decisions[item.Index] = (
@@ -2082,11 +2188,12 @@ def convert_batch(
     tables: dict[str, pd.DataFrame] = {}
     tr = pd.DataFrame(columns=TIDES_COLS)
     sv = pd.DataFrame(columns=VISIT_TIDES_COLS)
+    links: dict | None = {} if args.trips_performed and args.gtfs and args.stop_visits else None
     if args.trips_performed:
         if "runtime" in raw:
             tr = convert_to_tides(raw["runtime"]).drop_duplicates().reset_index(drop=True)
         if args.gtfs:
-            tr = reconcile(tr, schedules, dest, summary)
+            tr = reconcile(tr, schedules, dest, summary, links)
             tr["trip_id_scheduled"] = tr.trip_id_scheduled.replace("", pd.NA)
         else:
             # CLEVER TripID contributes to the performed key but is not a verified GTFS ID.
@@ -2100,14 +2207,19 @@ def convert_batch(
         sv = visit_convert_to_tides(source, include_sources=planning)
         visit_columns = list(sv.columns)
         sv["route_id"] = source.loc[sv.index, "Route"]
+        tokens = split_trip_token(source.loc[sv.index, "Trip"])
         invalid = (
             sv[KEY + ["trip_stop_sequence"]].isna().any(axis=1)
             | sv.stop_id.fillna("").eq("")
-            | split_trip_token(source.loc[sv.index, "Trip"]).fillna("").eq("")
+            | tokens.fillna("").eq("")
         )
         if invalid.any():
             logger.warning("Excluded %d visits with missing keys.", invalid.sum())
             sv = sv.loc[~invalid].copy()
+        actual = sv.actual_arrival_time.notna() | sv.actual_departure_time.notna()
+        summary.actual_visit_dates.update(sv.loc[actual, "service_date"].unique())
+        if args.gtfs and actual.any():
+            summary.count_visits(sv.loc[actual], tokens, links)
         if args.trips_performed:
             checked = sv.merge(
                 tr[MATCH], on=MATCH, how="left", validate="many_to_one", indicator=True
@@ -2129,7 +2241,8 @@ def convert_batch(
     if not args.trips_performed and args.gtfs:
         # Visit clocks alone cannot identify scheduled departures.
         pairs = set(zip(sv.service_date, sv.route_id)) if not sv.empty else set()
-        for day, _, plan in schedules:
+        for day, signup, plan in schedules:
+            summary.plan_visits(day, signup, plan)
             routes = set(plan.route_id)
             summary.scheduled_routes.update(routes)
             for route in routes:
@@ -2233,8 +2346,10 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
                 last,
             )
         days = set(pd.date_range(first, last).strftime("%Y-%m-%d"))
-        for kind, seen in sorted(reports.dates.items()):
-            missing = days - seen
+        for kind, enabled in (("runtime", args.trips_performed), ("visits", args.stop_visits)):
+            if not enabled:
+                continue
+            missing = days - reports.dates.get(kind, set())
             if missing:
                 logger.warning(
                     "CLEVER input gaps for %s before schedule checks. No retained rows on "
@@ -2260,6 +2375,14 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
                 del frame
             del tables
 
+    untimed = reports.dates.get("visits", set()) - summary.actual_visit_dates
+    if untimed:
+        logger.warning(
+            "CLEVER visits with no usable actual arrivals or departures on: %s",
+            date_ranges(untimed),
+        )
+    if summary.visit_plan:
+        visit_reports(summary, args, dest)
     if args.trips_performed:
         if not summary.routes:
             raise ValueError("No usable runtime trips. Check dated start times and TripID.")
@@ -2283,7 +2406,11 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
         detail += ". GTFS route-days " + ", ".join(
             f"{flag} {n:,}" for flag, n in sorted(summary.flags.items())
         )
-    elif not args.gtfs:
+    if summary.visit_flags:
+        detail += ". GTFS timepoint route-days " + ", ".join(
+            f"{flag} {n:,}" for flag, n in sorted(summary.visit_flags.items())
+        )
+    if not args.gtfs:
         detail += ". GTFS checks skipped"
     return detail, empty
 
@@ -2306,6 +2433,102 @@ def coverage(tr: pd.DataFrame, sv: pd.DataFrame, dest: Path) -> pd.DataFrame:
     )
 
 
+def flag_coverage(rows: pd.DataFrame, hits: pd.Series, threshold: float) -> None:
+    """Apply the threshold before rounding. Only scheduled service can be missing."""
+    scheduled = rows.scheduled
+    rows["coverage_pct"] = (100 * hits / scheduled.where(scheduled > 0)).round(2)
+    rows["schedule_flag"] = "OK"
+    rows.loc[100 * hits < threshold * scheduled, "schedule_flag"] = "LOW_COVERAGE"
+    rows.loc[hits == 0, "schedule_flag"] = "NO_RECORDS"
+    rows.loc[scheduled == 0, "schedule_flag"] = "NOT_SCHEDULED"
+
+
+def coverage_warnings(
+    rows: pd.DataFrame, field: str, report: str, args: argparse.Namespace, dest: Path
+) -> None:
+    """Flag both aggregate days and individual routes without mixing trips and calls."""
+    flag_coverage(rows, rows[field], args.min_coverage)
+    by_date = rows.groupby(["service_date", "basis"], as_index=False)[["scheduled", field]].sum()
+    by_date = by_date.rename(columns={field: "observed"})
+    by_date.insert(1, "report", report)
+    by_date["comparison"] = "linked" if args.trips_performed else "volume"
+    flag_coverage(by_date, by_date.observed, args.min_coverage)
+    append_csv(by_date, dest / "daily_coverage.csv")
+
+    labels = {
+        "scheduled_trips": "matched trips",
+        "timepoint_calls": "linked timepoint calls" if args.trips_performed else "timepoint events",
+        "trips_with_visits": "trips with linked visits"
+        if args.trips_performed
+        else "trips with visits",
+    }
+    filename = "schedule_by_date.csv" if report == "runtime" else "timepoints_by_date.csv"
+    for basis, days in by_date.groupby("basis"):
+        label = labels[str(basis)]
+        missing = set(days.loc[days.schedule_flag.eq("NO_RECORDS"), "service_date"])
+        low = set(days.loc[days.schedule_flag.eq("LOW_COVERAGE"), "service_date"])
+        if missing:
+            logger.warning(
+                "%s: No %s on %d GTFS service dates across all selected routes: %s",
+                report,
+                label,
+                len(missing),
+                date_ranges(missing),
+            )
+        if low:
+            logger.warning(
+                "%s: Low coverage for %s (below %g%%) on %d GTFS service dates: %s",
+                report,
+                label,
+                args.min_coverage,
+                len(low),
+                date_ranges(low),
+            )
+    for flag, description in [
+        ("NO_RECORDS", "0% coverage"),
+        ("LOW_COVERAGE", f"positive coverage below {args.min_coverage:g}%"),
+    ]:
+        gaps = rows.loc[rows.schedule_flag.eq(flag)]
+        if gaps.empty:
+            continue
+        examples = gaps.head(5) if args.diagnostics else gaps
+        logger.warning(
+            "%s: %d scheduled route-days with %s. %s%s",
+            report,
+            len(gaps),
+            description,
+            ", ".join(
+                f"{r.service_date} route {r.route_id} ({getattr(r, field)}/{r.scheduled})"
+                for r in examples.itertuples()
+            ),
+            f". See {filename}." if args.diagnostics else "",
+        )
+
+
+def visit_reports(summary: Audit, args: argparse.Namespace, dest: Path) -> None:
+    """Report observed stops separately from runtime matches, including missing dates."""
+    rows = pd.DataFrame(
+        summary.visit_plan, columns=["service_date", "route_id", "signup", "basis", "scheduled"]
+    )
+    rows["input_events"] = [
+        summary.visit_input[r.service_date, r.route_id] for r in rows.itertuples()
+    ]
+    rows["observed"] = [
+        summary.visit_counts[r.service_date, r.route_id, r.basis] for r in rows.itertuples()
+    ]
+    rows["comparison"] = "linked" if args.trips_performed else "volume"
+    if not args.trips_performed:
+        logger.info("Visits alone compare event volumes without verifying individual GTFS trips.")
+    if rows.basis.eq("trips_with_visits").any():
+        logger.info(
+            "For routes without explicit GTFS timepoints, comparing trips with at least "
+            "one actual visit to scheduled trips."
+        )
+    coverage_warnings(rows, "observed", "visits", args, dest)
+    summary.visit_flags.update(rows.schedule_flag)
+    rows.to_csv(dest / "timepoints_by_date.csv", index=False)
+
+
 def schedule_reports(summary: Audit, args: argparse.Namespace, dest: Path) -> None:
     """Report all scheduled route-days, with compact warnings even on sparse exports."""
     daily = pd.DataFrame(
@@ -2320,41 +2543,10 @@ def schedule_reports(summary: Audit, args: argparse.Namespace, dest: Path) -> No
             "signup",
         ],
     )
-    scheduled = daily.scheduled
-    hits = daily.distinct_matched_slots
-    daily["coverage_pct"] = (100 * hits / scheduled.where(scheduled > 0)).round(2)
-    daily["schedule_flag"] = "OK"
-    daily.loc[100 * hits < args.min_coverage * scheduled, "schedule_flag"] = "LOW_COVERAGE"
-    daily.loc[hits == 0, "schedule_flag"] = "NO_RECORDS"
-    daily.loc[scheduled == 0, "schedule_flag"] = "NOT_SCHEDULED"
+    daily["basis"] = "scheduled_trips"
+    coverage_warnings(daily, "distinct_matched_slots", "runtime", args, dest)
     summary.flags.update(daily.schedule_flag)
-    daily.to_csv(dest / "schedule_by_date.csv", index=False)
-    by_date = daily.groupby("service_date")[["scheduled", "distinct_matched_slots"]].sum()
-    missing = set(by_date.index[(by_date.scheduled > 0) & (by_date.distinct_matched_slots == 0)])
-    if missing:
-        logger.warning(
-            "No matched trips on %d GTFS service dates across all selected routes: %s",
-            len(missing),
-            date_ranges(missing),
-        )
-    for flag, description in [
-        ("NO_RECORDS", "0% coverage"),
-        ("LOW_COVERAGE", f"positive coverage below {args.min_coverage:g}%"),
-    ]:
-        gaps = daily.loc[daily.schedule_flag.eq(flag)]
-        if gaps.empty:
-            continue
-        examples = gaps.head(5) if args.diagnostics else gaps
-        logger.warning(
-            "%d scheduled route-days with %s. %s%s",
-            len(gaps),
-            description,
-            ", ".join(
-                f"{r.service_date} route {r.route_id} ({r.distinct_matched_slots}/{r.scheduled})"
-                for r in examples.itertuples()
-            ),
-            ". See schedule_by_date.csv." if args.diagnostics else "",
-        )
+    daily.drop(columns="basis").to_csv(dest / "schedule_by_date.csv", index=False)
 
     # One entry per date and service_id. Count shared dates once after manual grouping.
     services = pd.DataFrame(
@@ -2401,7 +2593,7 @@ def finish_coverage(summary: Audit, args: argparse.Namespace, dest: Path) -> Non
         if not row.revenue_records:
             logging.warning("No runtime trips for route %s.", route)
         elif route in summary.visit_routes and row.trips_with_timepoints < row.revenue_records:
-            logging.warning(
+            logging.info(
                 "%s: %d of %d runtime trips have matched timepoints.",
                 route,
                 row.trips_with_timepoints,
@@ -2571,7 +2763,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--min-coverage",
         type=float,
         default=MIN_COVERAGE_PCT,
-        help="Flag route-days below this percent of scheduled trips. Zero coverage always warns",
+        help="Flag days and route-days below this percent of GTFS trips or timepoints",
     )
     parser.add_argument(
         "--service-group",

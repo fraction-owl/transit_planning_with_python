@@ -518,8 +518,8 @@ GTFS is optional. With `GTFS_PATH = None` and no `--gtfs`, the converter warns
 once, leaves scheduled trip IDs blank and skips schedule reports. It still logs
 input gaps and duplicate removals. It never searches for a nearby feed. Use
 `--no-gtfs` to ignore a configured path. A supplied path must be readable.
-With only stop events, GTFS can check active routes by date but cannot assign a
-trip from runtime bounds.
+With only stop events, GTFS can check daily volumes by route. Verifying
+individual scheduled trips requires runtime records.
 
 ```shell
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output visits --no-trips-performed
@@ -596,20 +596,41 @@ Supply `--gtfs`, `--start` and `--end` to audit the full period, including the
 first and last days of a sparse sample. Otherwise the date range runs from the
 first retained service date through the last. The GTFS calendar and exceptions
 determine which trips count. Restrict the comparison with `--routes` if you only
-exported selected routes. These comparisons require runtime records.
+exported selected routes.
 
-Before matching, the log lists calendar dates with no retained CLEVER rows
-separately for runtime and visit inputs. These ranges can include days without
-scheduled service. After matching, a separate warning lists all GTFS service
-dates with zero matched trips across the selected routes. Check individual
-routes even on dates with some matches.
+For each enabled report, the log lists all calendar dates with no retained
+CLEVER rows, including gaps between months. Both reports use the same inclusive
+window. Inferred dates span the earliest and latest retained dates in either
+report. The log also flags days with visit rows but no usable actual times.
+These checks can include days without scheduled service. Without GTFS, the
+converter checks for missing days only and computes no coverage percentages.
+Disable an intentionally omitted report with `--no-stop-visits` or
+`--no-trips-performed`.
 
+- `daily_coverage.csv` gives the scheduled and observed totals for each service
+  date, report and measurement basis. The log lists dates with zero coverage
+  separately from dates with positive coverage below `MIN_COVERAGE_PCT`
+  (default 80). Exactly 80% passes at the default. Setting the threshold to
+  zero keeps the missing-day warnings. The same rules apply to each route.
+- `timepoints_by_date.csv` checks stop events by route and date. For paired
+  reports, `observed` counts distinct GTFS calls marked `timepoint=1` with
+  an actual arrival or departure on a matched trip. A unique stop ID identifies
+  a call. For repeated stops the converter checks sequence and scheduled time.
+  A vendor stop ID can match a unique scheduled time. Two vehicles reporting
+  the same call count once. `input_events` counts distinct CLEVER observations
+  before linking to runtime records, so you can distinguish missing inputs from
+  failed links.
+  - If a route has no explicit GTFS timepoints that day, `trips_with_visits`
+    compares trips with at least one actual observation to scheduled trips.
+    Daily totals keep trips and timepoint calls separate.
+  - For visits alone, `comparison=volume` compares distinct observed CLEVER
+    events or trip tokens with the corresponding scheduled count. This ratio
+    can exceed 100% and cannot prove individual calls matched.
 - `schedule_by_date.csv` divides distinct matched GTFS trips by scheduled trips
   for each route and service date. Two vehicles reporting the same departure
   count once. `NO_RECORDS` means zero matches. Check `runtime_records` for trips
-  that failed to match. Positive coverage strictly below `--min-coverage`
-  (`MIN_COVERAGE_PCT`, default 80) gets `LOW_COVERAGE`. Zero always warns, even
-  with the threshold set to 0. A route with records but no scheduled service
+  that failed to match. Positive coverage below `--min-coverage` gets
+  `LOW_COVERAGE`. A route with records but no scheduled service
   gets `NOT_SCHEDULED` and a blank percentage. The console summarizes each warning
   with up to five examples when diagnostics are saved. Low coverage alone does
   not suppress output or prove a cancellation. The separate TIDES QA tool retains
@@ -666,7 +687,7 @@ Use the CLEVER token in `tsde_trip_id` only when that identifier relationship is
 Review the following files in the run's `clever` directory before interpreting OTP.
 
 - `trip_match_summary.csv` and `trip_match_audit.csv` show which assignments succeeded or conflicted. Unresolved scheduled IDs stay blank. For a unique candidate, compare the proposed GTFS trip and block with the reported block. The start and end differences are CLEVER minus GTFS in whole seconds. Exact time comparisons avoid floating-point rounding without allowing real discrepancies.
-- `schedule_by_date.csv` and `coverage_by_service.csv` show [scheduled service coverage](#check-clever-coverage-against-scheduled-service).
+- `daily_coverage.csv` summarizes [scheduled service coverage](#check-clever-coverage-against-scheduled-service). See `schedule_by_date.csv` for trips, `timepoints_by_date.csv` for visits and `coverage_by_service.csv` for service groups.
 - `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. When GTFS is supplied, conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
 - `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.
 

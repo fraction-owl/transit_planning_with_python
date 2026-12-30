@@ -541,6 +541,14 @@ def test_sparse_months_default_parquet(
     assert not list(dest.glob("trips_performed*.csv"))
     assert pd.read_parquet(dest / "stop_visits_2026-02.parquet").stop_id.tolist() == ["005"]
     assert "6 scheduled route-days with 0% coverage" in caplog.text
+    assert "runtime: Low coverage for matched trips" in caplog.text
+    assert "visits: Low coverage for trips with linked visits" in caplog.text
+    points = pd.read_csv(dest / "timepoints_by_date.csv")
+    assert points.basis.eq("trips_with_visits").all()
+    assert points.observed.sum() == 2
+    totals = pd.read_csv(dest / "daily_coverage.csv")
+    for report in ("runtime", "visits"):
+        assert totals.loc[totals.report.eq(report), "coverage_pct"].tolist() == [50, 0, 50, 0]
     daily = pd.read_csv(dest / "schedule_by_date.csv")
     assert daily.schedule_flag.value_counts().to_dict() == {"NO_RECORDS": 6, "OK": 2}
     assert daily.loc[daily.route_id == "A-1", "coverage_pct"].eq(0).all()
@@ -589,6 +597,7 @@ def test_schedule_threshold_and_service_groups(
         "2026-01-07",
         "--min-coverage",
         str(threshold),
+        "--no-stop-visits",
         "--service-group",
         "01=Weekday",
         "--service-group",
@@ -602,6 +611,8 @@ def test_schedule_threshold_and_service_groups(
     assert daily.schedule_flag.tolist() == [flag, "NO_RECORDS"]
     assert "2026-01-07 route B" in caplog.text
     assert ("positive coverage below" in caplog.text) == (flag == "LOW_COVERAGE")
+    assert "CLEVER input gaps for visits" not in caplog.text
+    assert not (dest / "timepoints_by_date.csv").exists()
     summary = pd.read_csv(dest / "coverage_by_service.csv")
     assert summary.service_group.tolist() == ["Weekday"]
     assert summary.service_ids.tolist() == ["01 | W"]
@@ -814,3 +825,122 @@ def test_one_item_feed_list_keeps_signup_manifest(tmp_path: Path, feed: Path) ->
     assert conversion.gtfs_input([feed]) == feed
     with pytest.raises(ValueError, match="by itself"):
         conversion.gtfs_input([manifest, feed])
+
+
+@pytest.fixture
+def partial_timepoints(tmp_path: Path, feed: Path) -> Path:
+    """Five scheduled calls a day, two vehicles sharing one trip on the first day."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (feed / "calendar_dates.txt").write_text(
+        "service_id,date,exception_type\n" + "".join(f"W,2026010{d},1\n" for d in range(5, 10))
+    )
+    clocks = ["09:10", "09:12", "09:14", "09:16", "09:20"]
+    (feed / "stop_times.txt").write_text(
+        "trip_id,stop_sequence,stop_id,arrival_time,departure_time,timepoint\n"
+        "001,1,A,24:10:00,24:10:00,1\n001,2,Z,24:20:00,24:20:00,1\n"
+        + "".join(
+            f"002,{i * 2},S{i},{clock}:00,{clock}:00,1\n" for i, clock in enumerate(clocks, 1)
+        )
+    )
+    base = runtime().iloc[[1]]
+    pd.concat(
+        [base, base.assign(Vehicle="03")]
+        + [base.replace("1/5/2026", f"1/{day}/2026", regex=True) for day in (6, 7)]
+    ).to_csv(raw / "runtime.csv", index=False)
+    rows = [
+        "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,Scheduled Passing Time"
+    ]
+    for day, vehicle, count in [(5, "02", 3), (5, "03", 3), (6, "02", 4), (9, "02", 5)]:
+        for i, clock in enumerate(clocks, 1):
+            date = f"1/{day}/2026"
+            stamp = f"{date} {clock}"
+            # A vendor ID requires unique scheduled time. Blank actuals cannot count.
+            stop = "vendor" if i == 2 else f"S{i}"
+            rows.append(f"{date},200,B,{vehicle},{i},{stop},{stamp if i <= count else ''},{stamp}")
+    (raw / "visits.csv").write_text("\n".join([*rows, rows[-1]]) + "\n")
+    return raw
+
+
+@pytest.mark.parametrize("threshold", [80, 0])
+def test_daily_timepoints_separate_from_runtime(
+    tmp_path: Path,
+    feed: Path,
+    partial_timepoints: Path,
+    caplog: pytest.LogCaptureFixture,
+    threshold: int,
+) -> None:
+    out = tmp_path / "out"
+    args = [*CSV, "--folder", str(partial_timepoints), "--output", str(out)]
+    args += ["--gtfs", str(feed), "--routes", "B", "--min-coverage", str(threshold)]
+    assert conversion.main(args) == 0
+    assert "Inferred 2026-01-05 through 2026-01-09" in caplog.text
+    daily = pd.read_csv(out / "daily_coverage.csv")
+    trips = daily[daily.report.eq("runtime")]
+    events = daily[daily.report.eq("visits")]
+    assert trips.coverage_pct.tolist() == [100, 100, 100, 0, 0]
+    assert events.coverage_pct.tolist() == [60, 80, 0, 0, 0]
+    assert events.scheduled.tolist() == [5] * 5
+    assert events.schedule_flag.tolist() == [
+        "LOW_COVERAGE" if threshold else "OK",
+        "OK",
+        *["NO_RECORDS"] * 3,
+    ]
+    assert ("visits: Low coverage for linked timepoint calls" in caplog.text) == bool(threshold)
+    assert "visits: No linked timepoint calls on 3 GTFS service dates" in caplog.text
+    assert "2026-01-07 through 2026-01-09" in caplog.text
+    visits = pd.read_csv(out / "timepoints_by_date.csv")
+    assert visits.input_events.tolist() == [3, 4, 0, 0, 5]
+    assert visits.observed.tolist() == [3, 4, 0, 0, 0]
+    assert visits.comparison.eq("linked").all()
+
+
+def test_visits_only_daily_volumes(
+    tmp_path: Path, feed: Path, partial_timepoints: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    out = tmp_path / "out"
+    args = [*CSV, "--folder", str(partial_timepoints), "--output", str(out)]
+    args += ["--gtfs", str(feed), "--routes", "B", "--no-trips-performed"]
+    assert conversion.main(args) == 0
+    visits = pd.read_csv(out / "timepoints_by_date.csv")
+    assert visits.comparison.eq("volume").all()
+    assert visits.coverage_pct.tolist() == [60, 80, 0, 0, 100]
+    assert "visits: Low coverage" in caplog.text
+    assert "CLEVER input gaps for runtime" not in caplog.text
+    assert not (out / "schedule_by_date.csv").exists()
+
+
+def test_timepoint_clock_does_not_credit_known_ordinary_stop(
+    tmp_path: Path, feed: Path, partial_timepoints: Path
+) -> None:
+    with (feed / "stop_times.txt").open("a") as f:
+        f.write("002,3,ordinary,09:12:00,09:12:00,0\n")
+    visits = partial_timepoints / "visits.csv"
+    visits.write_text(visits.read_text().replace(",vendor,", ",ordinary,"))
+    out = tmp_path / "out"
+    args = [*CSV, "--folder", str(partial_timepoints), "--output", str(out)]
+    assert conversion.main([*args, "--gtfs", str(feed), "--routes", "B"]) == 0
+    daily = pd.read_csv(out / "timepoints_by_date.csv")
+    assert daily.observed.tolist() == [2, 3, 0, 0, 0]
+    assert daily.scheduled.tolist() == [5] * 5
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_no_feed_warns_only_for_missing_input_dates(
+    tmp_path: Path, partial_timepoints: Path, caplog: pytest.LogCaptureFixture, explicit: bool
+) -> None:
+    out = tmp_path / "out"
+    args = [*CSV, "--folder", str(partial_timepoints), "--output", str(out)]
+    if explicit:
+        args += ["--start", "2026-01-04", "--end", "2026-01-10"]
+    assert conversion.main(args) == 0
+    warnings = [r.getMessage() for r in caplog.records if "CLEVER input gaps" in r.getMessage()]
+    assert len(warnings) == 2
+    assert "runtime" in warnings[0] and "2026-01-08 through" in warnings[0]
+    assert "visits" in warnings[1] and "2026-01-07 through 2026-01-08" in warnings[1]
+    for message in warnings:
+        assert ("2026-01-04" in message) == explicit
+        assert ("2026-01-10" in message) == explicit
+    assert "Low coverage" not in caplog.text and "0% coverage" not in caplog.text
+    assert not (out / "daily_coverage.csv").exists()
+    assert not (out / "timepoints_by_date.csv").exists()
