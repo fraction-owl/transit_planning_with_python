@@ -50,6 +50,9 @@ def test_matching_across_signups(tmp_path: Path, split_folders: bool) -> None:
         converter.main(
             [
                 *(["--split-folders"] if split_folders else []),
+                "--csv",
+                "--no-parquet",
+                "--no-by-month",
                 "--folder",
                 str(raw),
                 "--gtfs",

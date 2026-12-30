@@ -1,1 +1,2 @@
 # One route per line, read as set by route_key in agency_settings.txt.
+# Use a trailing * for a prefix, e.g. 9999*. Also filters raw CLEVER exports.

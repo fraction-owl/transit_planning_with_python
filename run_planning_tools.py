@@ -469,6 +469,9 @@ def templates(folder: Path, sample: bool = False) -> None:
         files[name] += OPTIONAL_PROFILE_GUIDE.get(name, "")
     for name in LISTS:
         files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
+    files["non_revenue_routes"] += (
+        "# Use a trailing * for a prefix, e.g. 9999*. Also filters raw CLEVER exports.\n"
+    )
     files[OPERATING] = (
         "# Subset of non_revenue_routes.txt for hours and pre-service PVR.\n"
         "# List only isolated internal operating blocks, one route per line.\n"
@@ -759,10 +762,26 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
     return problems
 
 
-def route_matches(entry: str, routes: dict[str, str], key: str) -> set[str]:
+def route_entries(path: Path) -> list[str]:
+    """Read route lists, accepting a prefix only on the non-revenue list."""
+    entries = [line.partition("#")[0].strip() for line in lines(path)]
+    if path.stem == "non_revenue_routes":
+        for entry in entries:
+            if entry == "*" or "*" in entry[:-1]:
+                raise ValueError(f"Use an exact route or a prefix with one trailing *: {entry!r}")
+    return entries
+
+
+def route_matches(
+    entry: str, routes: dict[str, str], key: str, *, prefix: bool = False
+) -> set[str]:
     """Return the route_ids a route-list entry names under the route_key setting."""
-    by_id = {entry} & routes.keys()
-    by_name = {r for r, s in routes.items() if s == entry}
+    if prefix:
+        by_id = {r for r in routes if r.startswith(entry[:-1])}
+        by_name = {r for r, s in routes.items() if s.startswith(entry[:-1])}
+    else:
+        by_id = {entry} & routes.keys()
+        by_name = {r for r, s in routes.items() if s == entry}
     if key == "route_id":
         return by_id
     if key == "route_short_name":
@@ -878,15 +897,21 @@ class Feed:
     frequencies: bool = False
 
 
+def feed_routes(path: Path) -> dict[str, str]:
+    """Read just the route IDs and short names for route-list resolution."""
+    routes = {}
+    for row in rows(path, "routes.txt", "route_id"):
+        rid = row["route_id"]
+        if not rid or rid in routes:
+            raise ValueError(f"Missing or duplicate route_id {rid!r}")
+        routes[rid] = row.get("route_short_name", "")
+    return routes
+
+
 def inspect_feed(path: Path, key: str) -> Feed:
     """Check core GTFS tables, service range, blocks and the chosen stop key."""
     files = names(path)
-    feed = Feed()
-    for row in rows(path, "routes.txt", "route_id"):
-        rid = row["route_id"]
-        if not rid or rid in feed.routes:
-            raise ValueError(f"Missing or duplicate route_id {rid!r}")
-        feed.routes[rid] = row.get("route_short_name", "")
+    feed = Feed(routes=feed_routes(path))
     blanks = 0
     for row in rows(path, "trips.txt", "route_id service_id trip_id"):
         tid = row["trip_id"]
@@ -1424,12 +1449,13 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
         problems = []
         resolved = set()
         try:
-            entries = [line.split("#", 1)[0].strip() for line in lines(path)]
+            entries = route_entries(path)
         except ERRORS as exc:
             entries = []
             problems.append(f"{name}.txt: {exc}")
         for entry in entries:
-            matches = route_matches(entry, feed.routes, key)
+            prefix = name == "non_revenue_routes" and entry.endswith("*")
+            matches = route_matches(entry, feed.routes, key, prefix=prefix)
             if not matches:
                 status = "no match"
                 if name == "express_routes" and "max_load" in needed:
@@ -1440,7 +1466,7 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
                 if name == OPERATING:
                     problems.append(f"{name}.txt: unknown operating route {entry!r}.")
                 feed.notes.append(f"{name}: no {ROUTE_KEYS[key]} matches {entry}")
-            elif key == "auto" and len(matches) > 1:
+            elif key == "auto" and len(matches) > 1 and not prefix:
                 status = "ambiguous"
                 problems.append(
                     f"{name}.txt: {entry!r} matches routes {sorted(matches)}. "
@@ -2177,6 +2203,24 @@ def save_summary(path: Path, reports: list[Report]) -> None:
     temp.replace(path)
 
 
+def clever_exclusions(cfg: dict[str, str], folder: Path) -> list[str]:
+    """Resolve short names before conversion, retaining CLEVER-only route IDs."""
+    path = folder / "non_revenue_routes.txt"
+    entries = route_entries(path) if path.exists() else []
+    key = cfg["route_key"]
+    if not entries or key == "route_id":
+        return entries
+    routes = feed_routes(Path(cfg["gtfs"]))
+    rules = set(entries) if key == "auto" else set()
+    for entry in entries:
+        prefix = entry.endswith("*")
+        matches = route_matches(entry, routes, key, prefix=prefix)
+        if key == "auto" and len(matches) > 1 and not prefix:
+            raise ValueError(f"{entry!r} matches routes {sorted(matches)}. Set route_key.")
+        rules.update(matches)
+    return sorted(rules)
+
+
 def prepare_clever(
     root: Path,
     source: Path,
@@ -2203,6 +2247,8 @@ def prepare_clever(
         "--end",
         cfg["period_end"],
         "--no-by-month",
+        "--csv",
+        "--no-parquet",
     ]
     if cfg["clever_routes"]:
         cmd.extend(["--routes", *split(cfg["clever_routes"])])
@@ -2219,7 +2265,15 @@ def prepare_clever(
         report.status = "BLOCKED"
         report.detail = setting_problems(cfg)["period"]
     else:
-        execute(report, cmd, destination, cfg)
+        try:
+            rules = clever_exclusions(cfg, run / "settings")
+        except ERRORS as exc:
+            report.status = "BLOCKED"
+            report.detail = f"non_revenue_routes.txt: {exc}"
+        else:
+            if rules:
+                cmd.extend(["--non-revenue-routes", *rules])
+            execute(report, cmd, destination, cfg)
         receipt = destination / "conversion.json"
         if receipt.is_file():
             try:

@@ -554,21 +554,21 @@ def rejected_visits(
 def match_point(slot: Slot, observation: Point, check_stop_ids: bool) -> Point | None:
     """Resolve one actual visit without relying on its actual time or position in the file."""
     stop = observation.stop_id
-    if check_stop_ids or (stop and stop in slot.stops):
-        candidates = [p for p in slot.points if stop and p.stop_id == stop]
-        if len(candidates) == 1:
-            return candidates[0]
-        # A loop can visit the same stop twice. Prefer its scheduled sequence.
-        by_order = [p for p in candidates if p.seq == observation.seq]
-        if len(by_order) == 1:
-            return by_order[0]
-    else:
-        # A vendor timepoint order may differ from the full GTFS stop sequence.
-        candidates = list(slot.points)
-    if observation.clock is None:
+    candidates = [p for p in slot.points if stop and p.stop_id == stop]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates and (check_stop_ids or stop in slot.stops):
         return None
-    by_time = [p for p in candidates if p.clock == observation.clock]
-    return by_time[0] if len(by_time) == 1 else None
+    # On a loop a vendor timepoint order can equal another call's GTFS
+    # sequence. Prefer the scheduled clock, as in clever_to_tides.
+    if observation.clock is not None:
+        timed = [p for p in (candidates or slot.points) if p.clock == observation.clock]
+        if len(timed) == 1:
+            return timed[0]
+        if candidates and timed:
+            candidates = timed
+    by_order = [p for p in candidates if p.seq == observation.seq]
+    return by_order[0] if len(by_order) == 1 else None
 
 
 def observed_points(
