@@ -1,4 +1,4 @@
-"""Tests for otp_runtime_from_tides: OTP, trip and segment running time at every grain."""
+"""Tests for otp_runtime: OTP, trip and segment running time at every grain."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import scripts.operations_tools.otp_runtime_from_tides as target
+import scripts.operations_tools.otp_runtime as target
 
 STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
 TRIPS_PERFORMED = Path("tests/fixtures/tides/trips_performed.csv")

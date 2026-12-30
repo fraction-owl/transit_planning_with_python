@@ -301,7 +301,7 @@ JOBS = {
     ),
     "otp": Job(
         "operations",
-        "operations_tools/otp_runtime_from_tides",
+        "operations_tools/otp_runtime",
         "pandas matplotlib",
         "tides times holidays exclusions period otp_target tides_routes",
     ),

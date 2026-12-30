@@ -202,3 +202,66 @@ def test_tides_window_and_fallback(tmp_path: Path) -> None:
     )
     assert code == 0
     assert out["% On Time"].tolist() == [50.0]
+
+
+@pytest.mark.parametrize(("late", "on_time"), [(5, 2), (6, 3)])
+def test_equivalent_tides_events_match_otp_runtime(
+    monkeypatch: pytest.MonkeyPatch, late: int, on_time: int
+) -> None:
+    """Both paths include terminals. Keep repeated stops distinct from a short turn."""
+    from scripts.operations_tools import otp_runtime
+
+    monkeypatch.setattr(otp_by_timepoint_from_avl, "OTP_LATE_MIN", late)
+    visits = []
+    for trip, pattern, seq, stop, minute in [
+        ("a", "loop", 1, "A", -1),
+        ("a", "loop", 2, "B", -2),
+        ("a", "loop", 10, "A", 6),
+        ("b", "short", 1, "A", 5),
+        ("b", "short", 2, "B", None),
+    ]:
+        actual = (
+            None
+            if minute is None
+            else (pd.Timestamp(ON_TIME) + pd.Timedelta(minutes=minute)).isoformat()
+        )
+        visits.append(
+            {
+                "service_date": "2026-03-02",
+                "trip_id_performed": trip,
+                "pattern_id": pattern,
+                "scheduled_stop_sequence": seq,
+                "trip_stop_sequence": seq,
+                "stop_id": stop,
+                "route_id": "R-1",
+                "direction_id": "0",
+                "timepoint": True,
+                "schedule_departure_time": None if seq == 10 else ON_TIME,
+                "actual_departure_time": None if seq == 10 else actual,
+                "schedule_arrival_time": ON_TIME if seq == 10 else None,
+                "actual_arrival_time": actual if seq == 10 else None,
+            }
+        )
+    joined = pd.DataFrame(visits)
+    old = otp_by_timepoint_from_avl.preprocess_tides_data(joined.copy())
+    scored, counts = otp_runtime.score_otp(
+        otp_runtime.add_parsed_timestamps(joined), -1, late, True
+    )
+    assert counts["candidates"] == 5
+    assert counts["missing_actual_time"] == 1
+    assert counts["scored"] == 4
+    assert (scored["otp_class"] == "on_time").sum() == on_time
+    assert old[["Sum # Early", "Sum # On Time", "Sum # Late"]].to_numpy().sum() == counts["scored"]
+    for col, name in [
+        ("Sum # Early", "early"),
+        ("Sum # On Time", "on_time"),
+        ("Sum # Late", "late"),
+    ]:
+        prior = old.set_index(["Variation", "Timepoint Order"])[col]
+        current = scored.set_index(["pattern_id", "scheduled_stop_sequence"])["otp_class"].eq(name)
+        pd.testing.assert_series_equal(
+            prior,
+            current.reindex(prior.index, fill_value=False).astype(int),
+            check_names=False,
+            check_dtype=False,
+        )

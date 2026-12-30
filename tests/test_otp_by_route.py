@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-import scripts.operations_tools.otp_runtime_from_tides as exporter
+import scripts.operations_tools.otp_runtime as exporter
 from scripts.operations_tools import otp_by_route as target
 
 STOP_VISITS = Path("tests/fixtures/tides/stop_visits.csv")
@@ -56,8 +56,8 @@ def test_load_otp_table_missing_column_raises(tmp_path: Path) -> None:
 
 
 def test_load_otp_table_missing_file_raises(tmp_path: Path) -> None:
-    """A missing table points the user at otp_runtime_from_tides."""
-    with pytest.raises(FileNotFoundError, match="otp_runtime_from_tides"):
+    """A missing table points the user at otp_runtime."""
+    with pytest.raises(FileNotFoundError, match="otp_runtime"):
         target.load_otp_table(tmp_path / "nope.csv")
 
 
@@ -128,8 +128,8 @@ def test_main_guards_the_placeholder_path() -> None:
     assert target.main([]) == 2
 
 
-def test_consumes_real_otp_runtime_from_tides_output(tmp_path: Path) -> None:
-    """Integration: roll up the route x month table otp_runtime_from_tides actually writes."""
+def test_consumes_real_otp_runtime_output(tmp_path: Path) -> None:
+    """Integration: roll up the route x month table otp_runtime actually writes."""
     periods = exporter.build_time_periods(
         exporter.specs_from_mapping(exporter.TIME_PERIODS), "defaults"
     )

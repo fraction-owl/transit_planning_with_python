@@ -8,7 +8,11 @@ Designed to support schedule tuning, the script suggests time-of-day bands using
 Fisher–Jenks segmentation and provides visual diagnostics for start time, runtime,
 and deviation patterns.
 
-Accepts TIDES trips_performed Parquet or CSVs of trip observations with key timestamp columns.
+Inputs
+------
+TIDES ``trips_performed`` CSV or Parquet files. Convert vendor trips with
+``convert_to_tides_trips_performed.py`` first. This report evaluates trip starts.
+For scheduled timepoint OTP and GTFS coverage use ``otp_runtime.py``.
 
 Outputs
 -------
@@ -37,13 +41,13 @@ Pro's Python window, or a Jupyter notebook.
 
 from __future__ import annotations
 
-import difflib
 import logging
-import re
 import warnings
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Final, Iterable, List, Sequence
+from urllib.parse import quote
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -94,7 +98,7 @@ EXCLUDE_DATES: Final[list[str]] = [
 SERVICE_DAY_FILTER: Final[str | None] = "WEEKDAY"  # "SATURDAY" | "SUNDAY" | None
 
 OTP_EARLY_MIN: Final[int] = -1
-OTP_LATE_MIN: Final[int] = 6
+OTP_LATE_MIN: Final[int] = 6  # Historical trip-start window. Use 5 to match otp_runtime.
 OTP_TARGET_PCT: Final[float] = 85.0
 
 TIME_COL_NAME: Final[str] = "trip_start_time"
@@ -108,15 +112,7 @@ TRIM_FRAC: Final[float] = 0.01  # drop shortest & longest 1 %
 OUTPUT_DIR: Path = OUTPUT_ROOT_DIR
 PLOTS_DIR: Path = OUTPUT_DIR / "plots"
 
-# Valid directions to enforce and normalize to (keep UPPERCASE strings)
-ALLOWED_DIRECTIONS: List[str] = [
-    "NORTHBOUND",
-    "SOUTHBOUND",
-    "EASTBOUND",
-    "WESTBOUND",
-    "LOOP",
-]
-
+REQUIRE_RUN_LOG: bool = True
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 
 # === END CONFIG ===
@@ -134,9 +130,67 @@ PlotFunc = Callable[[pd.DataFrame], None]
 # =============================================================================
 
 
-def _detect_sep(path: Path) -> str:
-    """Return delimiter based on extension (csv → comma, others → tab)."""
-    return "," if path.suffix.lower() == ".csv" else "\t"
+# Copied from utils/run_log.py
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def _record_output(path: Path) -> None:
+    """Record the source and settings beside each output, including notebook overrides."""
+    try:
+        source = Path(__file__).resolve()
+        config = extract_config_block(source)
+        log = path.with_name(f"{path.stem}_runlog.txt")
+        log.write_text(
+            f"Run: {datetime.now().astimezone().isoformat()}\nSource: {source}\n"
+            f"Input: {INPUT_ROOT_DIR}\nDates: {DATE_START.date()} through {DATE_END.date()}\n"
+            f"Trip start window: {OTP_EARLY_MIN} to {OTP_LATE_MIN} minutes\n"
+            f"# === BEGIN CONFIG ===\n{config}\n# === END CONFIG ===\n",
+            encoding="utf-8",
+        )
+    except (OSError, ValueError, NameError) as exc:
+        if REQUIRE_RUN_LOG:
+            raise OSError(f"Cannot write run log for {path}: {exc}") from exc
+        logging.warning("Cannot write run log for %s: %s", path, exc)
 
 
 def _ensure_plot_dirs() -> None:
@@ -165,85 +219,16 @@ def _safe_plot(plot_func: PlotFunc, df: pd.DataFrame) -> None:
         logging.warning("   ⚠  No rows after filters; skipping plots.")
 
 
-def normalize_direction_value(value: str, allowed: List[str]) -> str:
-    """Coerce a free-text direction to one of the allowed values.
-
-    Uses difflib to guess the closest allowed label. Always returns one of
-    ``allowed``. Emits a warning if the original does not exactly match.
-
-    Examples:
-        "NOTHTBOUND" -> "NORTHBOUND"
-        "west bound" -> "WESTBOUND"
-    """
-    val = (value or "").strip().upper()
-    if val in allowed:
-        return val
-    guess = difflib.get_close_matches(val, allowed, n=1, cutoff=0.6)
-    if guess:
-        fixed = guess[0]
-        warnings.warn(f"Direction normalized: {value!r} → {fixed!r}", RuntimeWarning, stacklevel=2)
-        return fixed
-    warnings.warn(
-        f"Unrecognized direction {value!r}; defaulting to 'LOOP'", RuntimeWarning, stacklevel=2
-    )
-    return "LOOP"
-
-
-def normalize_directions_column(df: pd.DataFrame, allowed: List[str]) -> pd.DataFrame:
-    """Normalize the 'Direction' column in place to the allowed list."""
-    df = df.copy()
-    df["Direction"] = (
-        df["Direction"].astype(str).map(lambda s: normalize_direction_value(s, allowed))
-    )
-    return df
-
-
-def normalize_legacy_directions(df: pd.DataFrame, allowed: List[str]) -> pd.DataFrame:
-    """Normalize 'Direction' on legacy rows only; TIDES rows keep their 0/1 IDs.
-
-    Rows are told apart by the ``_is_tides`` flag that :func:`load_trip_files`
-    sets per file, so a mixed CLEVER/TIDES batch normalizes just its CLEVER rows.
-    A frame without the flag is treated as all legacy.
-    """
-    if "_is_tides" in df.columns:
-        legacy = ~df["_is_tides"].astype(bool)
-    else:
-        legacy = pd.Series(True, index=df.index)
-    if not legacy.any():
-        return df
-    df = df.copy()
-    df.loc[legacy, "Direction"] = normalize_directions_column(df.loc[legacy], allowed)["Direction"]
-    return df
-
-
-# -----------------------------------------------------------------------------
-# ROUTE DISCOVERY HELPERS
-# -----------------------------------------------------------------------------
-
-_route_token_re = re.compile(r"([0-9]{1,4})")
-
-# A TIDES trips_performed file is recognised by this column; route discovery
-# and the loader share the test so they never disagree about a file's schema.
-_TIDES_MARKER_COL: Final[str] = "schedule_trip_start"
-
-# Internal column holding each trip's operating date (normalized datetime).
-# TIDES rows take it from ``service_date``; legacy rows from the scheduled
-# start's clock date. Dropped before any output is written.
 _SERVICE_DATE_COL: Final[str] = "_service_date"
-
-
-def _is_tides_columns(columns: Iterable[str]) -> bool:
-    """Return True when *columns* belong to a TIDES trips_performed file."""
-    return _TIDES_MARKER_COL in set(columns)
-
-
-def _clean_route_id(raw: str | float | int) -> str:
-    """Canonical 1‑to‑4 digit route ID from a Route cell."""
-    txt = str(raw)
-    m = _route_token_re.search(txt)
-    if not m:
-        raise ValueError(f"Cannot parse route from value {txt!r}")
-    return m.group(1).lstrip("0") or "0"
+_TRIP_COLUMNS = {
+    "route_id": "Route",
+    "direction_id": "Direction",
+    "trip_id_performed": "TripID",
+    "schedule_trip_start": "Scheduled Start Time",
+    "schedule_trip_end": "Scheduled Finish Time",
+    "actual_trip_start": "Actual Start Time",
+    "actual_trip_end": "Actual Finish Time",
+}
 
 
 def _parquet_frame(
@@ -301,180 +286,84 @@ def _discover_route_csvs(
     root: Path,
     wanted: set[str] | None = None,
 ) -> dict[str, list[Path]]:
-    """Crawl *root* recursively and build {route → [files]}.
-
-    A file is linked to **every** route ID that appears in its chosen route column
-    (prefers a human-readable ``Route`` column over ID-like columns such as
-    ``RouteID``). Mixed files get processed by each relevant route run.
-
-    The selected route column may be “Route”, “routeName”, “Route_ID”, etc.
-    TIDES trips_performed files always use ``route_id``: their other route-like
-    columns (``route_type``, ``route_type_agency``) describe the mode, and
-    ``convert_to_tides_trips_performed.py`` leaves them blank.
-    Honors *wanted* whitelist (1-to-4 digit IDs with leading zeros stripped).
-    """
+    """Index TIDES trip tables by exact route ID, skipping other tables in the folder."""
     buckets: dict[str, list[Path]] = defaultdict(list)
-    route_hdr_re = re.compile(r"\s*route\w*\s*", flags=re.I)
-
-    files = sorted(
-        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in {".csv", ".parquet"}
-    )
-    parquet_stems = {p.stem.casefold() for p in files if p.suffix.lower() == ".parquet"}
-    if any(p.suffix.lower() == ".csv" and p.stem.casefold() in parquet_stems for p in files):
-        raise ValueError("CSV and Parquet copies share a name. Select one export tree.")
-    for p in files:
-        try:
-            # Read just the header to find a Route-like column.
-            if p.suffix.lower() == ".parquet":
-                header = _parquet_frame(p, columns=[]).columns.tolist()
-                if not _is_tides_columns(header):
-                    continue
-            else:
-                header = pd.read_csv(p, sep=_detect_sep(p), nrows=0).columns.tolist()
-            route_like = [c for c in header if route_hdr_re.fullmatch(c)]
-
-            if _is_tides_columns(header):
-                if "route_id" not in header:
-                    raise KeyError("TIDES file has no route_id column")
-                route_col = "route_id"
-            elif not route_like:
-                raise KeyError("no route-like column")
-            # Prefer the human-readable 'Route' column when present.
-            elif "Route" in route_like:
-                route_col = "Route"
-            else:
-                # Otherwise prefer a non-ID route-like column (e.g., routeName) over RouteID.
-                non_id = [c for c in route_like if not re.search(r"id\s*$", c, flags=re.I)]
-                route_col = non_id[0] if non_id else route_like[0]
-
-        except (OSError, ValueError, KeyError, UnicodeDecodeError) as e:
-            if p.suffix.lower() == ".parquet":
-                raise ValueError(f"Check {p}: {e}") from e
-            logging.warning("!! %s: %s; skipped", p.name, e)
+    stems: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        suffix = path.suffix.lower()
+        if suffix not in {".csv", ".parquet"} or not path.is_file():
             continue
-
-        try:
-            if p.suffix.lower() == ".parquet":
-                routes = _parquet_frame(p, columns=[route_col])[route_col].dropna().unique()
-            else:
-                routes = (
-                    pd.read_csv(
-                        p, sep=_detect_sep(p), usecols=[route_col], dtype=str, low_memory=False
-                    )[route_col]
-                    .dropna()
-                    .unique()
+        parquet = suffix == ".parquet"
+        header = _parquet_frame(path, columns=[]) if parquet else pd.read_csv(path, nrows=0)
+        if "schedule_trip_start" not in header:
+            if "Scheduled Start Time" in header:
+                logging.warning(
+                    "Skipping %s. Convert vendor trips to TIDES trips_performed first.", path
                 )
-            ids = {_clean_route_id(r) for r in routes}
-        except (OSError, ValueError, KeyError, UnicodeDecodeError) as e:
-            if p.suffix.lower() == ".parquet":
-                raise ValueError(f"Check {p}: {e}") from e
-            logging.warning("!! %s: %s; skipped", p.name, e)
             continue
-
-        if wanted:
-            ids &= wanted
-        if not ids:
-            continue  # file has no wanted routes
-
-        for rid in ids:
-            buckets[rid].append(p)
-
+        # A GTFS match audit also carries scheduled trip times but no actuals.
+        if "actual_trip_start" not in header and "actual_trip_end" not in header:
+            logging.info("Skipping %s without TIDES actual trip columns.", path)
+            continue
+        if "route_id" not in header:
+            raise ValueError(f"{path} is missing route_id. Check the TIDES trips_performed export.")
+        if stems.setdefault(path.stem.casefold(), suffix) != suffix:
+            raise ValueError("CSV and Parquet copies share a name. Select one export tree.")
+        projected = (
+            _parquet_frame(path, keep_text=True, columns=["route_id"])
+            if parquet
+            else pd.read_csv(path, usecols=["route_id"], dtype=str, keep_default_na=False)
+        )
+        for route in projected["route_id"].dropna().unique():
+            if route.strip() and (not wanted or route in wanted):
+                buckets[route].append(path)
     return buckets
 
 
 def load_trip_files(files: Iterable[Path]) -> pd.DataFrame:
-    """Load and concatenate observed trip CSV files.
-
-    Each file is mapped onto the internal schema before concatenation, so a
-    batch may mix legacy CLEVER exports and TIDES trips_performed files.
-
-    Args:
-        files: List of file paths to read.
-
-    Returns:
-        Combined DataFrame with parsed time columns and unified schema.
-    """
-    frames = [
-        _normalize_trip_frame(
-            _parquet_frame(p)
-            if p.suffix.lower() == ".parquet"
-            else pd.read_csv(p, sep=_detect_sep(p), dtype=str, low_memory=False)
+    """Read only TIDES trips_performed tables, retaining text IDs and operating dates."""
+    frames = []
+    for path in files:
+        frame = (
+            _parquet_frame(path, keep_text=True)
+            if path.suffix.lower() == ".parquet"
+            else pd.read_csv(
+                path, dtype=str, keep_default_na=False, na_values=[""], low_memory=False
+            )
         )
-        for p in files
-    ]
+        missing = (set(_TRIP_COLUMNS) | {"service_date"}) - {"direction_id"} - set(frame.columns)
+        if missing:
+            raise ValueError(
+                f"{path} needs TIDES trips_performed columns {sorted(missing)}. "
+                "Convert vendor data with convert_to_tides_trips_performed.py first."
+            )
+        frames.append(_normalize_trip_frame(frame))
     return pd.concat(frames, ignore_index=True)
 
 
 def _normalize_trip_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Map one file's rows onto the internal (legacy CLEVER) schema.
-
-    Adds ``_is_tides`` (which rows skip legacy direction normalization) and
-    ``_SERVICE_DATE_COL`` (each trip's operating date, used by the date-range,
-    holiday, and day-type filters).
-    """
-    # Detect TIDES format
-    if _is_tides_columns(df.columns):
-        # Filter for 'In service' and remove 'Canceled'
-        if "trip_type" in df.columns:
-            # Normalize to lower/title case if needed, but assuming standard TIDES casing
-            # TIDES typically uses "In service", "Deadhead", etc.
-            df = df.loc[df["trip_type"].fillna("In service") == "In service"].copy()
-        if "schedule_relationship" in df.columns:
-            df = df.loc[df["schedule_relationship"].fillna("Scheduled") != "Canceled"].copy()
-
-        # Rename columns to legacy internal names
-        rename_map = {
-            "route_id": "Route",
-            "direction_id": "Direction",
-            "trip_id_performed": "TripID",
-            "schedule_trip_start": "Scheduled Start Time",
-            "schedule_trip_end": "Scheduled Finish Time",
-            "actual_trip_start": "Actual Start Time",
-            "actual_trip_end": "Actual Finish Time",
-        }
-        df = df.rename(columns=rename_map)
-
-        # Convert timestamps
-        for col in (
-            "Scheduled Start Time",
-            "Scheduled Finish Time",
-            "Actual Start Time",
-            "Actual Finish Time",
-        ):
-            df[col] = pd.to_datetime(df[col], errors="coerce")
-
-        # Derive trip_start_time (HH:MM) from the full timestamp
-        # Format as HH:MM
-        df[TIME_COL_NAME] = df["Scheduled Start Time"].dt.strftime("%H:%M")
-
-        # Ensure Direction is string for consistent handling
-        if "Direction" in df.columns:
-            df["Direction"] = df["Direction"].astype(str)
-
-        # TIDES service_date is the operating day: a Friday owl trip that
-        # starts at 00:30 Saturday still has Friday's service_date.
-        sched_date = df["Scheduled Start Time"].dt.normalize()
-        if "service_date" in df.columns:
-            supplied = pd.to_datetime(df["service_date"], errors="coerce").dt.normalize()
-            df[_SERVICE_DATE_COL] = supplied.fillna(sched_date)
-        else:
-            df[_SERVICE_DATE_COL] = sched_date
-
-        # Flag as TIDES so we can skip legacy normalization steps
-        df["_is_tides"] = True
-
-    else:
-        # Legacy Logic
-        for col in (
-            "Scheduled Start Time",
-            "Scheduled Finish Time",
-            "Actual Start Time",
-            "Actual Finish Time",
-        ):
-            df[col] = pd.to_datetime(df[col], errors="coerce")
-        df[_SERVICE_DATE_COL] = df["Scheduled Start Time"].dt.normalize()
-        df["_is_tides"] = False
-
+    """Keep in-service trips and derive the start token from the scheduled timestamp."""
+    if "trip_type" in df:
+        kind = df["trip_type"].fillna("").str.strip().str.casefold()
+        df = df.loc[kind.isin(["", "in service"])]
+    if "schedule_relationship" in df:
+        status = df["schedule_relationship"].fillna("").str.strip().str.casefold()
+        df = df.loc[~status.isin(["canceled", "cancelled"])]
+    df = df.rename(columns=_TRIP_COLUMNS).copy()
+    for col in (
+        "Scheduled Start Time",
+        "Scheduled Finish Time",
+        "Actual Start Time",
+        "Actual Finish Time",
+    ):
+        df[col] = pd.to_datetime(df[col], format="mixed", errors="coerce")
+    df[TIME_COL_NAME] = df["Scheduled Start Time"].dt.strftime("%H:%M")
+    if "Direction" not in df:
+        df["Direction"] = "unknown"
+    df["Direction"] = df["Direction"].fillna("unknown")
+    df[_SERVICE_DATE_COL] = pd.to_datetime(df["service_date"], errors="coerce").dt.normalize()
+    if df[_SERVICE_DATE_COL].isna().any():
+        raise ValueError("Check missing or invalid service_date values in TIDES trips_performed.")
     return df
 
 
@@ -487,34 +376,6 @@ def _service_dates(df: pd.DataFrame) -> pd.Series:
     if _SERVICE_DATE_COL in df.columns:
         return df[_SERVICE_DATE_COL]
     return df["Scheduled Start Time"].dt.normalize()
-
-
-def extract_trip_start_time(df: pd.DataFrame, trip_col: str = "Trip") -> pd.DataFrame:
-    """Extract trip start time (HH:MM) from a Trip column.
-
-    Rows that already have a start time (e.g. TIDES rows, which derive it from
-    the scheduled start) keep it; only missing values are extracted, so legacy
-    rows in a mixed CLEVER/TIDES batch still get one.
-
-    Args:
-        df: Trip data with a string-based Trip column.
-        trip_col: Name of the Trip column to extract time from.
-
-    Returns:
-        Copy of input DataFrame with a populated 'trip_start_time' column.
-    """
-    pattern = r"^\s*([0-2]?\d:[0-5]\d)"
-    if TIME_COL_NAME in df.columns:
-        missing = df[TIME_COL_NAME].isna()
-        if not missing.any() or trip_col not in df.columns:
-            return df
-        df = df.copy()
-        df.loc[missing, TIME_COL_NAME] = df.loc[missing, trip_col].str.extract(pattern)[0]
-        return df
-
-    df = df.copy()
-    df[TIME_COL_NAME] = df[trip_col].str.extract(pattern)[0]
-    return df
 
 
 def filter_date_range(df: pd.DataFrame) -> pd.DataFrame:
@@ -534,18 +395,8 @@ def filter_date_range(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def filter_routes(df: pd.DataFrame, wanted: set[str]) -> pd.DataFrame:
-    """Filter trips to only those matching desired route IDs.
-
-    Args:
-        df: Trip data with a 'Route' column.
-        wanted: Canonical route IDs (1–4 digits, leading zeros removed).
-
-    Returns:
-        Subset of DataFrame containing only wanted route IDs.
-    """
-    wanted_canon = {str(x).lstrip("0") for x in wanted}
-    route_num = df["Route"].astype(str).str.extract(r"^\s*([0-9]{1,4})")[0].str.lstrip("0")
-    return df.loc[route_num.isin(wanted_canon)].copy()
+    """Keep exact route IDs, including letters and leading zeros."""
+    return df.loc[df["Route"].isin(wanted)].copy()
 
 
 def filter_holidays(df: pd.DataFrame, dates: Iterable[str]) -> pd.DataFrame:
@@ -636,6 +487,9 @@ def _box_by_trip(
     shade_range: tuple[float, float] | None = None,
 ) -> None:
     data = df[[TIME_COL_NAME, col]].dropna()
+    if data.empty:
+        logging.warning("No observations for %s. Skipping plot.", col)
+        return
     plt.figure(figsize=(12, 5))
     sns.boxplot(data=data, x=TIME_COL_NAME, y=col, whis=(0, 100), showfliers=False)
     if shade_range:
@@ -647,8 +501,10 @@ def _box_by_trip(
     plt.xticks(rotation=90)
     plt.tight_layout()
     _ensure_plot_dirs()
-    plt.savefig(PLOTS_DIR / file_name, dpi=150)
+    path = PLOTS_DIR / file_name
+    plt.savefig(path, dpi=150)
     plt.close()
+    _record_output(path)
 
 
 def plot_start_dev_shaded(df: pd.DataFrame) -> None:
@@ -742,10 +598,9 @@ def write_row_level(df: pd.DataFrame) -> None:
         by=["Route", "Direction", TIME_COL_NAME, "TripID"],
         ignore_index=True,
     )
-    ordered.to_csv(
-        OUTPUT_DIR / f"{_RETAINED_STEM}_{_day_tag()}.csv",
-        index=False,
-    )
+    path = OUTPUT_DIR / f"{_RETAINED_STEM}_{_day_tag()}.csv"
+    ordered.to_csv(path, index=False)
+    _record_output(path)
 
 
 def _sched_mode_with_warning(s: pd.Series, trip_id: str | int) -> float:
@@ -810,11 +665,9 @@ def write_summary_table(df: pd.DataFrame) -> pd.DataFrame:
     summary = summary.reset_index(drop=False)
     summary = summary.sort_values(by=TIME_COL_NAME, ignore_index=True)
 
-    summary.to_excel(
-        OUTPUT_DIR / f"trip_summary_{_day_tag()}.xlsx",
-        index=False,
-        engine="openpyxl",
-    )
+    path = OUTPUT_DIR / f"trip_summary_{_day_tag()}.xlsx"
+    summary.to_excel(path, index=False, engine="openpyxl")
+    _record_output(path)
     return summary
 
 
@@ -904,41 +757,15 @@ def plot_runtime_p85_vs_sched(df: pd.DataFrame) -> None:
     plt.tight_layout()
 
     _ensure_plot_dirs()
-    plt.savefig(PLOTS_DIR / "bar_runtime_p85_vs_sched.png", dpi=150)
+    path = PLOTS_DIR / "bar_runtime_p85_vs_sched.png"
+    plt.savefig(path, dpi=150)
     plt.close()
+    _record_output(path)
 
 
-# -----------------------------------------------------------------------------
-# DIRECTION HELPER
-# -----------------------------------------------------------------------------
-
-_DIR_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]+", flags=re.I)
-
-
-def _dir_slug(value: str | int | float | None) -> str:
-    """Return a filesystem‑safe slug for *value* (e.g., `0_Westbound`)."""
-    if value is None or (isinstance(value, float) and np.isnan(value)):
-        return "unknown"
-
-    txt = str(value).strip()
-    # Common English labels → deterministic slugs so that 0/1 and text agree
-    canonical = {
-        "0": "0_Westbound",
-        "1": "1_Eastbound",
-        "2": "2_Northbound",
-        "3": "3_Southbound",
-        "WESTBOUND": "0_Westbound",
-        "EASTBOUND": "1_Eastbound",
-        "NORTHBOUND": "2_Northbound",
-        "SOUTHBOUND": "3_Southbound",
-    }.get(txt.upper())
-
-    if canonical:
-        return canonical
-
-    # Fallback – strip junk and collapse whitespace to “safe” slug
-    clean = _DIR_SLUG_RE.sub("_", txt).strip("_")
-    return clean or "unknown"
+def _folder_name(identifier: str) -> str:
+    """Escape path separators and dot segments without merging route or direction IDs."""
+    return quote(identifier, safe="").replace(".", "%2E")
 
 
 def flag_trimmed_outliers(
@@ -984,6 +811,7 @@ def export_trimmed_outliers(
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     fname = OUTPUT_DIR / f"{_EXCLUDED_STEM}_{_day_tag()}.csv"
     outliers.to_csv(fname, index=False)
+    _record_output(fname)
     logging.info("   ⤷ %d excluded rows ➜ %s", len(outliers), fname.name)
 
 
@@ -1059,6 +887,7 @@ def log_low_sample_start_times(
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     fname = OUTPUT_DIR / f"low_sample_start_times_{_day_tag()}.csv"
     out.to_csv(fname, index=False)
+    _record_output(fname)
 
     logging.warning(
         "   ⚠  %d low‑sample start‑times logged (<%.0f%% of median obs) ➜ %s",
@@ -1247,7 +1076,16 @@ def suggest_time_bands(
 # =============================================================================
 
 
-def main() -> int:  # pragma: no cover
+def main() -> int:
+    """Run diagnostics and report file or configuration problems without a traceback."""
+    try:
+        return _run()
+    except (OSError, ValueError) as exc:
+        logging.error("%s", exc)
+        return 1
+
+
+def _run() -> int:
     """Run the end-to-end analysis for every route.
 
     * If ``SPLIT_BY_DIRECTION`` is **True** (default), rows are subdivided
@@ -1266,9 +1104,10 @@ def main() -> int:  # pragma: no cover
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     # ------------------------------------------------------------------ #
-    # 0.  Locate all CSVs and assign them to routes                      #
+    # 0.  Locate TIDES trip tables and assign them to routes            #
     # ------------------------------------------------------------------ #
-    whitelist = {r.lstrip("0") for r in ROUTES_TO_INCLUDE} if ROUTES_TO_INCLUDE else None
+    global OUTPUT_DIR, PLOTS_DIR
+    whitelist = set(ROUTES_TO_INCLUDE)
 
     if INPUT_ROOT_DIR == Path(
         r"Path\To\Your\Data_Folder_with_observed_trips"
@@ -1279,41 +1118,34 @@ def main() -> int:  # pragma: no cover
         )
         return 2
 
-    if not INPUT_ROOT_DIR.exists():
+    if not INPUT_ROOT_DIR.is_dir():
         logging.warning(
-            "INPUT_ROOT_DIR does not exist: %s — update INPUT_ROOT_DIR in the CONFIGURATION "
-            "section to your actual folder of observed trip CSV files before running.",
+            "INPUT_ROOT_DIR is not a directory: %s — update INPUT_ROOT_DIR in the CONFIGURATION "
+            "section to your actual folder of TIDES trips_performed files before running.",
             INPUT_ROOT_DIR,
         )
         logging.info("Completed (no data processed — update INPUT_ROOT_DIR to proceed).")
         return 1
 
     logging.info("→ Crawling %s for CSV and Parquet …", INPUT_ROOT_DIR)
-    try:
-        route_files = _discover_route_csvs(INPUT_ROOT_DIR, whitelist)
-    except ValueError as exc:
-        logging.error("%s", exc)
-        return 1
-
+    route_files = _discover_route_csvs(INPUT_ROOT_DIR, whitelist)
     if not route_files:
         logging.warning(
-            "No input tables found under %s — ensure the folder contains CLEVER or TIDES "
-            "trip exports and that INPUT_ROOT_DIR points to the correct location.",
+            "No matching TIDES trips_performed CSV or Parquet tables under %s. "
+            "Check ROUTES_TO_INCLUDE and convert vendor trips before running.",
             INPUT_ROOT_DIR,
         )
-        logging.info("Completed (no data processed — no CSV files found).")
         return 1
 
     # ------------------------------------------------------------------ #
     # 1.  Process each route                                             #
     # ------------------------------------------------------------------ #
-    for route, paths in sorted(route_files.items(), key=lambda t: int(t[0])):
+    for route, paths in sorted(route_files.items()):
         logging.info("— Processing route %s (%d files) …", route, len(paths))
 
         # ── 1 a.  Load + global filters (shared before direction split) ──
         base_df = (
             load_trip_files(paths)
-            .pipe(extract_trip_start_time)
             .pipe(filter_date_range)
             .pipe(filter_routes, {route})
             .pipe(filter_holidays, EXCLUDE_DATES)
@@ -1321,10 +1153,6 @@ def main() -> int:  # pragma: no cover
             .pipe(add_deviation_cols)
             .pipe(add_otp_flag)  # adds both on_time & within_window
         )
-
-        # Normalize directions on legacy rows only.
-        # For TIDES, we preserve the 0/1 IDs as-is.
-        base_df = normalize_legacy_directions(base_df, ALLOWED_DIRECTIONS)
 
         if base_df.empty:
             logging.warning("   ⚠  No rows left after filtering; skipping route.")
@@ -1335,6 +1163,8 @@ def main() -> int:  # pragma: no cover
             "   observation median: %s",
             base_df.groupby(TIME_COL_NAME)["Actual Start Time"].count().median(),
         )
+        route_dir = OUTPUT_ROOT_DIR / _folder_name(route)
+        OUTPUT_DIR = route_dir
         log_low_sample_start_times(
             base_df,
             thresh_frac=LOW_SAMPLE_FRAC,
@@ -1342,19 +1172,12 @@ def main() -> int:  # pragma: no cover
         )
 
         # Drop helper columns before any per-direction export
-        base_df = base_df.drop(
-            columns=[c for c in ("_is_tides", _SERVICE_DATE_COL) if c in base_df.columns]
-        )
+        base_df = base_df.drop(columns=_SERVICE_DATE_COL)
 
         # ------------------------------------------------------------------
         # 2.  Split by Direction (optional)                                #
         # ------------------------------------------------------------------
         if SPLIT_BY_DIRECTION:
-            if "Direction" not in base_df.columns:
-                logging.warning(
-                    "   ⚠  'Direction' column missing; treating all rows as one direction."
-                )
-                base_df["Direction"] = "unknown"
             dir_groups = base_df.groupby("Direction", sort=False)
         else:
             # Flatten: treat everything as a single pseudo-direction “all”
@@ -1364,16 +1187,7 @@ def main() -> int:  # pragma: no cover
             if dir_df.empty:
                 continue
 
-            # ---- 2 a.  Sanitise direction for folder names ---------------
-            dir_slug = re.sub(r"[^0-9A-Za-z_-]+", "_", str(dir_val)).strip("_") or "all"
-
-            # ---- 2 b.  Point writers/plotters at the correct folder ------
-            global OUTPUT_DIR, PLOTS_DIR
-            OUTPUT_DIR = (
-                OUTPUT_ROOT_DIR / route / dir_slug
-                if SPLIT_BY_DIRECTION
-                else OUTPUT_ROOT_DIR / route
-            )
+            OUTPUT_DIR = route_dir / _folder_name(str(dir_val)) if SPLIT_BY_DIRECTION else route_dir
             PLOTS_DIR = OUTPUT_DIR / "plots"
 
             logging.info(
@@ -1391,11 +1205,9 @@ def main() -> int:  # pragma: no cover
             write_row_level(dir_df)
             summary = write_summary_table(dir_df)
             bands = suggest_time_bands(summary)
-            bands.to_excel(
-                OUTPUT_DIR / f"time_bands_{_day_tag()}.xlsx",
-                index=False,
-                engine="openpyxl",
-            )
+            path = OUTPUT_DIR / f"time_bands_{_day_tag()}.xlsx"
+            bands.to_excel(path, index=False, engine="openpyxl")
+            _record_output(path)
             logging.info("      → Suggested %d time bands saved.", len(bands))
 
             # ---- 2 e.  Plots ---------------------------------------------

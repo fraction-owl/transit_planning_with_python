@@ -636,7 +636,7 @@ def test_tods_checks(tmp_path: Path, files: dict[str, str], complete: str, messa
 @pytest.mark.parametrize(
     ("job", "module"),
     [
-        ("otp", "scripts.operations_tools.otp_runtime_from_tides"),
+        ("otp", "scripts.operations_tools.otp_runtime"),
         ("ridership", "scripts.ridership_tools.ridership_from_tides"),
     ],
 )
@@ -708,7 +708,7 @@ def test_pasted_runner_ignores_kernel_flags_and_stale_file(tmp_path: Path, monke
 
 def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
     """Scope TIDES jobs with tides_routes, never with the conversion-only clever_routes."""
-    from scripts.operations_tools import otp_runtime_from_tides, tides_qaqc
+    from scripts.operations_tools import otp_runtime, tides_qaqc
 
     cfg = config(tmp_path)
     feed = runner.inspect_feed(Path(cfg["gtfs"]), "stop_code")
@@ -731,10 +731,10 @@ def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
     assert qa.routes == sorted(set(feed.routes) - {routes[2]})
     assert qa.unmatched_visits == str(rejected)
     assert not qa.stop_visits
-    assert not parsed("otp", otp_runtime_from_tides).routes_include
+    assert not parsed("otp", otp_runtime).routes_include
     cfg["tides_routes"] = ",".join(routes[:2])
     assert parsed("tides_qaqc", tides_qaqc).routes == routes[:2]
-    assert parsed("otp", otp_runtime_from_tides).routes_include == routes[:2]
+    assert parsed("otp", otp_runtime).routes_include == routes[:2]
     cfg["tides_routes"] = ",".join(routes)
     with pytest.raises(ValueError, match="route lists exclude"):
         parsed("tides_qaqc", tides_qaqc)

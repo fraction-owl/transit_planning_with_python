@@ -20,7 +20,7 @@ Two folders are placeholders with no data, only a README on what to collect in [
 - [`census/`](census/README.md): Census tables and TIGER block shapefiles for your service area.
 - [`policy_and_planning_docs/`](policy_and_planning_docs/README.md): your agency's service standards, Title VI program and other adopted documents, the source for the values in `planning_settings/`.
 
-The county FIPS list for the `uscensus_*` scripts is in [`planning_settings_example/county_fips.txt`](../planning_settings_example/county_fips.txt), and the time periods for `ridership_from_tides.py` and `otp_runtime_from_tides.py` (`TIME_PERIODS_FILE`) are in [`planning_settings_example/time_periods.txt`](../planning_settings_example/time_periods.txt). `python run_planning_tools.py --init` writes editable copies to `planning_settings/`.
+The county FIPS list for the `uscensus_*` scripts is in [`planning_settings_example/county_fips.txt`](../planning_settings_example/county_fips.txt), and the time periods for `ridership_from_tides.py` and `otp_runtime.py` (`TIME_PERIODS_FILE`) are in [`planning_settings_example/time_periods.txt`](../planning_settings_example/time_periods.txt). `python run_planning_tools.py --init` writes editable copies to `planning_settings/`.
 
 ## Your own data folder
 

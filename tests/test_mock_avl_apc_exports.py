@@ -22,7 +22,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-import scripts.operations_tools.otp_runtime_from_tides as otp
+import scripts.operations_tools.otp_runtime as otp
 from dev_tools import generate_mock_avl_apc_exports as gen
 from scripts.ridership_tools import load_factor_monitor
 from scripts.ridership_tools import ridership_from_tides as rft
@@ -141,7 +141,7 @@ def test_passenger_columns_average_the_tides_visits(
     assert (merged["ALL_RECORDS_MAX_LOAD"] == merged["peak"]).all()
 
 
-def test_ontime_matches_otp_runtime_from_tides(export: pd.DataFrame, visits: pd.DataFrame) -> None:
+def test_ontime_matches_otp_runtime(export: pd.DataFrame, visits: pd.DataFrame) -> None:
     scored, _ = otp.score_otp(otp.add_parsed_timestamps(visits), early_min=-1.0, late_min=5.0)
     share = scored.groupby(KEY)["otp_class"].apply(lambda s: (s == "on_time").mean())
     merged = export.set_index(KEY).join(share.rename("expected"))

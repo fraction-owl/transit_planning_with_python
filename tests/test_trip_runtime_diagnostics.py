@@ -5,7 +5,7 @@ import pytest
 
 import scripts.conversion_tools.convert_to_tides_stop_visits as stop_converter
 import scripts.conversion_tools.convert_to_tides_trips_performed as trip_converter
-from scripts.conversion_tools import trip_runtime_diagnostics_from_avl as target
+from scripts.operations_tools import trip_runtime_diagnostics as target
 
 FIXTURE_PATH = Path("tests/fixtures/tides/trips_performed.csv")
 
@@ -45,10 +45,6 @@ def test_load_trip_files_tides_support() -> None:
     # TP20260105_DC_R10_weekday_0032 direction_id is 0
     assert str(row1["Direction"]) == "0", f"Expected direction '0', got {row1['Direction']}"
 
-    # 6. Assert Is Tides flag
-    assert "_is_tides" in df.columns
-    assert df["_is_tides"].all()
-
     # 7. Check DateTime conversion
     assert pd.api.types.is_datetime64_any_dtype(df["Scheduled Start Time"]), (
         "Scheduled Start Time not datetime"
@@ -56,13 +52,6 @@ def test_load_trip_files_tides_support() -> None:
     assert pd.api.types.is_datetime64_any_dtype(df["Actual Start Time"]), (
         "Actual Start Time not datetime"
     )
-
-
-def test_extract_trip_start_time_skip() -> None:
-    """Verify extract_trip_start_time returns early if column exists."""
-    df = pd.DataFrame({"trip_start_time": ["10:00"], "Trip": ["TRIP_1000"]})
-    res = target.extract_trip_start_time(df)
-    pd.testing.assert_frame_equal(df, res)
 
 
 def _route_trips() -> pd.DataFrame:
@@ -172,6 +161,8 @@ def _write_tides_trips(folder: Path, rows: list[dict[str, str]]) -> Path:
 def test_discover_route_csvs_reads_route_id_from_trip_converter_output(tmp_path: Path) -> None:
     """route_type is blank in converter output; discovery must use route_id."""
     path = _write_tides_trips(tmp_path, [_clever_runtime_row()])
+    audit = pd.read_csv(path, dtype=str).drop(columns=["actual_trip_start", "actual_trip_end"])
+    audit.to_csv(tmp_path / "trip_match_audit.csv", index=False)
     assert dict(target._discover_route_csvs(tmp_path)) == {"301": [path]}
 
 
@@ -239,38 +230,77 @@ def test_tides_filters_use_service_date_for_owl_trips(
     assert len(target.filter_date_range(df)) == 1
 
 
-def test_load_trip_files_accepts_mixed_clever_and_tides_batch(tmp_path: Path) -> None:
-    legacy_path = tmp_path / "clever_runtime.csv"
-    pd.DataFrame(
-        [
-            {
-                "Route": "301 - Telegraph Rd",
-                "Direction": "north bound",
-                "TripID": "T200",
-                "Trip": "07:00 T200",
-                "Scheduled Start Time": "11/16/2026 7:00:00 AM",
-                "Scheduled Finish Time": "11/16/2026 7:40:00 AM",
-                "Actual Start Time": "11/16/2026 7:02:00 AM",
-                "Actual Finish Time": "11/16/2026 7:45:00 AM",
-            }
-        ]
-    ).to_csv(legacy_path, index=False)
-    tides_path = _write_tides_trips(tmp_path, [_clever_runtime_row()])
+def test_vendor_input_requires_conversion(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    vendor = tmp_path / "raw.csv"
+    pd.DataFrame([_clever_runtime_row()]).to_csv(vendor, index=False)
+    trips = _write_tides_trips(tmp_path, [_clever_runtime_row()])
+    assert target._discover_route_csvs(tmp_path) == {"301": [trips]}
+    assert "Convert vendor trips" in caplog.text
+    with pytest.raises(ValueError, match="convert_to_tides_trips_performed"):
+        target.load_trip_files([vendor, trips])
 
-    df = target.load_trip_files([legacy_path, tides_path]).pipe(target.extract_trip_start_time)
 
-    assert df["_is_tides"].tolist() == [False, True]
-    assert df["trip_start_time"].tolist() == ["07:00", "06:00"]
-    assert df["Scheduled Start Time"].tolist() == [
-        pd.Timestamp("2026-11-16 07:00"),
-        pd.Timestamp("2026-11-16 06:00"),
+def test_converted_summary_matches_historical_vendor_run(
+    output_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frozen two-trip summary from f81d42b with trimming off and the trip-start window."""
+    rows = [
+        _clever_runtime_row(Trip="06:00 T100"),
+        _clever_runtime_row(
+            Trip="06:00 T100",
+            **{
+                "Scheduled Start Time": "11/17/2026 6:00:00 AM",
+                "Scheduled Finish Time": "11/17/2026 6:40:00 AM",
+                "Actual Start Time": "11/17/2026 6:07:00 AM",
+                "Actual Finish Time": "11/17/2026 6:45:00 AM",
+            },
+        ),
     ]
-    assert len(target.filter_routes(df, {"301"})) == 2
+    monkeypatch.setattr(target, "TRIM_OUTLIERS", False)
+    path = _write_tides_trips(output_dir, rows)
+    data = target.load_trip_files([path]).pipe(target.add_deviation_cols).pipe(target.add_otp_flag)
+    summary = target.write_summary_table(data)
+    assert summary.to_dict("records") == [
+        {
+            "trip_start_time": "06:00",
+            "n_events": 2,
+            "otp_pct": 50.0,
+            "scheduled_runtime_mode": 40.0,
+            "runtime_mean_min": 40.0,
+            "runtime_median_min": 40.0,
+            "runtime_p85_min": 41.4,
+            "pct_within_window": 50.0,
+            "under_target": True,
+            "below_target_pct": True,
+        }
+    ]
 
-    # Only the CLEVER row is normalized; the TIDES row keeps its direction_id.
-    with pytest.warns(RuntimeWarning, match="Direction normalized"):
-        normalized = target.normalize_legacy_directions(df, target.ALLOWED_DIRECTIONS)
-    assert normalized["Direction"].tolist() == ["NORTHBOUND", "0"]
+
+def test_diagnostics_keep_exact_routes_and_direction_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "input"
+    folder.mkdir()
+    path = _write_tides_trips(folder, [_clever_runtime_row()])
+    frame = pd.read_csv(path, dtype=str)
+    routes = ["007", "7", "R-7", "NA", "../7"]
+    pd.concat([frame.assign(route_id=r, trip_id_performed=r) for r in routes]).to_csv(
+        path, index=False
+    )
+    assert set(target._discover_route_csvs(folder)) == set(routes)
+    monkeypatch.setattr(target, "INPUT_ROOT_DIR", folder)
+    monkeypatch.setattr(target, "OUTPUT_ROOT_DIR", tmp_path / "out")
+    monkeypatch.setattr(target, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(target, "PLOTS_DIR", tmp_path / "out")
+    monkeypatch.setattr(target, "DATE_START", pd.Timestamp("2026-11-16"))
+    monkeypatch.setattr(target, "DATE_END", pd.Timestamp("2026-11-16"))
+    monkeypatch.setattr(target, "ROUTES_TO_INCLUDE", ["007", "R-7"])
+    monkeypatch.setattr(target, "_safe_plot", lambda *args: None)
+    assert target.main() == 0
+    assert {p.name for p in (tmp_path / "out").iterdir()} == {"007", "R-7"}
+    dest = tmp_path / "out" / "007" / "0"
+    assert pd.read_csv(dest / "events_retained_WEEKDAY.csv", dtype=str)["Route"].tolist() == ["007"]
+    assert "trip_runtime_diagnostics.py" in (dest / "trip_summary_WEEKDAY_runlog.txt").read_text()
 
 
 def test_paired_clever_extracts_flow_through_both_converters_into_diagnostics(
@@ -323,7 +353,6 @@ def test_paired_clever_extracts_flow_through_both_converters_into_diagnostics(
     monkeypatch.setattr(target, "DATE_END", pd.Timestamp("2026-11-30"))
     df = (
         target.load_trip_files(routes["301"])
-        .pipe(target.extract_trip_start_time)
         .pipe(target.filter_date_range)
         .pipe(target.filter_routes, {"301"})
         .pipe(target.filter_holidays, target.EXCLUDE_DATES)
