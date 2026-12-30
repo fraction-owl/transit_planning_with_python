@@ -1450,3 +1450,28 @@ def test_validate_max_load_does_not_export_trips(tmp_path: Path) -> None:
     (tmp_path / "express_routes.txt").write_text("missing_route\n")
     assert runner.main([*args, "--output-dir", str(tmp_path / "retry")]) == 2
     assert "missing_route" in summary_rows(tmp_path / "retry")["max_load"]["detail"]
+
+
+@pytest.mark.parametrize("key", runner.TITLE_VI_THRESHOLDS)
+def test_title_vi_thresholds(tmp_path: Path, key: str) -> None:
+    runner.templates(tmp_path)
+    profile = tmp_path / "agency_settings.txt"
+    original = profile.read_text()
+    for suffix in ("", f"{key} =\n"):
+        profile.write_text(original + suffix)
+        cfg = runner.read_settings(tmp_path, ["agency_settings"])
+        assert runner.title_vi_threshold_met(cfg, key, 100) is None
+
+    profile.write_text(original + f"{key} = 12.5\n")
+    cfg = runner.read_settings(tmp_path, ["agency_settings"])
+    assert runner.title_vi_threshold_met(cfg, key, 12.5) is True
+    assert runner.title_vi_threshold_met(cfg, key, 12.49) is False
+    assert runner.title_vi_threshold_met(cfg, key, -13) is (key == "major_service_change_pct")
+    assert all(not cfg[k] for k in runner.TITLE_VI_THRESHOLDS if k != key)
+    with pytest.raises(ValueError, match="finite"):
+        runner.title_vi_threshold_met(cfg, key, float("nan"))
+
+    for bad in ("0", "-1", "100.1", "nan", "inf", "10%"):
+        profile.write_text(original + f"{key} = {bad}\n")
+        with pytest.raises(ValueError, match=key):
+            runner.read_settings(tmp_path, ["agency_settings"])

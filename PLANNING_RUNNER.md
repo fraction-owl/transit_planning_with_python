@@ -139,6 +139,31 @@ Routes qualify when at least one-third of trip-weighted revenue miles cross area
 
 Filter `title_vi_routes.csv` or `title_vi_stops.csv` on `impacted_minority` to find changed features that qualified in either feed. Route changes follow the route workbook, including rekeys. Stops use the selected stop key, inventory changes, weekday service changes and changes to the set of routes across all service days. A blank classification means no active service on that side. The paired tables mark features outside Census coverage as unclassified. These are screening groups for monitoring. A formal equity analysis also needs the agency's policies, affected users and impact tests.
 
+### Optional Title VI thresholds
+
+Set each adopted threshold independently in `agency_settings.txt`. Use numbers
+greater than zero and at most 100, without a percent sign. Omit a key or leave it
+blank to disable that test. These values are illustrative.
+
+```text
+major_service_change_pct = 25
+disparate_impact_pct_points = 10
+disproportionate_burden_pct_points = 10
+```
+
+The pre-service review lists configured thresholds for reference. It does not
+compute policy impacts or change the existing schedule and alignment flags.
+
+For a calculated measure, call `title_vi_threshold_met(cfg, key, value)` in
+`run_planning_tools.py` with a validated profile. Equality counts. A disabled
+rule returns `None`. For major changes, pass the signed percent change for each
+agency-defined measure separately. Both a 25% gain and a 25% cut meet the
+example threshold. Handle zero baselines according to agency policy before calling.
+For equity tests, pass the signed difference in percentage points with positive
+values indicating adverse effects. For example, if a cut affects a route with a
+60% minority share against a 50% benchmark, pass 10. Reverse the subtraction for
+a benefit under a policy that tests for underrepresentation among beneficiaries.
+
 ### Optional agency rules and operating checks
 
 Create a profile with `python run_planning_tools.py --init` or use an existing one. The pre-check reads `agency_settings.txt`, `service_standards.txt`, the two non-revenue route lists and optional Census inputs. The feeds still come from the command line. Use `--primary-stop-key` to override the profile's `stop_key`.

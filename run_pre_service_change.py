@@ -1523,6 +1523,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = passenger_review(passenger, args)
         if args.settings_dir:
             report += operating_review(args)
+            rules = [
+                f"- {label}: ≥ {args.settings[key]}{unit}"
+                for key, (label, unit) in planning.TITLE_VI_THRESHOLDS.items()
+                if args.settings[key]
+            ]
+            if rules:
+                report += (
+                    "\n\n## Title VI policy thresholds\n\n"
+                    "For reference only. This review does not apply these tests.\n\n"
+                    + "\n".join(rules)
+                    + "\n"
+                )
         write_run_logs(args)
         review = args.out / REVIEW_FILENAME
         review.write_text(report, encoding="utf-8")

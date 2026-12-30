@@ -145,6 +145,7 @@ def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None
     (folder / "operating_non_revenue_routes.txt").write_text("Standby\n")
     with (folder / "agency_settings.txt").open("a") as f:
         f.write("spare_ratio_pct = 20\nfiscal_year_start_month = 7\n")
+        f.write("major_service_change_pct = 25\ndisparate_impact_pct_points = 10\n")
     before = simple(tmp_path / "before", "02")
     after = simple(tmp_path / "after", "02")
     for path in (before, after):
@@ -179,6 +180,9 @@ def test_profile_separates_passengers_and_operating_work(tmp_path: Path) -> None
     assert main(args) == 0
     assert not read_impacts(out, "stop_code")
     review = (out / "review.md").read_text()
+    assert "Major service change: ≥ 25%" in review
+    assert "Disparate impact: ≥ 10 percentage points" in review
+    assert "Disproportionate burden:" not in review
     assert "Eliminated 0 · Added 0" in review
     assert "After maximum PVR across screened dates is 2." in review
     assert "## Fleet sizing" not in review and "estimated fleet" not in review
