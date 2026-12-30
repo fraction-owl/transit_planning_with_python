@@ -469,7 +469,7 @@ TRIP_DOW_FLAGS_FILENAME: str = "trip_runtime_dow_flags.csv"
 SEGMENT_OBSERVATIONS_FILENAME: str = "segment_runtime_observations.csv"
 DATE_CLASSIFICATION_FILENAME: str = "date_classification.csv"
 TRIP_COVERAGE_FILENAME: str = "trip_coverage.csv"
-RUN_LOG_FILENAME: str = "otp_runtime_from_tides_runlog.txt"
+RUN_LOG_FILENAME: str = "otp_runtime_runlog.txt"
 RUN_LOG_TITLE: str = "OTP AND RUNNING TIME FROM TIDES RUN LOG"
 
 # The CONFIGURATION placeholders, kept here so an edited path is never mistaken

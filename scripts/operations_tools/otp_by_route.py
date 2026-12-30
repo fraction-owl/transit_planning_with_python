@@ -1,10 +1,10 @@
 """Compute route-level on-time performance (OTP), windowed for ridership modeling.
 
 This is the windowed-rollup stage that turns the monthly route OTP table of
-``otp_runtime_from_tides.py`` (``otp/otp_by_route_and_month.csv``) into one OTP value
+``otp_runtime.py`` (``otp/otp_by_route_and_month.csv``) into one OTP value
 per route, so it can be joined to other route-level tables.
 
-It deliberately does NOT re-score OTP from raw TIDES events. ``otp_runtime_from_tides``
+It deliberately does NOT re-score OTP from raw TIDES events. ``otp_runtime``
 already owns the OTP definition (the early/late window, timepoint-only filter,
 ``Scheduled``-only rule, and departure-with-arrival fallback) and writes one row per
 ``(day type, route, month)`` carrying the early / on-time / late counts. Keeping the
@@ -23,7 +23,7 @@ possible ways:
                     equally, so a single heavy month cannot dominate).
 
 Inputs:
-    - ``otp_by_route_and_month.csv`` from ``otp_runtime_from_tides.py`` (or any
+    - ``otp_by_route_and_month.csv`` from ``otp_runtime.py`` (or any
       CSV with the columns listed above).
 
 Outputs:
@@ -58,13 +58,13 @@ CONFIG_END_MARKER: str = "# === END CONFIG ==="
 # =============================================================================
 # === BEGIN CONFIG ===
 
-# The route x month OTP table written by otp_runtime_from_tides.py
+# The route x month OTP table written by otp_runtime.py
 # (otp/otp_by_route_and_month.csv in its output folder).
 OTP_MONTHLY_PATH: str = r"Path\To\Your\otp_by_route_and_month.csv"
 OUTPUT_DIR: str = r"Path\To\Your\Output_Folder"
 
 # Day types (the table's day_type column) pooled into the rollup; empty = all of
-# them. With otp_runtime_from_tides.py's default DAY_TYPES no date falls in two day
+# them. With otp_runtime.py's default DAY_TYPES no date falls in two day
 # types, so pooling all of them gives all-days OTP. If you set overlapping day types
 # there, list the ones to pool here so no visit counts twice.
 DAY_TYPES_TO_INCLUDE: Sequence[str] = ()
@@ -108,7 +108,7 @@ REQUIRE_RUN_LOG: bool = True
 # Columns required from the input table (post-load).
 REQUIRED_COLS: List[str] = ["day_type", "route_id", "month", "on_time", "evaluated"]
 
-# Label for a blank route_id, the same one otp_runtime_from_tides gives blank groups.
+# Label for a blank route_id, the same one otp_runtime gives blank groups.
 BLANK_LABEL: str = "(blank)"
 
 
@@ -156,7 +156,7 @@ def load_otp_table(path: Path, day_types: Sequence[str] = DAY_TYPES_TO_INCLUDE) 
     """
     if not path.exists():
         raise FileNotFoundError(
-            f"OTP table not found: {path}. Run otp_runtime_from_tides.py first (it writes "
+            f"OTP table not found: {path}. Run otp_runtime.py first (it writes "
             "otp/otp_by_route_and_month.csv), or point --otp-monthly at the table."
         )
 
@@ -483,7 +483,7 @@ def notebook_safe_argv(argv: Optional[Sequence[str]]) -> Optional[List[str]]:
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create the command-line argument parser."""
     p = argparse.ArgumentParser(
-        description="Windowed route-level OTP rollup from otp_runtime_from_tides's output.",
+        description="Windowed route-level OTP rollup from otp_runtime's output.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument(

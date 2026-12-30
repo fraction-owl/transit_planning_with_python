@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from scripts.operations_tools import otp_runtime_from_tides as otp
+from scripts.operations_tools import otp_runtime as otp
 from scripts.operations_tools import runtime_by_route as route
 
 

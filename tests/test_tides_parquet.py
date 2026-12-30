@@ -9,11 +9,11 @@ import pandas as pd
 import pytest
 
 import run_planning_tools as runner
-from scripts.conversion_tools import trip_runtime_diagnostics_from_avl as diag
 from scripts.operations_tools import otp_by_timepoint_from_avl as points
-from scripts.operations_tools import otp_runtime_from_tides as otp
+from scripts.operations_tools import otp_runtime as otp
 from scripts.operations_tools import runtime_by_route as runtime
 from scripts.operations_tools import tides_qaqc as qa
+from scripts.operations_tools import trip_runtime_diagnostics as diag
 from scripts.ridership_tools import ridership_from_tides as rider
 
 pa = pytest.importorskip("pyarrow")

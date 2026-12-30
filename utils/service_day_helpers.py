@@ -4,7 +4,7 @@ Holds the canonical versions of the helpers that read time periods (inline,
 from a ``NAME = HH:MM - HH:MM`` text file, or from ``--time-period`` flags),
 check that they cover the day exactly once, place a timestamp in a period or an
 hour of the service day, and turn ``DAY_TYPES`` and date settings into checked
-values. ``ridership_from_tides.py`` and ``otp_runtime_from_tides.py`` carry
+values. ``ridership_from_tides.py`` and ``otp_runtime.py`` carry
 verbatim copies. Per CONTRIBUTING.md, scripts do not import these at runtime,
 and CI's helper-function audit flags any copy that drifts from this file.
 """

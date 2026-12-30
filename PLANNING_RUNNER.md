@@ -297,7 +297,7 @@ conclusions. A flag alone cannot distinguish missed service from a recording gap
 Run the standalone OTP exporter with monthly reports and the `route_stop` level.
 
 ```shell
-python scripts/operations_tools/otp_runtime_from_tides.py --trips-performed trips_performed.parquet --stop-visits stop_visits.parquet --output-dir reports --measures otp --levels route route_direction route_stop --monthly-reports
+python scripts/operations_tools/otp_runtime.py --trips-performed trips_performed.parquet --stop-visits stop_visits.parquet --output-dir reports --measures otp --levels route route_direction route_stop --monthly-reports
 ```
 
 In `otp/monthly`, compare `otp_monthly_direction_stop.csv` with
@@ -309,11 +309,6 @@ candidate visits that could be scored. Compare the median arrival deviation
 with the departure-first deviation to investigate dwell. The two medians may
 use different samples.
 
-Both TIDES OTP scripts default to one minute early through five minutes late,
-inclusive. To reproduce the earlier six-minute allowance in
-`otp_by_timepoint_from_avl.py`, set `OTP_LATE_MIN = 6`. Existing vendor
-summary counts are not rescored.
-
 A trip missing entirely from TIDES will have no visit to count. Check
 `block_date.csv` from `tides_qaqc.py` for gaps across scheduled blocks.
 For multiple feeds, pass the standalone QA tool a `--gtfs` CSV with fields
@@ -323,9 +318,93 @@ feed directory paths relative to the CSV. Use the feed versions that produced
 the scheduled trip IDs. A replacement feed with different identifiers can
 create false gaps. A missing record alone cannot establish cancellation.
 
+### Update saved operations commands and notebooks
+
+The runner job is still `otp`. Existing runner settings, flags and standard
+report paths work as before. Change the script paths in standalone commands,
+scheduled jobs and notebook imports.
+
+| Previous script | Current script |
+| --- | --- |
+| `scripts/operations_tools/otp_runtime_from_tides.py` | `scripts/operations_tools/otp_runtime.py` |
+| `scripts/conversion_tools/trip_runtime_diagnostics_from_avl.py` | `scripts/operations_tools/trip_runtime_diagnostics.py` |
+
+Run this example from the repository root with your input paths. Restart
+the notebook kernel if the old modules are loaded.
+
+```python
+from scripts.operations_tools import otp_runtime, trip_runtime_diagnostics
+
+otp_runtime.main(
+    [
+        "--stop-visits",
+        "tides/stop_visits.csv",
+        "--trips-performed",
+        "tides/trips_performed.csv",
+        "--gtfs",
+        "schedule.zip",
+        "--output-dir",
+        "reports",
+        "--measures",
+        "otp",
+        "--monthly-reports",
+        "--no-charts",
+    ]
+)
+```
+
+Update any log readers to use `otp_runtime_runlog.txt`. The OTP tool uses
+TIDES for observed visits and the applicable GTFS feed for scheduled service
+and coverage checks. Use vendor converters before analysis.
+
+For trip diagnostics, convert raw trip CSVs with
+`scripts/conversion_tools/convert_to_tides_trips_performed.py`. Set
+`INPUT_ROOT_DIR` to the folder containing TIDES `trips_performed` CSV or
+Parquet files. Keep one copy of each export. Set `OUTPUT_ROOT_DIR`,
+`DATE_START`, `DATE_END`, `EXCLUDE_DATES` and `SERVICE_DAY_FILTER` in the
+script, then run `python scripts/operations_tools/trip_runtime_diagnostics.py`
+or call `trip_runtime_diagnostics.main()`. Use exact TIDES IDs in
+`ROUTES_TO_INCLUDE` and downstream folder lookups. Routes `007`, `7` and
+`R-7` stay separate. Filters follow `service_date`, including trips after midnight.
+
+Trip diagnostics count evaluable trip starts and retain their historical
+−1 to +6 minute window. Set `OTP_LATE_MIN = 5` to match the timepoint
+threshold. Timepoint OTP counts scheduled visits, including terminals, with
+an inclusive −1 to +5 minute window by default. Each departure falls back
+to its arrival when missing. A visit needs both a scheduled and an observed
+time to enter the denominator. Even with matching windows the two reports
+measure different events.
+
+### Reproduce a historical timepoint report
+
+Keep the original export, settings, service dates and script revision together.
+For a vendor summary CSV, run the original revision in a separate checkout
+with the original filters and a fresh output folder. For example, revision
+`f81d42b` supports the following command.
+
+```shell
+python scripts/operations_tools/otp_by_timepoint_from_avl.py --input historical.csv --outdir historical-reports --start-month 2025-01 --end-month 2025-03
+```
+
+The processed CSV contains monthly counts and percentages. The variation index
+lists route, direction, pattern, sample size and months. Per-pattern files
+include stop-order count and percentage tables, the timepoint lookup,
+a summary averaging monthly percentages and an optional line plot.
+Vendor totals are already classified. Aggregate counts cannot reconstruct
+individual visits or support rescoring with another window or terminal policy.
+
+For comparisons using TIDES events, use the same service dates, trips, routes,
+timepoints and terminal policy. Match the window with `--early-min` and
+`--late-min` in `otp_runtime.py` and `OTP_EARLY_MIN` and `OTP_LATE_MIN` in
+the timepoint script. Use 6 for the late limit only when the original run
+allowed six minutes. Check early, on-time, late and evaluated counts before
+comparing percentages. Keep repeated stops in scheduled sequence and compare
+short turns separately. Use the same joined visits after removing duplicates,
+canceled trips and non-revenue trips.
+
 ### Verify whole-trip runtimes
 
-The planning runner and the standalone `otp_runtime_from_tides.py` and
+The planning runner and the standalone `otp_runtime.py` and
 `runtime_by_route.py` reports check whole-trip observations before trimming.
 Select the first and last scheduled stops before looking for actual times.
 The departure and arrival schedule must match `schedule_trip_start` and

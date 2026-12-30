@@ -1,12 +1,12 @@
 """Compute route-level running-time features from TIDES, windowed for ridership modeling.
 
 This is the *modeling-feature* counterpart to the trip running-time tables of
-``otp_runtime_from_tides.py``. Where that script diagnoses individual scheduled
+``otp_runtime.py``. Where that script diagnoses individual scheduled
 trips (per-trip stats, variation flags, day-of-week anomalies), this one rolls
 observed running time up to one value per route so it can be joined to other
 route-level tables.
 
-It runs in two stages, mirroring the OTP pipeline (``otp_runtime_from_tides.py`` ->
+It runs in two stages, mirroring the OTP pipeline (``otp_runtime.py`` ->
 ``otp_by_route.py``) but packaged in a single file with its own all-days panel
 (the exporter's route x month running times are split by day type):
 
@@ -144,7 +144,7 @@ class Config:
 
 # =============================================================================
 # LOADING & RUNTIME DERIVATION
-#   (mechanics mirror otp_runtime_from_tides.py; kept self-contained on purpose)
+#   (mechanics mirror otp_runtime.py; kept self-contained on purpose)
 # =============================================================================
 
 # TIDES identifies a performed trip by (service_date, trip_id_performed): the same
