@@ -1,0 +1,4 @@
+slot,route_id,trip_id_scheduled,start_date,end_date
+out,X,001,2026-01-01,2026-01-05
+out,X,101,2026-01-06,2026-01-31
+back,X,002,2026-01-01,2026-01-31

@@ -1,0 +1,12 @@
+option,period,slot,sequence,start_min,origin,destination,run_min,from_seq,to_seq,end_event,adjust_min,assumed_min,miles
+current,AM,out,1,360,A,B,10,1,2,departure,,,2
+current,AM,out,2,360,B,C,10,2,3,arrival,,,3
+current,AM,back,1,385,C,A,10,1,2,arrival,,,5
+extension,AM,out,1,360,A,B,10,1,2,departure,,,2
+extension,AM,out,2,360,B,C,10,2,3,arrival,,,3
+extension,AM,out,3,360,C,D,3,,,,,4,1
+extension,AM,back,1,385,D,C,3,,,,,4,1
+extension,AM,back,2,385,C,A,10,1,2,arrival,,,5
+recovery,AM,out,1,360,A,B,10,1,2,departure,,,2
+recovery,AM,out,2,360,B,C,10,2,3,arrival,,,3
+recovery,AM,back,1,388,C,A,10,1,2,arrival,,,5
