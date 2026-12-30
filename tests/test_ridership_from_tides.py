@@ -1644,3 +1644,29 @@ def test_other_routes_cannot_flag_or_drop_a_date(tmp_path: Path) -> None:
     dates = pd.read_csv(noisy / "date_classification.csv", dtype=str).set_index("service_date")
     assert (dates.loc[["2026-01-05", "2026-02-02"], "excluded"] == "False").all()
     assert any(p.parts[0] == "ridership" for p in map(Path, tables(noisy)))
+
+
+def test_monthly_folder_matches_single_files(tmp_path: Path) -> None:
+    """A shared folder of monthly files gives the same tables, and exact copies are ignored."""
+    folder = tmp_path / "monthly"
+    folder.mkdir()
+    for name, path in (("stop_visits", STOP_VISITS), ("trips_performed", TRIPS_PERFORMED)):
+        table = pd.read_csv(path, dtype=str, keep_default_na=False)
+        months = pd.to_datetime(table["service_date"]).dt.strftime("%Y-%m")
+        for month, part in table.groupby(months):
+            part.to_csv(folder / f"{name}_{month}.csv", index=False)
+    assert len(list(folder.iterdir())) > 2
+    first = min(folder.glob("stop_visits_*.csv"))
+    (folder / f"{first.stem} (1).csv").write_bytes(first.read_bytes())
+
+    tables = []
+    for label, visits, trips in (
+        ("single", STOP_VISITS, TRIPS_PERFORMED),
+        ("monthly", folder, folder),
+    ):
+        out = tmp_path / f"out_{label}"
+        args = ["--stop-visits", str(visits), "--trips-performed", str(trips), "--no-charts"]
+        assert target.main([*args, "--output-dir", str(out)]) == 0
+        tables.append({p.relative_to(out): p.read_bytes() for p in out.rglob("*.csv")})
+    assert tables[0]
+    assert tables[0] == tables[1]

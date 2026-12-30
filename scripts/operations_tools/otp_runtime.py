@@ -287,6 +287,8 @@ MIN_SCORED_VISITS: int = 20
 # before any trip running-time table is built (0.01 = 1%; 0 switches trimming off).
 # Trimmed trips are written to trip_runtime_outliers.csv. Segments are not trimmed.
 TRIM_FRAC: float = 0.01
+# Require actual trip bounds and scheduled terminal matches for whole-trip runtimes.
+REQUIRE_COMPLETE_TRIPS: bool = True
 # Percentiles (0-100) of the actual running time reported in every running-time
 # table, each as an actual_pNN_min column, beside the mean and median.
 RUNTIME_PERCENTILES: Sequence[float] = (1, 5, 85, 95, 99)
@@ -467,7 +469,7 @@ TRIP_DOW_FLAGS_FILENAME: str = "trip_runtime_dow_flags.csv"
 SEGMENT_OBSERVATIONS_FILENAME: str = "segment_runtime_observations.csv"
 DATE_CLASSIFICATION_FILENAME: str = "date_classification.csv"
 TRIP_COVERAGE_FILENAME: str = "trip_coverage.csv"
-RUN_LOG_FILENAME: str = "otp_runtime_from_tides_runlog.txt"
+RUN_LOG_FILENAME: str = "otp_runtime_runlog.txt"
 RUN_LOG_TITLE: str = "OTP AND RUNNING TIME FROM TIDES RUN LOG"
 
 # The CONFIGURATION placeholders, kept here so an edited path is never mistaken
@@ -641,6 +643,7 @@ class RunSettings(NamedTuple):
     monthly_coverage_warn_pct: float = MONTHLY_COVERAGE_WARN_PCT
     stop_visits_pattern: str = STOP_VISITS_PATTERN
     trips_performed_pattern: str = TRIPS_PERFORMED_PATTERN
+    require_complete_trips: bool = REQUIRE_COMPLETE_TRIPS
 
 
 class RunResult(NamedTuple):
@@ -1744,8 +1747,6 @@ def load_tides_table(path: Path, table: str, pattern: str) -> Tuple[pd.DataFrame
         InputDataError: If no file matches or a file cannot be read.
     """
     files = tides_input_files(path, pattern, table)
-    if len(files) == 1:
-        return load_tides_csv(files[0], table), files
 
     # Only files of equal size can be identical, so only those are hashed.
     sizes = [p.stat().st_size for p in files]
@@ -1772,10 +1773,13 @@ def load_tides_table(path: Path, table: str, pattern: str) -> Tuple[pd.DataFrame
     dates: Dict[Path, set[dt.date]] = {}
     for file in kept:
         frame = load_tides_csv(file, table)
+        # Concatenating first would fill absent keys with nulls, which pandas can join.
+        _require_columns(frame, ["service_date", "trip_id_performed"], str(file), "the join needs")
+        if len(kept) == 1:
+            return frame, kept
         frames.append(frame)
-        if "service_date" in frame.columns:
-            unique = pd.Series(frame["service_date"].dropna().unique())
-            dates[file] = set(_parse_dates(unique).dropna().dt.date)
+        unique = pd.Series(frame["service_date"].dropna().unique())
+        dates[file] = set(_parse_dates(unique).dropna().dt.date)
         logging.info("Read %d %s row(s) from %s.", len(frame), table, file.name)
 
     for file, frame in zip(kept[1:], frames[1:]):
@@ -1831,7 +1835,9 @@ def _parse_dates(values: pd.Series) -> pd.Series:
     """Parse a service_date column to midnight timestamps (NaT where unreadable)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        return pd.to_datetime(values, errors="coerce").dt.normalize()
+        # Pandas 2 otherwise applies the first month's format to every export.
+        fmt = "mixed" if _PANDAS_MAJOR >= 2 else None
+        return pd.to_datetime(values, format=fmt, errors="coerce").dt.normalize()
 
 
 def _casefolded(values: pd.Series, blank: str) -> pd.Series:
@@ -4093,11 +4099,14 @@ def _mode_or_median(series: pd.Series) -> float:
     return float(values.median())
 
 
-def compute_trip_runtimes(visits: pd.DataFrame) -> pd.DataFrame:
+def compute_trip_runtimes(
+    visits: pd.DataFrame, *, require_complete_trips: bool = False
+) -> pd.DataFrame:
     """Derive each performed trip's actual and scheduled running time.
 
-    The actual running time runs from the first actual departure to the last
-    actual arrival among the trip's served (not Skipped) stops; the scheduled one
+    The reports check the scheduled endpoints before measuring departure
+    to arrival. In compatibility mode, use the first and last available events
+    among the trip's served (not Skipped) stops. The scheduled running time
     covers the same two stops (scheduled departure, else arrival, at the first;
     scheduled arrival, else departure, at the last). A trip whose arrival stop does
     not come after its departure stop, or arrives no later than it departs, has no
@@ -4106,16 +4115,31 @@ def compute_trip_runtimes(visits: pd.DataFrame) -> pd.DataFrame:
 
     Args:
         visits: Stop visits with :func:`add_parsed_timestamps` columns.
+        require_complete_trips: Require valid actual trip times and check
+            that both observations match the trip's scheduled endpoints.
 
     Returns:
         One row per ``TRIP_KEY`` with ``actual_runtime_min``,
         ``scheduled_runtime_min`` and ``deviation_min`` (actual minus scheduled).
     """
     columns = [*TRIP_KEY, "actual_runtime_min", "scheduled_runtime_min", "deviation_min"]
-    work = _sorted_by_sequence(visits.loc[_not_skipped(visits)])
+    work = visits
+    if require_complete_trips:
+        # Pick the scheduled positions before inspecting the actual times. Even
+        # a skipped terminal sharing a scheduled minute with its neighbor counts.
+        if "schedule_relationship" in work:
+            rel = _casefolded(work["schedule_relationship"], "scheduled")
+            work = work.loc[rel.isin(["scheduled", "skipped"])]
+    else:
+        work = work.loc[_not_skipped(work)]
+    work = _sorted_by_sequence(work)
     work = work.assign(_pos=work.groupby(TRIP_KEY, sort=False).cumcount())
     dep = work["actual_departure_time_ts"].notna()
     arr = work["actual_arrival_time_ts"].notna()
+    if require_complete_trips:
+        served = _not_skipped(work)
+        dep &= served & ~work.duplicated(TRIP_KEY)
+        arr &= served & ~work.duplicated(TRIP_KEY, keep="last")
     first = work.loc[dep].groupby(TRIP_KEY, sort=False).head(1)
     last = work.loc[arr].groupby(TRIP_KEY, sort=False).tail(1)
     first = pd.DataFrame(
@@ -4151,6 +4175,32 @@ def compute_trip_runtimes(visits: pd.DataFrame) -> pd.DataFrame:
             n_unusable,
         )
     ends = ends.loc[usable]
+    if require_complete_trips:
+        fields = [
+            "schedule_trip_start",
+            "schedule_trip_end",
+            "actual_trip_start",
+            "actual_trip_end",
+        ]
+        _require_columns(visits, fields, "trips_performed", "--require-complete-trips needs")
+        bounds = visits[[*TRIP_KEY, *fields]].drop_duplicates(TRIP_KEY)
+        ends = ends.merge(bounds, on=TRIP_KEY, validate="one_to_one")
+        matches = (
+            ends["_sched_start"].eq(parse_timestamps(ends["schedule_trip_start"]))
+            & ends["_sched_end"].eq(parse_timestamps(ends["schedule_trip_end"]))
+            & ends["_sched_end"].gt(ends["_sched_start"])
+            & parse_timestamps(ends["actual_trip_end"]).gt(
+                parse_timestamps(ends["actual_trip_start"])
+            )
+        )
+        if len(matches) and not matches.any():
+            logging.warning(
+                "No runtimes passed the endpoint check. Review the feed's timing definitions."
+            )
+        logging.info(
+            "Excluded %d runtimes with missing or mismatched trip endpoints.", (~matches).sum()
+        )
+        ends = ends.loc[matches]
     if ends.empty:
         return pd.DataFrame(columns=columns)
     out = ends[TRIP_KEY].copy()
@@ -5371,6 +5421,15 @@ def run(settings: RunSettings) -> RunResult:
     trips, trip_files = load_tides_table(
         settings.trips_performed_path, "trips_performed", settings.trips_performed_pattern
     )
+    if "trip_runtime" in measures and not settings.require_complete_trips:
+        logging.warning("Endpoint checks disabled. Trip runtimes may include partial trips.")
+    if settings.require_complete_trips and "trip_runtime" in measures:
+        _require_columns(
+            trips,
+            ["schedule_trip_start", "schedule_trip_end", "actual_trip_start", "actual_trip_end"],
+            "trips_performed",
+            "--require-complete-trips needs",
+        )
     if settings.routes_to_include or settings.routes_to_exclude:
         _require_columns(trips, ["route_id"], "trips_performed", "the route filters need")
     # Limit both tables before any date statistic, so other routes cannot flag a date.
@@ -5555,7 +5614,9 @@ def run(settings: RunSettings) -> RunResult:
     trip_observations = trip_outliers = trip_flags = dow_flags = pd.DataFrame()
     trip_rows = pd.DataFrame()
     if "trip_runtime" in measures:
-        per_trip = compute_trip_runtimes(visits)
+        per_trip = compute_trip_runtimes(
+            visits, require_complete_trips=settings.require_complete_trips
+        )
         if per_trip.empty:
             logging.warning("No trip has a running time; the trip running-time tables are skipped.")
         else:
@@ -5717,6 +5778,7 @@ def run(settings: RunSettings) -> RunResult:
         f"Monthly corridors:  {dict(corridors)!r}",
         "Monthly coverage:   denominator = eligible trips listed in TIDES; "
         "numerator = listed trips with at least one scored visit (not GTFS schedule coverage).",
+        f"Require matching trip endpoints: {settings.require_complete_trips}",
         f"Running time:       trim {settings.trim_frac:g} per tail; percentiles "
         f"{', '.join(f'{p:g}' for p in settings.percentiles)}; segments between "
         f"{'timepoints' if settings.segment_timepoints_only else 'served stops'}",
@@ -5979,6 +6041,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Warn below this percentage of eligible listed TIDES trips with scored visits.",
     )
     p.add_argument(
+        "--require-complete-trips",
+        action=argparse.BooleanOptionalAction,
+        default=REQUIRE_COMPLETE_TRIPS,
+        help="Verify trip endpoints. --no-require-complete-trips allows partial runtimes.",
+    )
+    p.add_argument(
         "--trim-frac",
         type=float,
         default=TRIM_FRAC,
@@ -6057,6 +6125,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             timepoints_only=args.timepoints_only,
             export_stop_flags=args.stop_flags,
             trim_frac=args.trim_frac,
+            require_complete_trips=args.require_complete_trips,
             percentiles=tuple(args.percentiles),
             export_charts=args.charts,
             export_monthly_reports=args.monthly_reports,

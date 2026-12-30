@@ -5,6 +5,7 @@ starts outside the extracted package. Run the cell once for all configured
 reports. Keep scripts, planning_settings and the individual feed ZIPs on disk.
 Set clever_folder in input_paths.txt to convert nested CLEVER exports before OTP.
 Stop Visit Events enables OTP. Ridership requires separate APC-equipped TIDES.
+Set max_load_workbook for an independent trip load check using express_routes.txt.
 
 Each run has a new output folder. In a notebook, run_folder, run_summary
 and exit_code remain available in later cells. The terminal also supports
@@ -67,9 +68,12 @@ DEFAULTS = {
         "projected_epsg": "2248",
         "stop_key": "stop_code",
         "route_key": "auto",
+        "bus_seats": "39",
     },
     "service_standards": {
         "otp_target_pct": "85",
+        "express_load_factor_limit": "1.00",
+        "local_load_factor_limit": "1.25",
         "min_spacing_ft": "1000",
         "long_spacing_ft": "1500",
         "coverage_miles": "0.25",
@@ -86,6 +90,7 @@ DEFAULTS = {
         "trips_performed": "",
         "clever_folder": "",
         "clever_crosswalk": "",
+        "max_load_workbook": "",
         "demographics": "",
         "census_csv": "",
         "census_shp": "",
@@ -110,6 +115,7 @@ DEFAULTS = {
         "allow_unfiltered_census": "false",
         "coverage_service_ids": "",
         "stop_scope": "all_stops",
+        "route_stop_inventory": "off",
     },
 }
 OPERATING = "operating_non_revenue_routes"
@@ -187,7 +193,7 @@ GUIDE = {
 # A group marked "prepared OR raw" takes either option. Fill in one and leave the other blank.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, spatial, coverage, changes, history, facilities
+# qa, scheduled, operations, ridership, crowding, spatial, coverage, changes, history, facilities
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
@@ -198,11 +204,16 @@ GUIDE = {
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # Set allow_unfiltered_census to true only to allow all counties with no codes.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
+# route_stops can add stop_inventory.csv. Choose off, served, all or passenger.
+# passenger keeps unscheduled stops and omits stops used only by non_revenue_routes.txt.
 """,
     "agency_settings": """# stop_key = stop_code or stop_id. Use a projected EPSG in feet.
 # route_key = auto, route_id or route_short_name sets how route lists are read.
+# bus_seats is the seated capacity for every trip in max_load. Check the example value.
 """,
-    "service_standards": "# Short and long spacing are separate tests. OTP is a percent.\n",
+    "service_standards": """# Short and long spacing are separate tests. OTP is a percent.
+# Load limits are passengers per seat. Routes outside express_routes.txt use the local limit.
+""",
 }
 # Comments written above input_paths keys. Keep them in DEFAULTS key order.
 INPUT_GROUPS = {
@@ -224,11 +235,15 @@ INPUT_GROUPS = {
 """,
     "stop_visits": """
 # --- Operations: prepared TIDES OR raw CLEVER exports ---
-# Prepared: TIDES accepts CSV or Parquet files.
+# Prepared: TIDES accepts CSV or Parquet files, or a folder of monthly files.
 """,
     "clever_folder": """\
 # Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.
 # clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
+""",
+    "max_load_workbook": """
+# --- Crowding (optional, independent of TIDES) ---
+# One single-sheet Statistics by Route and Trip .xlsx for the reporting period.
 """,
     "demographics": """
 # --- Coverage: prepared demographics OR raw Census ---
@@ -269,7 +284,9 @@ JOBS = {
     "archive": Job("history", "field_tools/gtfs_service_change_dates", "pandas openpyxl"),
     "calendar": Job("qa", "gtfs_data_quality/gtfs_calendar_inspector", needs="exclusions"),
     "headways": Job("scheduled", "gtfs_exports/headway_span_exporter", needs="exclusions"),
-    "route_stops": Job("scheduled", "gtfs_exports/route_stops_exporter", needs="exclusions"),
+    "route_stops": Job(
+        "scheduled", "gtfs_exports/route_stops_exporter", needs="exclusions route_stop_inventory"
+    ),
     "interlining": Job(
         "scheduled", "gtfs_exports/interlined_routes_exporter", needs="blocks exclusions"
     ),
@@ -284,7 +301,7 @@ JOBS = {
     ),
     "otp": Job(
         "operations",
-        "operations_tools/otp_runtime_from_tides",
+        "operations_tools/otp_runtime",
         "pandas matplotlib",
         "tides times holidays exclusions period otp_target tides_routes",
     ),
@@ -293,6 +310,12 @@ JOBS = {
         "ridership_tools/ridership_from_tides",
         "pandas matplotlib",
         "tides apc holidays exclusions period tides_routes",
+    ),
+    "max_load": Job(
+        "crowding",
+        "ridership_tools/load_factor_monitor",
+        "pandas openpyxl",
+        "max_load exclusions express",
     ),
     "spacing": Job(
         "spatial", "stop_analysis/stop_spacing_flagger_{gis}", needs="shapes exclusions gis spacing"
@@ -335,15 +358,20 @@ INCOME_LIMITS = (
     150000,
     200000,
 )
+TITLE_VI_THRESHOLDS = {
+    "major_service_change_pct": ("Major service change", "%"),
+    "disparate_impact_pct_points": ("Disparate impact", " percentage points"),
+    "disproportionate_burden_pct_points": ("Disproportionate burden", " percentage points"),
+}
 # Blank thresholds mean no agency rule. Keep suggested values in comments only.
 OPTIONAL_PROFILE_SETTINGS = {
     "agency_settings": {
         "fiscal_year_start_month": "",
-        "spare_ratio_pct": "",
         "layover_in_revenue_hours": "true",
         "low_income_cutoff": "",
         "title_vi_service_area": "",
         "title_vi_geography": "block_group",
+        **dict.fromkeys(TITLE_VI_THRESHOLDS, ""),
     },
     "service_standards": {
         "min_daily_trips": "",
@@ -356,14 +384,18 @@ OPTIONAL_PROFILE_SETTINGS = {
     },
 }
 OPTIONAL_PROFILE_GUIDE = {
-    "agency_settings": """# Optional examples. Omit spare_ratio_pct to report PVR alone.
+    "agency_settings": """# Optional operating rules.
 # fiscal_year_start_month = 7
-# spare_ratio_pct = 20
 # layover_in_revenue_hours = true
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg
 # title_vi_geography = block_group
+# Optional Title VI review thresholds. Blank or omitted disables each rule.
+# Enter percent change for service and percentage points for equity gaps.
+# major_service_change_pct =
+# disparate_impact_pct_points =
+# disproportionate_burden_pct_points =
 """,
     "service_standards": """# Optional examples for the pre-service review. Set only adopted rules.
 # Minimum passenger trips per stop on the selected weekday. Blank disables the check.
@@ -380,6 +412,11 @@ min_daily_trips =
 
 # Settings files written before a key existed fall back to its default.
 OPTIONAL_SETTINGS = {
+    "route_stop_inventory",
+    "bus_seats",
+    "express_load_factor_limit",
+    "local_load_factor_limit",
+    "max_load_workbook",
     "census_csv",
     "census_shp",
     "allow_unfiltered_census",
@@ -422,12 +459,19 @@ def templates(folder: Path, sample: bool = False) -> None:
         notes = INPUT_GROUPS if name == "input_paths" else {}
         files[name] = GUIDE[name] + "".join(
             notes.get(k, "")
-            + (f'{k} = ""\n' if k.startswith(("clever_", "census_")) and not v else f"{k} = {v}\n")
+            + (
+                f'{k} = ""\n'
+                if k.startswith(("clever_", "census_", "max_load_")) and not v
+                else f"{k} = {v}\n"
+            )
             for k, v in settings.items()
         )
         files[name] += OPTIONAL_PROFILE_GUIDE.get(name, "")
     for name in LISTS:
         files[name] = "# One route per line, read as set by route_key in agency_settings.txt.\n"
+    files["non_revenue_routes"] += (
+        "# Use a trailing * for a prefix, e.g. 9999*. Also filters raw CLEVER exports.\n"
+    )
     files[OPERATING] = (
         "# Subset of non_revenue_routes.txt for hours and pre-service PVR.\n"
         "# List only isolated internal operating blocks, one route per line.\n"
@@ -474,6 +518,18 @@ def current_feed(path: Path) -> Path:
     return candidates[0].resolve()
 
 
+def title_vi_threshold_met(cfg: Mapping[str, str], key: str, value: float) -> bool | None:
+    """Test one signed percent change or adverse gap. None means the rule is disabled."""
+    if key not in TITLE_VI_THRESHOLDS:
+        raise ValueError(f"Unknown Title VI threshold: {key}")
+    if not cfg.get(key):
+        return None
+    if not math.isfinite(value):
+        raise ValueError(f"Expected a finite measurement for {key}.")
+    change = abs(value) if key == "major_service_change_pct" else value
+    return change >= float(cfg[key])
+
+
 def read_settings(
     folder: Path, sections: Sequence[str], *, allow_partial: bool = False
 ) -> dict[str, str]:
@@ -486,6 +542,9 @@ def read_settings(
         for line in lines(path):
             key, sep, value = line.partition("=")
             key = key.strip().lower()
+            # Keep older agency profiles usable without carrying retired settings into runs.
+            if sep and section == "agency_settings" and key == "spare_ratio_pct":
+                continue
             if not sep or (key not in defaults and key not in optional) or key in cfg:
                 raise ValueError(f"{path.name}: duplicate or unknown setting {key!r}")
             cfg[key] = value.strip().strip('"')
@@ -499,6 +558,15 @@ def read_settings(
         elif missing:
             raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
     if "agency_settings" in sections:
+        for key in TITLE_VI_THRESHOLDS:
+            if not cfg[key]:
+                continue
+            try:
+                threshold = float(cfg[key])
+            except ValueError:
+                threshold = math.nan
+            if not math.isfinite(threshold) or not 0 < threshold <= 100:
+                raise ValueError(f"{key} must be greater than 0 and at most 100, or blank.")
         if cfg["stop_key"] not in {"stop_code", "stop_id"}:
             raise ValueError("stop_key must be one of ['stop_code', 'stop_id']")
         if cfg["route_key"] not in ROUTE_KEYS:
@@ -665,7 +733,14 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         if positive("min_spacing_ft") >= positive("long_spacing_ft"):
             raise ValueError("min_spacing_ft must be below long_spacing_ft.")
 
+    def max_load() -> None:
+        if not cfg["bus_seats"].isdecimal() or int(cfg["bus_seats"]) <= 0:
+            raise ValueError("Set bus_seats to a positive whole number in agency_settings.txt.")
+        positive("express_load_factor_limit")
+        positive("local_load_factor_limit")
+
     checks = {
+        "max_load": max_load,
         "period": period,
         "gis": gis,
         "spacing": spacing,
@@ -674,6 +749,9 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
         "tods_flag": lambda: choice("tods_movements_complete", {"true", "false"}),
         "layover_policy": lambda: choice("layover_in_revenue_hours", {"true", "false"}),
         "stop_scope": lambda: choice("stop_scope", {"all_stops", "after_routes"}),
+        "route_stop_inventory": lambda: choice(
+            "route_stop_inventory", {"off", "served", "all", "passenger"}
+        ),
     }
     problems = {}
     for need, check in checks.items():
@@ -684,10 +762,26 @@ def setting_problems(cfg: dict[str, str]) -> dict[str, str]:
     return problems
 
 
-def route_matches(entry: str, routes: dict[str, str], key: str) -> set[str]:
+def route_entries(path: Path) -> list[str]:
+    """Read route lists, accepting a prefix only on the non-revenue list."""
+    entries = [line.partition("#")[0].strip() for line in lines(path)]
+    if path.stem == "non_revenue_routes":
+        for entry in entries:
+            if entry == "*" or "*" in entry[:-1]:
+                raise ValueError(f"Use an exact route or a prefix with one trailing *: {entry!r}")
+    return entries
+
+
+def route_matches(
+    entry: str, routes: dict[str, str], key: str, *, prefix: bool = False
+) -> set[str]:
     """Return the route_ids a route-list entry names under the route_key setting."""
-    by_id = {entry} & routes.keys()
-    by_name = {r for r, s in routes.items() if s == entry}
+    if prefix:
+        by_id = {r for r in routes if r.startswith(entry[:-1])}
+        by_name = {r for r, s in routes.items() if s.startswith(entry[:-1])}
+    else:
+        by_id = {entry} & routes.keys()
+        by_name = {r for r, s in routes.items() if s == entry}
     if key == "route_id":
         return by_id
     if key == "route_short_name":
@@ -719,6 +813,8 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("operations")
         elif cfg["stop_visits"] or cfg["trips_performed"]:
             profiles.update(("operations", "ridership"))
+        if cfg.get("max_load_workbook"):
+            profiles.add("crowding")
         if cfg["demographics"] or raw_census(cfg):
             profiles.add("coverage")
         if cfg["proposed_gtfs"]:
@@ -801,15 +897,21 @@ class Feed:
     frequencies: bool = False
 
 
+def feed_routes(path: Path) -> dict[str, str]:
+    """Read just the route IDs and short names for route-list resolution."""
+    routes = {}
+    for row in rows(path, "routes.txt", "route_id"):
+        rid = row["route_id"]
+        if not rid or rid in routes:
+            raise ValueError(f"Missing or duplicate route_id {rid!r}")
+        routes[rid] = row.get("route_short_name", "")
+    return routes
+
+
 def inspect_feed(path: Path, key: str) -> Feed:
     """Check core GTFS tables, service range, blocks and the chosen stop key."""
     files = names(path)
-    feed = Feed()
-    for row in rows(path, "routes.txt", "route_id"):
-        rid = row["route_id"]
-        if not rid or rid in feed.routes:
-            raise ValueError(f"Missing or duplicate route_id {rid!r}")
-        feed.routes[rid] = row.get("route_short_name", "")
+    feed = Feed(routes=feed_routes(path))
     blanks = 0
     for row in rows(path, "trips.txt", "route_id service_id trip_id"):
         tid = row["trip_id"]
@@ -982,12 +1084,29 @@ def _parquet_rows(
         raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
 
 
-def _inspect_rows(path: Path, keys: str, optional: str) -> Iterator[dict[str, str]]:
+def _table_files(path: Path, stem: str) -> list[Path]:
+    """Return a table file, or a folder's files whose names contain the table name."""
+    if not path.is_dir():
+        return [path]
+    files = sorted(
+        p
+        for p in path.iterdir()
+        if p.is_file() and stem in p.name.casefold() and p.suffix.casefold() in {".csv", ".parquet"}
+    )
+    if not files:
+        raise ValueError(f"No {stem} CSV or Parquet file in {path}")
+    if len({p.suffix.casefold() for p in files}) > 1:
+        raise ValueError(f"Both CSV and Parquet match {stem} in {path}. Keep one format.")
+    return files
+
+
+def _inspect_rows(path: Path, keys: str, optional: str, stem: str = "") -> Iterator[dict[str, str]]:
     """Read only the fields needed by the TIDES preflight from Parquet."""
-    if path.suffix.casefold() == ".parquet":
-        yield from _parquet_rows(path, keys, set((keys + " " + optional).split()))
-    else:
-        yield from rows(path.parent, path.name, keys)
+    for file in _table_files(path, stem):
+        if file.suffix.casefold() == ".parquet":
+            yield from _parquet_rows(file, keys, set((keys + " " + optional).split()))
+        else:
+            yield from rows(file.parent, file.name, keys)
 
 
 def tides_routes(cfg: dict[str, str], inv: Inventory) -> list[str]:
@@ -1029,7 +1148,9 @@ def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
     revenue = set()
     unknown = set()
     dates = set()
-    for row in _inspect_rows(trips, keys + " route_id", "schedule_relationship trip_type"):
+    for row in _inspect_rows(
+        trips, keys + " route_id", "schedule_relationship trip_type", "trips_performed"
+    ):
         if row.get("schedule_relationship", "").lower() == "canceled":
             continue
         if (row.get("trip_type") or "In service").lower() != "in service":
@@ -1064,6 +1185,7 @@ def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
         "timepoint schedule_arrival_time actual_arrival_time "
         "schedule_departure_time actual_departure_time "
         "boarding_1 boarding_2 alighting_1 alighting_2",
+        "stop_visits",
     ):
         day = service_day(row["service_date"])
         if (day, row["trip_id_performed"]) not in revenue:
@@ -1318,7 +1440,7 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             except ERRORS as exc:
                 inv.block("holidays", f"holidays.txt: {exc}")
             continue
-        # Express routes feed coverage only. Event routes matter only when excluded.
+        # Express routes feed coverage and load checks. Events matter only when excluded.
         need = "express" if name == "express_routes" else "exclusions"
         if name == OPERATING:
             need = "tods"
@@ -1327,18 +1449,24 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
         problems = []
         resolved = set()
         try:
-            entries = [line.split("#", 1)[0].strip() for line in lines(path)]
+            entries = route_entries(path)
         except ERRORS as exc:
             entries = []
             problems.append(f"{name}.txt: {exc}")
         for entry in entries:
-            matches = route_matches(entry, feed.routes, key)
+            prefix = name == "non_revenue_routes" and entry.endswith("*")
+            matches = route_matches(entry, feed.routes, key, prefix=prefix)
             if not matches:
                 status = "no match"
+                if name == "express_routes" and "max_load" in needed:
+                    inv.block(
+                        "max_load",
+                        f"Check express_routes.txt and route_key. No match for {entry!r}.",
+                    )
                 if name == OPERATING:
                     problems.append(f"{name}.txt: unknown operating route {entry!r}.")
                 feed.notes.append(f"{name}: no {ROUTE_KEYS[key]} matches {entry}")
-            elif key == "auto" and len(matches) > 1:
+            elif key == "auto" and len(matches) > 1 and not prefix:
                 status = "ambiguous"
                 problems.append(
                     f"{name}.txt: {entry!r} matches routes {sorted(matches)}. "
@@ -1579,6 +1707,8 @@ else:
         if not hasattr(module, key):
             raise ValueError("Script no longer defines " + key)
         setattr(module, key, value)
+    if sys.argv[3:] == ["--check-only"]:
+        raise SystemExit(module.main(validate_only=True))
     raise SystemExit(module.main())
 """
 
@@ -1646,7 +1776,18 @@ def arguments(
                 f"Excluded route short names {clash} equal retained route_ids, "
                 "so route_stops would select the excluded routes too."
             )
-        args = ["--gtfs-path", gtfs, *output, "--routes", *eligible]
+        args = ["--gtfs-path", gtfs, *output]
+        scope = cfg["route_stop_inventory"]
+        if scope != "off":
+            args += [
+                "--stop-inventory",
+                "all" if scope == "passenger" else scope,
+                "--primary-stop-key",
+                cfg["stop_key"],
+            ]
+            if scope == "passenger" and inv.routes["non_revenue_routes"]:
+                args += ["--inventory-non-revenue-ids", *inv.routes["non_revenue_routes"]]
+        args += ["--routes", *eligible]
     elif name == "interlining":
         args = ["--gtfs-path", gtfs, *output]
     elif name == "hours":
@@ -1712,6 +1853,35 @@ def arguments(
             args += ["--routes-include", *tides_routes(cfg, inv)]
         if inv.excluded:
             args += ["--routes-exclude", *inv.excluded]
+    elif name == "max_load":
+        source = Path(cfg["max_load_workbook"])
+        if not source.is_file() or source.suffix.lower() != ".xlsx":
+            raise ValueError(
+                "Set max_load_workbook in input_paths.txt to a Statistics by Route and Trip .xlsx."
+            )
+        express = set(inv.routes["express_routes"]).intersection(eligible)
+        labels = {inv.feed.routes[r] for r in express}
+        local = {inv.feed.routes[r] for r in eligible if r not in express}
+        if "" in labels or labels & local:
+            raise ValueError(
+                "Check express_routes.txt. Use distinct nonblank short names for express and local."
+            )
+        workbook = dest / (source.stem + "_processed.xlsx")
+        opts = dict(
+            INPUT_FILE=str(source),
+            OUTPUT_DIR=out,
+            OUTPUT_FILE=str(workbook),
+            VIOLATION_LOG_FILE=str(dest / "load_flags.txt"),
+            WRITE_VIOLATION_LOG=True,
+            BUS_CAPACITY=int(cfg["bus_seats"]),
+            EXPRESS_ROUTES_FILE="",
+            LOWER_LIMIT_ROUTES=sorted(labels),
+            LOWER_LOAD_FACTOR_LIMIT=float(cfg["express_load_factor_limit"]),
+            HIGHER_LOAD_FACTOR_LIMIT=float(cfg["local_load_factor_limit"]),
+            GTFS_SHORT_NAMES=sorted(set(inv.feed.routes.values())),
+            FILTER_IN_ROUTES=[],
+            FILTER_OUT_ROUTES=excluded_short_names(inv),
+        )
     elif name == "stop_survey":
         opts = dict(
             GTFS_PATH=gtfs,
@@ -1874,8 +2044,10 @@ def command(
     gis = gis_backend(cfg, available)
     required = set(job.modules.split())
     if name in {"otp", "ridership", "tides_qaqc"} and any(
-        Path(cfg.get(k, "")).suffix.casefold() == ".parquet"
+        file.suffix.casefold() == ".parquet"
         for k in ("stop_visits", "trips_performed")
+        if cfg.get(k)
+        for file in _table_files(Path(cfg[k]), k)
     ):
         required.add("pyarrow")
     if spatial:
@@ -1978,8 +2150,21 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
                 "with --current, --feeds-dir and --output-dir or repeat --validate-only."
             )
             return
+        if report.job == "max_load" and result.returncode == 2:
+            report.status = "BLOCKED"
+            report.detail = (
+                log.read_text(encoding="utf-8", errors="replace").strip().rpartition("\n")[2]
+                or "Check max_load/console.log."
+            )
+            return
         if result.returncode:
             raise RuntimeError(f"Child exit {result.returncode}. See {report.job}/console.log")
+        if report.job == "max_load":
+            if cmd[-1] == "--check-only":
+                report.status = "READY"
+                return
+            with (dest / "load_flags.txt").open(encoding="utf-8") as flags:
+                report.detail = flags.readline().strip() + " See max_load/load_flags.txt."
         if report.job == "census" and not complete_shapefile(dest / "joined.shp"):
             raise RuntimeError("Missing joined.shp or its sidecars. Check census/console.log.")
         if not any(
@@ -2018,6 +2203,24 @@ def save_summary(path: Path, reports: list[Report]) -> None:
     temp.replace(path)
 
 
+def clever_exclusions(cfg: dict[str, str], folder: Path) -> list[str]:
+    """Resolve short names before conversion, retaining CLEVER-only route IDs."""
+    path = folder / "non_revenue_routes.txt"
+    entries = route_entries(path) if path.exists() else []
+    key = cfg["route_key"]
+    if not entries or key == "route_id":
+        return entries
+    routes = feed_routes(Path(cfg["gtfs"]))
+    rules = set(entries) if key == "auto" else set()
+    for entry in entries:
+        prefix = entry.endswith("*")
+        matches = route_matches(entry, routes, key, prefix=prefix)
+        if key == "auto" and len(matches) > 1 and not prefix:
+            raise ValueError(f"{entry!r} matches routes {sorted(matches)}. Set route_key.")
+        rules.update(matches)
+    return sorted(rules)
+
+
 def prepare_clever(
     root: Path,
     source: Path,
@@ -2043,6 +2246,9 @@ def prepare_clever(
         cfg["period_start"],
         "--end",
         cfg["period_end"],
+        "--no-by-month",
+        "--csv",
+        "--no-parquet",
     ]
     if cfg["clever_routes"]:
         cmd.extend(["--routes", *split(cfg["clever_routes"])])
@@ -2059,7 +2265,15 @@ def prepare_clever(
         report.status = "BLOCKED"
         report.detail = setting_problems(cfg)["period"]
     else:
-        execute(report, cmd, destination, cfg)
+        try:
+            rules = clever_exclusions(cfg, run / "settings")
+        except ERRORS as exc:
+            report.status = "BLOCKED"
+            report.detail = f"non_revenue_routes.txt: {exc}"
+        else:
+            if rules:
+                cmd.extend(["--non-revenue-routes", *rules])
+            execute(report, cmd, destination, cfg)
         receipt = destination / "conversion.json"
         if receipt.is_file():
             try:
@@ -2241,7 +2455,7 @@ def run_batch(
                         commands[name] = cmd
                     else:
                         commands[name] = command(name, cfg, inv, root, snapshot, run / name)
-                    if name == "archive" and validate:
+                    if name in {"archive", "max_load"} and validate:
                         commands[name].append("--check-only")
                 except (*ERRORS, subprocess.SubprocessError) as exc:
                     issues.append(str(exc))
@@ -2285,8 +2499,8 @@ def run_batch(
         LOG.warning("Unable to write %s", sidecar)
     if validate:
         for report in reports:
-            if report.job == "archive" and report.status == "READY":
-                execute(report, commands["archive"], run / "archive", cfg)
+            if report.job in {"archive", "max_load"} and report.status == "READY":
+                execute(report, commands[report.job], run / report.job, cfg)
                 if report.status == "SUCCESS":
                     report.status = "READY"
     save_summary(summary, reports)
@@ -2334,6 +2548,8 @@ def run_batch(
                     report.warnings,
                     report.seconds,
                 )
+                if report.job == "max_load" and not _PASTED:
+                    LOG.info("max_load | %s", report.detail)
                 save_summary(summary, reports)
     LOG.info("Summary: %s", summary)
     states = {r.status for r in reports}
@@ -2434,6 +2650,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     encoding="utf-8",
                 )
             cfg = settings_from(folder)
+            if args.sample:
+                cfg["max_load_workbook"] = str(
+                    root
+                    / "tests/fixtures/avl_apc_exports/mock_statistics_by_route_and_trip_dc.xlsx"
+                )
             if args.resume_coverage:
                 if args.only and args.only != "coverage":
                     raise ValueError(
@@ -2537,6 +2758,9 @@ def show_notebook_results(folder: Path) -> Any:
     for row in rows:
         if row["status"] in ("FAILED", "BLOCKED"):
             sys.stdout.write(f"{row['job']} {row['status']}. {row['detail']}\n")
+        if row["job"] == "max_load" and row["status"] == "SUCCESS":
+            sys.stdout.write(f"max_load | {row['detail']}\n")
+            continue
         if row["job"] in {"coverage", "census"} and row["folder"]:
             log = folder / row["folder"] / "console.log"
             if row["status"] == "FAILED":

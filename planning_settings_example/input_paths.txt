@@ -18,13 +18,17 @@ proposed_gtfs =
 tods = 
 
 # --- Operations: prepared TIDES OR raw CLEVER exports ---
-# Prepared: TIDES accepts CSV or Parquet files.
+# Prepared: TIDES accepts CSV or Parquet files, or a folder of monthly files.
 stop_visits = 
 trips_performed = 
 # Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.
 # clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
 clever_folder = ""
 clever_crosswalk = ""
+
+# --- Crowding (optional, independent of TIDES) ---
+# One single-sheet Statistics by Route and Trip .xlsx for the reporting period.
+max_load_workbook = ""
 
 # --- Coverage: prepared demographics OR raw Census ---
 # Prepared: a joined demographics shapefile.

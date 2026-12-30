@@ -181,8 +181,34 @@ def test_run_keeps_routes_whose_scheduled_trip_ids_are_blank(tmp_path: Path) -> 
         output_dir=tmp_path / "out",
         window_months=0,
         min_obs_per_month=1,
+        # This minimal legacy fixture has no schedule timestamps.
+        require_complete_trips=False,
     )
     panel = target.run(cfg)["panel"].set_index("route_id")
     assert sorted(panel.index) == ["101", "202", "303"]
     assert panel.loc["101", "runtime_mean_min"] == pytest.approx(10.0)
     assert panel.loc["202", "runtime_mean_min"] == pytest.approx(60.0)
+
+
+def test_monthly_folder_matches_single_files(
+    tmp_path: Path, joined: pd.DataFrame, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Monthly files combine to the same runtimes, even with a repeated month."""
+    for name, path in (("stop_visits", STOP_VISITS), ("trips_performed", TRIPS_PERFORMED)):
+        table = pd.read_csv(path, dtype=str)
+        months = pd.to_datetime(table["service_date"]).dt.strftime("%Y-%m")
+        for month, part in table.groupby(months):
+            part.to_csv(tmp_path / f"{name}_{month}.csv", index=False)
+    first = min(tmp_path.glob("stop_visits_*.csv"))
+    (tmp_path / f"{first.stem}_copy.csv").write_bytes(first.read_bytes())
+    runtimes = target.compute_trip_runtimes(target.load_stop_visits(tmp_path))
+    result = target.join_route_attributes(runtimes, target.load_trips_performed(tmp_path))
+    keys = target.TRIP_KEY
+    pd.testing.assert_frame_equal(
+        result.sort_values(keys, ignore_index=True), joined.sort_values(keys, ignore_index=True)
+    )
+    assert "appear in more than one stop_visits file" in caplog.text
+
+    (tmp_path / "stop_visits_extra.parquet").write_bytes(b"")
+    with pytest.raises(ValueError, match="Both CSV and Parquet"):
+        target.load_stop_visits(tmp_path)

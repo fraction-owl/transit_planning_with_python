@@ -139,6 +139,31 @@ Routes qualify when at least one-third of trip-weighted revenue miles cross area
 
 Filter `title_vi_routes.csv` or `title_vi_stops.csv` on `impacted_minority` to find changed features that qualified in either feed. Route changes follow the route workbook, including rekeys. Stops use the selected stop key, inventory changes, weekday service changes and changes to the set of routes across all service days. A blank classification means no active service on that side. The paired tables mark features outside Census coverage as unclassified. These are screening groups for monitoring. A formal equity analysis also needs the agency's policies, affected users and impact tests.
 
+### Optional Title VI thresholds
+
+Set each adopted threshold independently in `agency_settings.txt`. Use numbers
+greater than zero and at most 100, without a percent sign. Omit a key or leave it
+blank to disable that test. These values are illustrative.
+
+```text
+major_service_change_pct = 25
+disparate_impact_pct_points = 10
+disproportionate_burden_pct_points = 10
+```
+
+The pre-service review lists configured thresholds for reference. It does not
+compute policy impacts or change the existing schedule and alignment flags.
+
+For a calculated measure, call `title_vi_threshold_met(cfg, key, value)` in
+`run_planning_tools.py` with a validated profile. Equality counts. A disabled
+rule returns `None`. For major changes, pass the signed percent change for each
+agency-defined measure separately. Both a 25% gain and a 25% cut meet the
+example threshold. Handle zero baselines according to agency policy before calling.
+For equity tests, pass the signed difference in percentage points with positive
+values indicating adverse effects. For example, if a cut affects a route with a
+60% minority share against a 50% benchmark, pass 10. Reverse the subtraction for
+a benefit under a policy that tests for underrepresentation among beneficiaries.
+
 ### Optional agency rules and operating checks
 
 Create a profile with `python run_planning_tools.py --init` or use an existing one. The pre-check reads `agency_settings.txt`, `service_standards.txt`, the two non-revenue route lists and optional Census inputs. The feeds still come from the command line. Use `--primary-stop-key` to override the profile's `stop_key`.
@@ -154,14 +179,13 @@ The new rules in [agency_settings.txt](planning_settings_example/agency_settings
 | File | Setting | How the runner uses it |
 | --- | --- | --- |
 | `agency_settings.txt` | `fiscal_year_start_month` | Omit to keep calendar dates only. Set 1–12 to add `fiscal_year` to `operating_days.csv`, labeled by ending year. With 7, July 1, 2026 through June 30, 2027 fall in FY2027. Dates, hours and PVR stay unchanged. |
-| `agency_settings.txt` | `spare_ratio_pct` | Leave unset for raw PVR alone. With a value, spares equal PVR times the percent divided by 100, rounded up. Estimated fleet equals PVR plus spares. Zero explicitly requests no spares. |
 | `agency_settings.txt` | `layover_in_revenue_hours` | Defaults to `true`. Set to `false` to omit same-place layover from vehicle revenue hours in both the pre-check and the batch hours report. |
 | `service_standards.txt` | `min_daily_trips` | Blank by default. A positive integer enables the [per-stop minimum and additional coverage comparison](#systemwide-demographics-and-title-vi). |
 | `service_standards.txt` | `min_layover_minutes`, `min_interline_minutes` | Separate minimums for same-route and route-changing turns. Each applies only when supplied. |
 | `service_standards.txt` | `recovery_basis` | `running_time` (default) divides the layover by the preceding trip duration. `cycle_time` divides by that duration plus layover. Multiply by 100 to get percent. |
 | `service_standards.txt` | `min_recovery_pct`, `target_recovery_pct`, `max_recovery_pct` | Set any combination in increasing or equal order. The target has its own comparison. Unset rules leave checks blank. |
 
-Open `operating_days.csv` for each active service date, including weekends and calendar exceptions. PVR counts simultaneous block spans from first departure to last arrival. A block ending as another starts counts once. Scheduled trip hours include designated internal trips. Vehicle revenue hours exclude those trips. Blocks can include long gaps, and GTFS may omit garage movements. Use the standalone PVR and hours reports with TODS for detailed movement analysis.
+Open `operating_days.csv` for each active service date, including weekends and calendar exceptions. PVR is the maximum number of vehicles needed at the same time to run scheduled service. It excludes spares. The pre-check counts each block from first departure to last arrival. A block ending as another starts counts once. Scheduled trip hours include designated internal trips. Vehicle revenue hours exclude those trips. Blocks can include long gaps, and GTFS may omit garage movements. Use the standalone PVR and hours reports with TODS for detailed movement analysis.
 
 Open `layovers.csv` for consecutive passenger trips on the same block. Each combination of active service IDs is evaluated once per feed. Join on `feed` and `service_ids` to identify the dates. Only a common stop ID or identical coordinates establish a layover. Other gaps remain unresolved. These checks screen the vehicle schedule and cannot establish operator break compliance.
 
@@ -194,7 +218,7 @@ Run `python run_planning_tools.py --only archive --validate-only` first. Read `a
 
 ## Analyze prepared TIDES data
 
-Set both paths in `input_paths.txt` and leave `clever_folder` blank. A path names one table. Keep alternate copies in separate directories to avoid ambiguous folder discovery. CSV remains supported without PyArrow. Parquet requires PyArrow in both the runner and the interpreter running each report.
+Set both paths in `input_paths.txt` and leave `clever_folder` blank. A path names one table file, or a folder of [monthly files](#use-monthly-files). Keep alternate copies in separate directories to avoid ambiguous folder discovery. CSV remains supported without PyArrow. Parquet requires PyArrow in both the runner and the interpreter running each report.
 
 ```text
 trips_performed = ../archive/trips_performed.parquet
@@ -213,6 +237,55 @@ python run_planning_tools.py --only tides_qaqc,otp
 Archive mode checks each table after writing. It preserves ordered text fields including leading zeros. It cannot recover identifiers Excel has already rounded or converted to numbers. Verify against the summary supplied with the archive. A restore produces CSV files. Analysis reads the Parquet tables directly. File size and elapsed time depend on the data, storage and report workload.
 
 Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
+
+### Use monthly files
+
+Standalone `clever_to_tides.py` defaults to one Parquet file per table and service
+month, such as `stop_visits_2026-01.parquet`. Point both settings at the folder.
+
+```text
+trips_performed = ../monthly
+stop_visits = ../monthly
+```
+
+QA (including `--data-folder`), OTP, ridership and `runtime_by_route.py` combine every
+file whose name contains the table name, including unsuffixed files such as
+`trips_performed.csv`. Subfolders are not searched. Keep one format per table in a
+folder. To add a month, convert it with `--start`
+and `--end` into a new folder, then copy its two tables in.
+
+Each file needs `service_date` and `trip_id_performed`. Exports can use different
+date formats, such as `2026-01-05` and `2/2/2026`. The reports warn about overlapping
+service dates. Ridership, OTP and runtime drop exact copies. QA marks repeated trip
+keys as ambiguous. If two versions of a trip or stop sequence disagree on fields
+used by `runtime_by_route.py`, that report stops and identifies the conflicting key.
+Keep only the authoritative export for that record before rerunning.
+
+Monthly conversion reads each source file once, stages normalized rows in temporary
+files beside the destination and processes one service month at a time. Allow disk
+space for those rows and the final tables. Each individual source file must fit in
+memory. Single and route exports combine the selected dates in memory. The runner
+explicitly requests one CSV per table when converting raw CLEVER.
+
+### Check for missing months
+
+`route_month.csv` has one row per route and calendar month in the period.
+`schedule_flag` compares trip records with GTFS.
+
+| Flag | Meaning |
+| --- | --- |
+| NO_RECORDS | The route has no trip records that month |
+| UNMATCHED_RECORDS | Trips exist but none match the scheduled trips. Check the feed version and trip IDs |
+| LOW_COVERAGE | Fewer scheduled trips are recorded than `--min-coverage` (90% by default) |
+| MISSING_DAYS | Coverage passes, but at least one scheduled day has no records |
+| NOT_SCHEDULED | GTFS has no service for the route that month |
+| NOT_COMPARED | Records exist, but no GTFS was supplied to judge them |
+
+`visit_flag` checks separately whether recorded trips have stop visits.
+Set both dates, or a month missing from every route at the start or end of the
+period cannot be seen. Without GTFS, a route absent from the whole export is listed only if
+named in `--routes`, and `NO_RECORDS` may just mean there was no service.
+`days_without_records` counts scheduled days with GTFS and all calendar days without it.
 
 ### Check AVL coverage on one service day
 
@@ -252,7 +325,7 @@ conclusions. A flag alone cannot distinguish missed service from a recording gap
 Run the standalone OTP exporter with monthly reports and the `route_stop` level.
 
 ```shell
-python scripts/operations_tools/otp_runtime_from_tides.py --trips-performed trips_performed.parquet --stop-visits stop_visits.parquet --output-dir reports --measures otp --levels route route_direction route_stop --monthly-reports
+python scripts/operations_tools/otp_runtime.py --trips-performed trips_performed.parquet --stop-visits stop_visits.parquet --output-dir reports --measures otp --levels route route_direction route_stop --monthly-reports
 ```
 
 In `otp/monthly`, compare `otp_monthly_direction_stop.csv` with
@@ -264,11 +337,6 @@ candidate visits that could be scored. Compare the median arrival deviation
 with the departure-first deviation to investigate dwell. The two medians may
 use different samples.
 
-Both TIDES OTP scripts default to one minute early through five minutes late,
-inclusive. To reproduce the earlier six-minute allowance in
-`otp_by_timepoint_from_avl.py`, set `OTP_LATE_MIN = 6`. Existing vendor
-summary counts are not rescored.
-
 A trip missing entirely from TIDES will have no visit to count. Check
 `block_date.csv` from `tides_qaqc.py` for gaps across scheduled blocks.
 For multiple feeds, pass the standalone QA tool a `--gtfs` CSV with fields
@@ -277,6 +345,174 @@ YYYY-MM-DD windows covering every analysis date exactly once, and ZIP or
 feed directory paths relative to the CSV. Use the feed versions that produced
 the scheduled trip IDs. A replacement feed with different identifiers can
 create false gaps. A missing record alone cannot establish cancellation.
+
+### Update saved operations commands and notebooks
+
+The runner job is still `otp`. Existing runner settings, flags and standard
+report paths work as before. Change the script paths in standalone commands,
+scheduled jobs and notebook imports.
+
+| Previous script | Current script |
+| --- | --- |
+| `scripts/operations_tools/otp_runtime_from_tides.py` | `scripts/operations_tools/otp_runtime.py` |
+| `scripts/conversion_tools/trip_runtime_diagnostics_from_avl.py` | `scripts/operations_tools/trip_runtime_diagnostics.py` |
+
+Run this example from the repository root with your input paths. Restart
+the notebook kernel if the old modules are loaded.
+
+```python
+from scripts.operations_tools import otp_runtime, trip_runtime_diagnostics
+
+otp_runtime.main(
+    [
+        "--stop-visits",
+        "tides/stop_visits.csv",
+        "--trips-performed",
+        "tides/trips_performed.csv",
+        "--gtfs",
+        "schedule.zip",
+        "--output-dir",
+        "reports",
+        "--measures",
+        "otp",
+        "--monthly-reports",
+        "--no-charts",
+    ]
+)
+```
+
+Update any log readers to use `otp_runtime_runlog.txt`. The OTP tool uses
+TIDES for observed visits and the applicable GTFS feed for scheduled service
+and coverage checks. Use vendor converters before analysis.
+
+For trip diagnostics, convert raw trip CSVs with
+`scripts/conversion_tools/convert_to_tides_trips_performed.py`. For paired
+CLEVER reports, use `clever_to_tides.py` and check the
+[terminal timing policy](#trip-times-for-planning). Match the historical
+trip clock with `--no-planning-times` when comparing older runs. Set
+`INPUT_ROOT_DIR` to the folder containing TIDES `trips_performed` CSV or
+Parquet files. Keep one copy of each export. Set `OUTPUT_ROOT_DIR`,
+`DATE_START`, `DATE_END`, `EXCLUDE_DATES` and `SERVICE_DAY_FILTER` in the
+script, then run `python scripts/operations_tools/trip_runtime_diagnostics.py`
+or call `trip_runtime_diagnostics.main()`. Use exact TIDES IDs in
+`ROUTES_TO_INCLUDE` and downstream folder lookups. Routes `007`, `7` and
+`R-7` stay separate. Filters follow `service_date`, including trips after midnight.
+
+Trip diagnostics count evaluable trip starts and retain their historical
+−1 to +6 minute window. Set `OTP_LATE_MIN = 5` to match the timepoint
+threshold. Timepoint OTP counts scheduled visits, including terminals, with
+an inclusive −1 to +5 minute window by default. Each departure falls back
+to its arrival when missing. A visit needs both a scheduled and an observed
+time to enter the denominator. Even with matching windows the two reports
+measure different events.
+
+### Reproduce a historical timepoint report
+
+Keep the original export, settings, service dates and script revision together.
+For a vendor summary CSV, run the original revision in a separate checkout
+with the original filters and a fresh output folder. For example, revision
+`f81d42b` supports the following command.
+
+```shell
+python scripts/operations_tools/otp_by_timepoint_from_avl.py --input historical.csv --outdir historical-reports --start-month 2025-01 --end-month 2025-03
+```
+
+The processed CSV contains monthly counts and percentages. The variation index
+lists route, direction, pattern, sample size and months. Per-pattern files
+include stop-order count and percentage tables, the timepoint lookup,
+a summary averaging monthly percentages and an optional line plot.
+Vendor totals are already classified. Aggregate counts cannot reconstruct
+individual visits or support rescoring with another window or terminal policy.
+
+For comparisons using TIDES events, use the same service dates, trips, routes,
+timepoints and terminal policy. Match the window with `--early-min` and
+`--late-min` in `otp_runtime.py` and `OTP_EARLY_MIN` and `OTP_LATE_MIN` in
+the timepoint script. Use 6 for the late limit only when the original run
+allowed six minutes. Check early, on-time, late and evaluated counts before
+comparing percentages. Keep repeated stops in scheduled sequence and compare
+short turns separately. Use the same joined visits after removing duplicates,
+canceled trips and non-revenue trips.
+
+### Verify whole-trip runtimes
+
+The planning runner and the standalone `otp_runtime.py` and
+`runtime_by_route.py` reports check whole-trip observations before trimming.
+Select the first and last scheduled stops before looking for actual times.
+The departure and arrival schedule must match `schedule_trip_start` and
+`schedule_trip_end`, including the date. The trip record must have both actual trip times in chronological
+order. Runtime comes from the stop events, so small differences between trip
+and stop clocks are fine. A partial trip can still contribute stop OTP and
+segment observations.
+
+Review the exclusion count in the log. Matching schedule times alone cannot
+distinguish two stops assigned the same time. For historical comparisons
+or feeds without these timestamp columns, the standalone reports accept
+`--no-require-complete-trips` or `REQUIRE_COMPLETE_TRIPS = False`. This
+explicitly allows partial runtimes between the first and last available events.
+
+### Build a runtime workbook from TIDES
+
+For observed trips and segments, pass both files. Each path can also point to
+a folder containing monthly files of one format. Use local dated timestamps,
+preserve identifiers as text and keep only one version of each export.
+Conflicting records for a trip or stop sequence stop the run.
+
+```shell
+python scripts/operations_tools/runtime_workflow.py --trips-performed trips_performed.parquet --stop-visits stop_visits.parquet --stages 2 3 --output reports
+```
+
+For schedule tables and recommendations, add `--gtfs feed.zip` and
+`--gtfs-service-date YYYY-MM-DD` and select `--stages 1 2 3 4`. In a notebook
+set `TRIPS_PERFORMED_PATH` and `STOP_VISITS_PATH` to the two paths. The
+prepared-file flags remain available for historical runs. Use one source
+format per run. TIDES errors never trigger a vendor-file fallback.
+
+The workflow joins on service date and performed trip ID. Stage 2 leaves
+the runtime blank if either endpoint fails verification. Compare **N listed**
+(eligible TIDES trips with valid schedules) with **N incomplete** and
+**N before trim** in the workbook. The daily trip CSV records the reason
+in `runtime_status`. Trips absent from TIDES require a separate GTFS coverage
+check. A missing observation alone cannot establish a missed trip.
+
+Stage 3 uses
+departure to departure and ends at the final arrival. Intermediate dwell
+is included. Skipped or untimed timepoints remain gaps. Without a unique
+GTFS match the workflow reports source timings and conservatively omits
+intervals across gaps in the supplied stop sequence. Stage 4 only recommends
+changes for matched GTFS patterns. Check `run.log`, `settings.json` and
+the daily CSVs in the run's `data` folder alongside the workbooks.
+
+## Check monthly trip loads
+
+Run the synthetic example from the repository root.
+
+```shell
+python run_planning_tools.py --sample --only max_load
+```
+
+The [Statistics by Route and Trip fixture](tests/fixtures/avl_apc_exports/mock_statistics_by_route_and_trip_dc.xlsx) has ten scheduled trip rows. Seven exceed their limits with the example settings. Route 20 is express. Open `max_load/load_flags.txt` in the newest run folder to find each flagged departure. The fixture's `MAX_LOAD` is the mean of the maximum loads observed across runs of a scheduled trip. `ALL_RECORDS_MAX_LOAD` is the highest single observation. Check how your export defines these fields.
+
+### Set up an agency run
+
+1. Supply the matching GTFS feed and set `max_load_workbook` in `input_paths.txt` to one Statistics by Route and Trip `.xlsx` file. Prepare the month and day type in the export. This job uses the workbook’s reporting window. The TIDES date and route filters do not apply.
+2. Keep one detail sheet with headers in row 1, one row per reported trip, no totals and no repeated rows. Keep `SERIAL_NUMBER`, `ROUTE_NAME`, `DIRECTION_NAME`, `TRIP_START_TIME`, `BLOCK`, `MAX_LOAD`, `MAX_LOAD_P` and `ALL_RECORDS_MAX_LOAD`. Use GTFS short names for `ROUTE_NAME` and store leading zeros as text. Use Excel times or HH:MM[:SS]. Keep `TRIP_NUMBER` and `TRIPS_COUNT` when available so planners can see the departure identifier and number of observations.
+3. Set `bus_seats` in `agency_settings.txt` to the seated capacity to use for every trip. The example uses 39. This screen assumes one bus size across the agency.
+4. List express routes in `express_routes.txt` using the configured `route_key`. An empty list gives every route the local limit. Set `express_load_factor_limit` and `local_load_factor_limit` in `service_standards.txt`. The defaults are 1.00 and 1.25 passengers per seat. Older settings folders can add these keys directly. Running `--init` preserves existing files.
+
+```shell
+python run_planning_tools.py --only max_load --validate-only
+python run_planning_tools.py --only max_load
+```
+
+Validation checks the workbook without writing trip reports. Resolve unmatched route names and express list entries before running. When a short name covers several route IDs, they must agree on express status and exclusions. Invalid inputs block the load check. Independent jobs can still run.
+
+### Read the results
+
+The check divides `MAX_LOAD` by `bus_seats` and compares the unrounded ratio with the applicable limit. A value exactly at the limit passes. Each higher value gets a review flag. A blank load is `UNKNOWN` and appears separately. Zero is a measured load. Correct negative or malformed counts in a clean copy before rerunning.
+
+`run_summary.csv` shows how many rows exceeded their limits, how many were measured and how many lacked a load. A successful job can have flags. In `max_load/`, open `load_flags.txt` for the affected trips, the processed CSV or workbook for all rows, and the route workbooks for direction detail. Each row represents a reported trip. A flag alone cannot establish how often crowding occurred or whether a peak-hour standard was breached.
+
+For [standalone use](scripts/ridership_tools/load_factor_monitor.py), set `BUS_CAPACITY` and the two load factor limits in the script. Set `EXPRESS_ROUTES_FILE` to a text file of exact workbook route names, one per line, or leave it blank to use `LOWER_LIMIT_ROUTES`. The standalone script has no GTFS lookup. Only the runner translates GTFS route IDs to short names.
 
 ## Convert raw CLEVER exports
 
@@ -290,6 +526,12 @@ clever_crosswalk =
 
 In `run_settings.txt`, set both period dates for a bounded run. Optionally set `clever_routes` to a comma-separated list of route IDs. This limits which records are converted. Set `tides_routes` to the same list to limit the analysis too. Otherwise QA checks every route the route lists keep and reports the others as missing. The GTFS reports still use the supplied feed and their normal exclusions. The converter expects the route label before the spaced dash in CLEVER to match GTFS `route_id` after removing whitespace. It preserves internal hyphens and leading zeros.
 
+The runner applies `non_revenue_routes.txt` to raw CLEVER conversion and passenger
+analysis. It resolves entries according to `route_key`. Use `route_id` or `auto`
+to include internal route IDs that appear only in CLEVER. A trailing `*` on this
+list selects all routes with the given prefix. Other route lists still use exact
+matches. Check the resolved IDs before using a broad prefix.
+
 The runner converts raw exports when diagnostics or OTP is selected. The automatic profile selects both for raw exports and skips it when only runtime records are available. Explicitly requesting OTP without timepoint visits blocks that job. A GTFS-only selection skips conversion. Timepoint reports do not contain APC counts. Use separate TIDES inputs with boarding and alighting fields for ridership.
 
 To run just the combined converter, choose a new output directory outside the raw tree.
@@ -298,24 +540,271 @@ To run just the combined converter, choose a new output directory outside the ra
 python scripts/conversion_tools/clever_to_tides.py --folder exports --gtfs current/gtfs.zip --output converted --start 2026-01-05 --end 2026-01-11
 ```
 
-The converter reads nested CSVs by header, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
+The converter reads nested CSVs by header, warns about any Excel files it skips, checks service dates inside the files, and removes exact duplicates. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data. See [overlapping exports](#overlapping-clever-exports) for repeated trips and timepoints.
 
 For a standalone run, download just `clever_to_tides.py`. Set the paths and export
-switches at the top or pass flags. The runner still uses CSV and diagnostics by default.
-Omit GTFS to leave scheduled trip IDs blank. With only stop events, GTFS can check
-active routes by date but cannot assign a trip from runtime bounds.
+switches at the top or pass flags. Install PyArrow with `python -m pip install pyarrow`
+for the default Parquet output. For CSV alone use `--csv --no-parquet`.
+GTFS is optional. With `GTFS_PATH = None` and no `--gtfs`, the converter warns
+once, leaves scheduled trip IDs blank and skips schedule reports. It still logs
+input gaps and duplicate removals. It never searches for a nearby feed. Use
+`--no-gtfs` to ignore a configured path. A supplied path must be readable.
+With only stop events, GTFS can check daily volumes by route. Verifying
+individual scheduled trips requires runtime records.
 
 ```shell
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output visits --no-trips-performed
-python scripts/conversion_tools/clever_to_tides.py --folder exports --output archive --gtfs feeds --parquet --no-csv --no-diagnostics --no-run-log
+python scripts/conversion_tools/clever_to_tides.py --folder exports --output archive --gtfs feeds --start 2026-01-01 --end 2026-12-31 --min-coverage 80
+python scripts/conversion_tools/clever_to_tides.py --folder exports --output combined --output-grouping single --csv --no-parquet
+python scripts/conversion_tools/clever_to_tides.py --folder exports --output by_route --output-grouping route --routes 01 02
 ```
 
+### Exclude non-revenue routes
+
+The standalone converter defaults to `NON_REVENUE_ROUTES = []`. Set it to a list
+such as `["9999*", "TEST"]` or to `Path("non_revenue_routes.txt")`. Use a full
+path if the file is outside the working directory. The corresponding command-line
+options are `--non-revenue-routes "9999*" TEST` and
+`--non-revenue-routes-file non_revenue_routes.txt`. Either option replaces the
+configured list. A missing or unreadable file stops the run.
+
+Use one case-sensitive route ID per line in a UTF-8 file. Blank lines and text
+after `#` are ignored. Only a single trailing `*` after a nonempty prefix is
+allowed. For example, the following list excludes `9999`, `9999A` and `9999B`
+along with any other ID starting with `9999`. It keeps `09999` and `TEST2`.
+
+```text
+9999*  # Internal series
+TEST
+```
+
+Exclusions take precedence over `ROUTES` and apply to runtimes, timepoints and
+GTFS before date inference, duplicate checks, schedule matching and grouping.
+They also work without GTFS. An excluded route does not need an output file.
+If no requested routes remain, conversion fails. Routes still in scope with
+timepoint trips and no GTFS links still fail the paired conversion with GTFS.
+
+With diagnostics enabled, `excluded_routes.csv` lists matched IDs and raw
+runtime rows, visit rows and GTFS trip definitions removed. These counts
+precede date and inclusion filters and include repeated exports. GTFS counts
+come from the feeds read, before expansion by service date.
+`source_files.csv` shows the excluded row count for each CLEVER file.
+
+### Choose output grouping
+
+Set `OUTPUT_GROUPING` or `--output-grouping` for both tables.
+
+| Grouping | Example file | Equivalent flag |
+| --- | --- | --- |
+| `month` (default) | `trips_performed_2026-01.parquet` | `--by-month` |
+| `single` | `trips_performed.parquet` | `--no-by-month` |
+| `route` | `trips_performed_route_01.parquet` | `--by-route` |
+
+The route filter works with every grouping. Route filenames escape special characters
+such as `/` as `%2F`. Route splitting uses the CLEVER route internally so the
+`stop_visits` columns stay unchanged. The converter still accepts runtime-only folders.
+
+An empty run returns exit code 1 and creates no TIDES files. An empty month in
+the reporting period or a missing route in route mode also returns 1. The error
+identifies the missing table and group. Valid groups remain available and the
+converter skips empty files. With no route filter, route mode expects all routes
+scheduled by the supplied GTFS plus those present in the data. Without GTFS,
+list expected routes with `--routes` to discover routes absent from every export.
+Malformed feeds and failed validation prevent publication of the TIDES tables.
+Use a fresh destination when rerunning.
+
+By default the converter omits the driver IDs mapped by `COLUMN_MAP["operator"]`
+(default `Operator`) from every output file, including runner conversions. The
+`operator_id` column stays but is blank. Rows that differ only by driver then merge
+as duplicates instead of stopping the run as a conflict. To keep driver IDs, pass
+`--no-drop-operator`, or set `DROP_OPERATOR = False` in the script to apply it to
+runner conversions too. Vehicle, block and trip times
+remain, so anyone holding the driver roster could still link a trip to a driver. The
+source exports and earlier outputs are not changed.
+
 Use `--no-stop-visits` for runtime alone. Parquet needs PyArrow and tries Zstandard,
-Snappy, gzip and finally uncompressed output. A folder of ZIPs uses the feeds'
-calendars and exceptions. Overlapping feeds must agree on the trip matching
-fields for the selected routes. Resolve conflicts with a dated signup CSV.
+Snappy, gzip and finally uncompressed output.
+
+For a year spanning multiple schedules, point the converter to a folder with
+GTFS ZIPs covering non-overlapping dates. Put the ZIPs directly in that folder.
+For example, use the following notebook settings or pass `--gtfs feeds` with the
+same start and end dates.
+
+```python
+GTFS_PATH = Path("feeds")
+START_DATE = "2026-01-01"
+END_DATE = "2026-12-31"
+```
+
+Calendars and exceptions determine service dates. For a folder of ZIPs or a list
+of feeds, the log flags dates outside every feed's range separately from dates
+with scheduled service and no matches. Feed ranges come from `feed_info.txt`
+when available, otherwise from the calendar and exception dates. Overlapping
+feeds count once if their service IDs and trip matching fields agree for the
+selected routes. Resolve conflicts with a dated signup CSV using confirmed dates.
+
+You can also supply a single ZIP, an extracted feed or an explicit list such as
+`GTFS_PATH = [Path("feeds/winter.zip"), Path("feeds/summer.zip")]`. The CLI
+equivalent is `--gtfs feeds/winter.zip feeds/summer.zip`. In a notebook, check
+`exit_code` after running the cell. Use a fresh output folder after a failed run.
+
 Diagnostics include `rejected_runtime.csv` and `rejected_visits.csv` when missing
-vehicles exclude rows. Check those files before interpreting a gap as missed service.
+vehicles exclude rows. The converter counts these rows before deduplication, so
+overlapping exports can repeat them. The log shows how many duplicate normalized
+source rows were removed from each retained report.
+
+### Overlapping CLEVER exports
+
+Route exports and systemwide samples can share an input folder. Repeated trips
+are compared by service date, CLEVER trip token and vehicle. Visits also use
+timepoint sequence. A repeated key can come from a single export. The converter
+keeps one equivalent record. If one version fills blanks in another, it must
+contain every supplied value and agree on all populated fields to be retained.
+
+When only the two actual timestamps differ, the converter checks for separate,
+positive, non-overlapping intervals against a common scheduled start and finish.
+It keeps one trip for coverage and visit matching. With diagnostics enabled,
+`runtime_intervals.csv` preserves the original timestamps and a source file for
+each distinct version.
+
+- `single_interval_in_schedule` keeps the only interval overlapping the scheduled
+  trip when every earlier interval ended by the scheduled departure.
+- `multiple_intervals_in_schedule` means every interval overlaps scheduled
+  service. Both raw timestamps stay blank because the gap's meaning is unknown.
+  With planning times enabled, matched terminal visits can still establish the
+  departure, arrival and runtime.
+
+Other disagreements stop conversion by default (`CONFLICT_POLICY = "error"`).
+For a test run, set `CONFLICT_POLICY = "quarantine"` or pass
+`--conflict-policy quarantine` with diagnostics enabled to continue without any
+version of a disputed key. Check `trips_conflicts.csv` and
+`visits_conflicts.csv` for the differing fields and a representative source
+filename for each version. Check `unmatched_visits.csv` for visits left without
+a runtime trip. The excluded records cannot count as matched GTFS service.
+An empty output group still returns an error.
+
+### Collect missing CLEVER reports
+
+Start with `data_collection_checklist.csv` in the output folder. With diagnostics
+enabled, the converter writes one row per calendar date in the requested or
+inferred window, regardless of output grouping. Filter to your intended sample
+dates and use `recommended_action` to decide which exports to check next.
+`runtime` means Event Runtime Analysis and `visits` means Stop Visit Events.
+The two reports have separate statuses, coverage percentages and route lists.
+
+| Status | What the collector should check |
+| --- | --- |
+| `MISSING` | No scheduled route has usable input for this report. Check the date and export filters. |
+| `PARTIAL` | Some scheduled routes have usable input. Check the remaining IDs in `runtime_missing_routes` or `visits_missing_routes`, even when the daily percentage passes. |
+| `REVIEW` | All routes have input, but daily coverage is below the configured threshold or a route has zero matches. Check the detailed audits before downloading again. |
+| `OK` | All scheduled routes have input and at least one observation counted toward coverage. Daily coverage passes for each measurement basis. Individual routes may still be below threshold. |
+
+`scheduled_routes` counts routes with active service after route filters.
+`runtime_routes_present` counts those with retained runtime records, and
+`visits_routes_present` counts those with actual timepoint observations before
+trip matching. The two `*_unmatched_routes` columns list supplied routes with
+zero linked observations. A date can need both collection and review. Route
+lists use ` | ` between IDs. Import these columns as text to keep leading zeros.
+Check `source_files.csv` for rejected inputs before concluding an export was
+omitted. An absent record does not prove a trip was canceled.
+
+For example, if runtime passes and just two of 88 scheduled routes have visits,
+obtain the missing stop events. If all 88 have visits and daily coverage is 79%
+at an 80% threshold, review the coverage and matching details first.
+
+Visits alone use `volume` comparison. If the date mixes timepoint calls and
+trips with visits, `visits_basis` is `mixed`. The combined percentage stays
+blank and `daily_coverage.csv` gives the separate rates. A disabled report is
+marked `DISABLED`. Without GTFS, the checklist shows only `PRESENT` or `MISSING`
+for each enabled report, with no expected route counts or percentages.
+`OUTSIDE_GTFS` means check feed dates first. `NOT_SCHEDULED` means no selected
+service is scheduled on a date within the feed.
+
+### Check CLEVER coverage against scheduled service
+
+Supply `--gtfs`, `--start` and `--end` to audit the full period, including the
+first and last days of a sparse sample. Otherwise the date range runs from the
+first retained service date through the last. The GTFS calendar and exceptions
+determine which trips count. Restrict the comparison with `--routes` if you only
+exported selected routes.
+
+For each enabled report, the log lists all calendar dates with no retained
+CLEVER rows, including gaps between months. Both reports use the same inclusive
+window. Inferred dates span the earliest and latest retained dates in either
+report. The log also flags days with visit rows but no usable actual times.
+These checks can include days without scheduled service. Without GTFS, the
+converter checks for missing days only and computes no coverage percentages.
+Disable an intentionally omitted report with `--no-stop-visits` or
+`--no-trips-performed`.
+
+- `daily_coverage.csv` gives the scheduled and observed totals for each service
+  date, report and measurement basis. The log lists dates with zero coverage
+  separately from dates with positive coverage below `MIN_COVERAGE_PCT`
+  (default 80). Exactly 80% passes at the default. Setting the threshold to
+  zero keeps the missing-day warnings. The same rules apply to each route.
+- `timepoints_by_date.csv` checks stop events by route and date. For paired
+  reports, `observed` counts distinct GTFS calls marked `timepoint=1` with
+  an actual arrival or departure on a matched trip. A unique stop ID identifies
+  a call. For repeated stops the converter and TIDES QA first look for a
+  unique scheduled time at that stop. CLEVER numbers timepoints and GTFS
+  numbers all stops, so the same number can refer to different calls. Sequence
+  breaks ties among calls at the matching time or serves as a fallback when
+  no scheduled time matches.
+  A vendor stop ID can match a unique scheduled time. Two vehicles reporting
+  the same call count once. `input_events` counts distinct CLEVER observations
+  before linking to runtime records, so you can distinguish missing inputs from
+  failed links.
+  - If a route has no explicit GTFS timepoints that day, `trips_with_visits`
+    compares trips with at least one actual observation to scheduled trips.
+    Daily totals keep trips and timepoint calls separate.
+  - For visits alone, `comparison=volume` compares distinct observed CLEVER
+    events or trip tokens with the corresponding scheduled count. This ratio
+    can exceed 100% and cannot prove individual calls matched.
+- `schedule_by_date.csv` divides distinct matched GTFS trips by scheduled trips
+  for each route and service date. Two vehicles reporting the same departure
+  count once. `NO_RECORDS` means zero matches. Check `runtime_records` for trips
+  that failed to match. Positive coverage below `--min-coverage` gets
+  `LOW_COVERAGE`. A route with records but no scheduled service
+  gets `NOT_SCHEDULED` and a blank percentage. The console summarizes each warning
+  with up to five examples when diagnostics are saved. Low coverage alone does
+  not suppress output or prove a cancellation. The separate TIDES QA tool retains
+  its 90% default. Pass `--min-coverage 80` to that tool to compare the same threshold.
+- `coverage_by_service.csv` groups scheduled trips by signup and GTFS `service_id`.
+  To combine IDs manually, set `SERVICE_GROUPS = {"01": "Weekday", "02": "Weekday"}`
+  or pass `--service-group 01=Weekday --service-group 02=Weekday`. Command-line
+  entries replace the configured mapping. Unmapped IDs keep their own names.
+  The report lists contributing IDs and counts each service date once per group.
+  `coverage_pct` uses all scheduled trips. `coverage_on_data_days_pct` uses only
+  dates with at least one retained runtime record anywhere in scope. A blank
+  sampled percentage means no such dates. Compare both percentages when testing
+  a sample such as one weekday per month.
+
+### Trip times for planning
+
+When both reports are present the converter uses the same planning fields in
+Parquet and CSV. It keeps the original Event Runtime Analysis timestamps in
+`raw_actual_trip_start` and `raw_actual_trip_end`. Schedules and trip identifiers
+are unchanged. Set `PLANNING_TIMES = False` or pass `--no-planning-times` to
+restore the previous columns and timing definitions. Runtime-only exports
+continue to use the original trip clock.
+
+- `actual_trip_start` uses Departure Time at sequence 1. `actual_trip_end`
+  uses Arrival Time at the last timepoint with sequence greater than 1.
+  Each visit must uniquely match the corresponding scheduled timestamp,
+  including the date. An intermediate timepoint cannot fill a missing terminal.
+- `planning_runtime_min` is the difference in minutes. Filter
+  `trip_timing_status` to `complete` for full-trip analysis. Other values are
+  `missing_departure`, `missing_arrival`, `missing_both` and `invalid_order`.
+  A lone usable endpoint remains available. If arrival is at or before
+  departure, both planning timestamps are blank. Coverage can vary by route.
+- Visit fields `arrival_time_source` and `departure_time_source` identify
+  the original field used. The generic Actual Time fallback remains visible
+  on visits. It does not qualify as a direct terminal event. Trip fields
+  `actual_trip_start_source` and `actual_trip_end_source` show the source or
+  the reason for a blank. `no_terminal` indicates no unique scheduled match.
+- Check endpoint coverage before interpreting percentiles. A usable
+  intermediate stop observation can still support stop or segment analysis
+  even if the trip has no verified full runtime.
 
 ### How to interpret matches
 
@@ -332,8 +821,8 @@ Use the CLEVER token in `tsde_trip_id` only when that identifier relationship is
 Review the following files in the run's `clever` directory before interpreting OTP.
 
 - `trip_match_summary.csv` and `trip_match_audit.csv` show which assignments succeeded or conflicted. Unresolved scheduled IDs stay blank. For a unique candidate, compare the proposed GTFS trip and block with the reported block. The start and end differences are CLEVER minus GTFS in whole seconds. Exact time comparisons avoid floating-point rounding without allowing real discrepancies.
-- `schedule_by_date.csv` counts distinct scheduled trips with a match. An unmatched slot alone cannot establish a cancellation.
-- `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. Conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
+- `daily_coverage.csv` summarizes [scheduled service coverage](#check-clever-coverage-against-scheduled-service). See `schedule_by_date.csv` for trips, `timepoints_by_date.csv` for visits and `coverage_by_service.csv` for service groups.
+- `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. When GTFS is supplied, conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
 - `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.
 
 ## Review stop amenities
@@ -430,7 +919,7 @@ Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. E
 
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. Setting `max_load_workbook` adds [crowding](#check-monthly-trip-loads) independently of TIDES. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage.
 
 The `auto` profile adds facilities when you set `stop_amenities` or `stop_ridership`, or when the GTFS folder or ZIP contains `stop_amenities.txt`. An explicit `stop_amenities` path takes precedence. Without `stop_ridership`, `auto` runs `stop_survey` and skips `stop_flags`.
 
@@ -443,23 +932,73 @@ Add `spacing` to `include` for regular spatial QA. Use `all` to assess every reg
 | scheduled | headways, route_stops, interlining, hours | Representative weekday headways and span, stop lists, shared blocks and scheduled service hours |
 | operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, and an agency target comparison |
 | ridership | ridership | TIDES ridership and load summaries where counts are available |
+| crowding | max_load | Trip load flags from one prepared Statistics by Route and Trip workbook |
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
 | coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
 | changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
 | facilities | stop_survey, stop_flags | Amenity status of every served stop, and stops whose daily average boardings meet a standard but lack the amenity |
 
-The runner dispatches only these 13 jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
+The runner dispatches only the registered jobs. It never discovers and executes arbitrary scripts. It uses native CLI flags when available. Service hours, trip loads, spacing and ArcPy coverage use small adapters in isolated child processes. Keep the repository and interpreter paths trusted. No agency input or repository script is rewritten.
 
 ## Settings that affect results
 
-- **Scope.** GTFS is required. Supply a pair of TIDES files or the raw CLEVER exports described above. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
+- **Scope.** GTFS is required. For operations, supply a pair of TIDES files or the raw CLEVER exports described above. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
 - **Holidays.** GTFS determines scheduled service, including date exceptions. The TIDES scripts infer a separate Holiday category when regular service is replaced. Add dates to the optional `holidays.txt` if you want a date in that category even when ordinary service runs. Dates in this file also label the service-hours calendar. That report uses weekday/weekend labels otherwise, so add any dates you want explicitly labeled Holiday there. The runner disables the automatic federal holiday list for hours. The calendar inspector retains its own federal holiday reference for QA. No listed date is dropped or assigned a different schedule.
-- **Route lists.** One route per line. `route_key` in `agency_settings.txt` sets how each line is read. `auto`, the default and the value used when the key is missing, matches `route_id` or `route_short_name` and rejects a line that matches more than one route. `route_id` and `route_short_name` match only that field, and a short name can select several route IDs. Each run writes `route_lists.csv` with every entry, its status (`matched`, `no match` or `ambiguous`) and the matched route IDs and short names. [How route lists reach each report](#how-route-lists-reach-each-report) shows what each report receives. Event routes stay in service unless `exclude_events = true`. The express list is resolved and passed to GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
+- **Route lists.** One route per line. `route_key` in `agency_settings.txt` sets how each line is read. `auto`, the default and the value used when the key is missing, matches `route_id` or `route_short_name` and rejects a line that matches more than one route. `route_id` and `route_short_name` match only that field, and a short name can select several route IDs. Each run writes `route_lists.csv` with every entry, its status (`matched`, `no match` or `ambiguous`) and the matched route IDs and short names. [How route lists reach each report](#how-route-lists-reach-each-report) shows what each report receives. Event routes stay in service unless `exclude_events = true`. The express list supplies the trip load screen and GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
 - **Schedule tables.** Where exclusions apply, the runner saves `schedule_tables.zip` for calendar, hours and interlining. It contains only the tables these tools need. Never publish it as a GTFS feed. If excluded trips share blocks with retained trips, check the blocked reports before using block-based results. The other filtered jobs use native route selectors.
 - **Internal operating work.** List internal routes in `non_revenue_routes.txt` and repeat only the routes to retain in hours in `operating_non_revenue_routes.txt`. These must occupy isolated, continuous blocks. Inspect `hours/operating_non_revenue_by_date.csv` for recorded movements. These durations do not establish pay.
 - **TODS.** Supply a matching TODS 2.1 movement supplement folder or ZIP. Only use `tods_movements_complete = true` when every pull-out, pull-in and deadhead is present. Shared block IDs alone cannot prove completeness. Without confirmation, total vehicle and non-revenue hours stay blank. A configured invalid supplement blocks hours instead of falling back silently.
 - **OTP.** The 85% target is a performance benchmark. The child script retains its default scoring window and timepoint rules. The runner compares counts before rounding, by day type and route, in `otp/otp_target.csv`. Check coverage warnings and the number of evaluated observations. The time periods use the repository's sample split and cover 24 hours. The timezone setting records agency context. Supply times already in local service time.
 - **GIS.** The short-spacing test flags distances below 1,000 ft. The existing long-gap check uses a separate 1,500 ft threshold and its own nearby-stop logic. Network coverage combines all service IDs unless `coverage_service_ids` is set. Configure [Census inputs](#prepare-census-data-for-coverage) for coverage. GIS defaults to EPSG 2248 (NAD83 / Maryland, US feet), the repository's DC-area default. Auto prefers ArcPy if installed, then GeoPandas. Set `gis_python_exe` to a specific Python executable to run GIS in a separate environment. Use python.exe rather than a .bat launcher.
+
+## Export a stop inventory
+
+Set `route_stop_inventory = all` in `run_settings.txt` and run
+`python run_planning_tools.py --only route_stops`. The runner uses `gtfs_current`
+(or legacy `gtfs`) from `input_paths.txt`, the agency's `stop_key` and the usual
+route exclusions. The job still writes its two route reports.
+
+| Setting | Rows in the additional `route_stops/stop_inventory.csv` |
+| --- | --- |
+| `off` (default) | No additional CSV. Existing settings folders keep this behavior. |
+| `served` | Boarding stops served by selected passenger trips. |
+| `passenger` | All boarding stops except those used exclusively by routes in `non_revenue_routes.txt`. |
+| `all` | All boarding stops, including stops with no selected passenger trips. |
+
+Use `route_stop_inventory = passenger` for a passenger stop list that retains
+unscheduled stops. This checks every trip in the feed before route and calendar
+filters. A shared stop stays in the inventory even if its passenger trips fall
+outside the selection. The log lists the omitted stop IDs. For a standalone
+export, use `--stop-inventory all --inventory-non-revenue-ids R1 R2` with the
+exact GTFS route IDs for your system.
+
+Each row contains the configured `stop_code` or `stop_id`, stop name, routes and
+directions, X (longitude) and Y (latitude) in WGS 84 decimal degrees. Import the
+identifier column as text to preserve leading zeros. The key must be populated
+and unique among exported stops. GTFS joins always use `stop_id`.
+
+For example, `10 (0) Northbound | 20 (1) Westbound` lists two routes with their
+GTFS direction IDs in parentheses. Each distinct trip headsign appears only at
+stops that trip visits. Missing directions and headsigns are omitted.
+
+The inventory omits trips whose headsign is exactly “Not In Service” (ignoring
+case and outer whitespace). In `all` mode, stops with only these trips show
+“Non-revenue trips only”, or “Test trips only” if all corresponding route long
+names contain the word “test”. “No selected service” means the stop has stop
+times outside the selection. “No scheduled trips” means it has no stop times.
+
+In `all` and `passenger` modes, the exporter keeps boarding stops missing from the full
+`stop_times.txt` and logs a warning with the count and up to five stop keys
+and names. Event or seasonal stops may be valid even when this feed has no
+trips for them. Route and calendar filters alone never trigger this warning.
+
+To run the exporter directly, use a feed folder or ZIP and choose either
+`--all-routes` or an explicit route list. This example includes every route
+and uses the repository's sample feed.
+
+```sh
+python scripts/gtfs_exports/route_stops_exporter.py --gtfs-path sample_data/gtfs/current/dc_2026.zip --output-dir planning_runs/stops --all-routes --stop-inventory all --primary-stop-key stop_code
+```
 
 ## How route lists reach each report
 
@@ -472,6 +1011,7 @@ The runner resolves each list to `route_id` values once, then passes each report
 | route_stops | `--routes` with the kept `route_id` values. The exporter matches each against short names and route IDs. |
 | tides_qaqc | `--routes` with the kept `route_id` values, or the `tides_routes` list when set |
 | otp, ridership | `--routes-exclude` with `route_id` values, and `--routes-include` with the `tides_routes` list when set |
+| max_load | Exclusions and express classifications use GTFS short names matched to `ROUTE_NAME`. |
 | spacing | `FILTER_OUT_LIST` with `route_id` values |
 | coverage (GeoPandas) | `--routes-exclude` with short names. `--express-routes` takes `route_id` values. |
 | coverage (ArcPy) | `GTFS_ROUTE_SHORT_NAMES` with the kept short names |
@@ -481,7 +1021,7 @@ The runner resolves each list to `route_id` values once, then passes each report
 
 Where a script matches short names, the report is blocked rather than run when that matching can't be exact:
 
-- headways, stop_survey and GeoPandas coverage block when an excluded route's short name is blank or shared with a kept route.
+- headways, max_load, stop_survey and GeoPandas coverage block when an excluded route's short name is blank or shared with a kept route.
 - route_stops blocks when an excluded route's short name equals a kept route's ID.
 - ArcPy coverage blocks when a kept route's short name is blank or shared with an excluded route.
 

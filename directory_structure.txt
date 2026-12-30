@@ -43,6 +43,8 @@ transit_planning_with_python/
 │   ├── stop_improvement_standards.txt
 │   └── time_periods.txt
 ├── sample_data/
+│   ├── census/
+│   │   └── README.md
 │   ├── gtfs/
 │   │   ├── current/
 │   │   │   └── dc_2026.zip
@@ -87,6 +89,8 @@ transit_planning_with_python/
 │   │   ├── ntd_ridership_by_route_2026_10_oct.xlsx
 │   │   ├── ntd_ridership_by_route_2026_11_nov.xlsx
 │   │   └── ntd_ridership_by_route_2026_12_dec.xlsx
+│   ├── policy_and_planning_docs/
+│   │   └── README.md
 │   ├── tides/
 │   │   ├── stop_visits.csv
 │   │   └── trips_performed.csv
@@ -99,7 +103,6 @@ transit_planning_with_python/
 │   │   ├── convert_to_tides_stop_visits.py
 │   │   ├── convert_to_tides_trips_performed.py
 │   │   ├── tides_to_parquet.py
-│   │   ├── trip_runtime_diagnostics_from_avl.py
 │   │   └── tsde_to_tods.py
 │   ├── facilities_tools/
 │   │   ├── bay_assignment_optimizer.py
@@ -115,6 +118,7 @@ transit_planning_with_python/
 │   ├── field_tools/
 │   │   ├── gtfs_route_summary.py
 │   │   ├── gtfs_service_change_dates.py
+│   │   ├── import_stop_checklist.py
 │   │   ├── pattern_map_exporter_gpd.py
 │   │   └── printable_block_schedules.py
 │   ├── gbfs_tools/
@@ -155,10 +159,11 @@ transit_planning_with_python/
 │   ├── operations_tools/
 │   │   ├── otp_by_route.py
 │   │   ├── otp_by_timepoint_from_avl.py
-│   │   ├── otp_runtime_from_tides.py
+│   │   ├── otp_runtime.py
 │   │   ├── runtime_by_route.py
 │   │   ├── runtime_workflow.py
-│   │   └── tides_qaqc.py
+│   │   ├── tides_qaqc.py
+│   │   └── trip_runtime_diagnostics.py
 │   ├── ridership_tools/
 │   │   ├── data_request_by_stop_processor.py
 │   │   ├── district_ridership_share_arcpy.py
@@ -400,6 +405,7 @@ transit_planning_with_python/
 │   ├── test_gtfs_to_shapefile_arcpy.py
 │   ├── test_gtfs_to_shapefile_gpd.py
 │   ├── test_headway_span_exporter.py
+│   ├── test_import_stop_checklist.py
 │   ├── test_interlined_routes_exporter.py
 │   ├── test_land_use_intensity_gpd.py
 │   ├── test_load_factor_monitor.py
@@ -415,7 +421,7 @@ transit_planning_with_python/
 │   ├── test_open_gtfs_file.py
 │   ├── test_otp_by_route.py
 │   ├── test_otp_by_timepoint_from_avl.py
-│   ├── test_otp_runtime_from_tides.py
+│   ├── test_otp_runtime.py
 │   ├── test_pattern_map_exporter_gpd.py
 │   ├── test_peak_vehicle_requirement.py
 │   ├── test_pipeline_contracts.py
@@ -468,7 +474,7 @@ transit_planning_with_python/
 │   ├── test_title_vi_minority_classifier_gpd.py
 │   ├── test_tods_bus_example.py
 │   ├── test_trip_cut_savings.py
-│   ├── test_trip_runtime_diagnostics_from_avl.py
+│   ├── test_trip_runtime_diagnostics.py
 │   ├── test_tsde_to_tods.py
 │   ├── test_uscensus_table_build.py
 │   ├── test_uscensus_tiger_join_arcpy.py

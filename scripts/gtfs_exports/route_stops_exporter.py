@@ -24,6 +24,7 @@ Inputs
 - ``ROUTE_NAMES`` and/or ``ROUTE_NAMES_FILE`` (one name per line, ``#``
   comments allowed): the routes to export. Each name is matched against
   ``route_short_name`` first and ``route_id`` second.
+- Use --all-routes instead of a route list to select the whole feed.
 - Optional ``SERVICE_IDS`` to restrict the trips considered to particular
   calendars (e.g. weekday only).
 
@@ -34,6 +35,9 @@ Outputs
 - ``route_stops_unique.csv``: one row per distinct stop served by the selected
   routes, with ``selected_routes`` and ``other_routes`` (routes outside the
   selection that also serve the stop under the same service filter).
+- Optional stop_inventory.csv: one row per stop with the primary stop key,
+  name, selected routes and directions, longitude (X) and latitude (Y).
+  Use --stop-inventory served or all, and --primary-stop-key stop_code or stop_id.
 - ``route_stops_exporter_runlog.txt``: run-log sidecar capturing the verbatim
   CONFIGURATION block plus a run summary. In a notebook (including ArcGIS
   Pro) the block is read from the cell that was run, so pasting the whole
@@ -51,6 +55,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import re
 import sys
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -80,6 +85,18 @@ ROUTE_NAMES: List[str] = []  # ←–– change me
 # Its names are unioned with ROUTE_NAMES. None or "" to skip.
 ROUTE_NAMES_FILE: Optional[str] = None
 
+# Select every route instead of supplying ROUTE_NAMES or ROUTE_NAMES_FILE.
+ALL_ROUTES: bool = False
+
+# Optional five-column CSV: "off", "served" (selected passenger trips) or
+# "all" (also keep stops with no selected passenger service and warn about
+# boarding stops absent from the entire feed's stop_times.txt).
+STOP_INVENTORY: str = "off"
+PRIMARY_STOP_KEY: str = "stop_code"  # or "stop_id". Joins always use stop_id.
+
+# Exact route_ids to omit from the inventory. Keep shared and unscheduled stops.
+INVENTORY_NON_REVENUE_IDS: List[str] = []
+
 # Optional service_id filter (values from trips.txt). Leave empty to consider
 # every calendar; set e.g. ["WKD"] to list only the stops served on weekdays.
 SERVICE_IDS: List[str] = []
@@ -92,6 +109,7 @@ PLATFORM_STOPS_ONLY: bool = True
 # Output filenames (written inside OUTPUT_DIR).
 DETAIL_FILENAME: str = r"route_stops_by_direction.csv"
 UNIQUE_FILENAME: str = r"route_stops_unique.csv"
+INVENTORY_FILENAME: str = r"stop_inventory.csv"
 RUN_LOG_FILENAME: str = r"route_stops_exporter_runlog.txt"
 
 # When True, a failed run-log write aborts the script so no output is left
@@ -429,12 +447,14 @@ def build_stop_visits(
         ValueError: If no trips survive the service_id filter.
     """
     trip_cols = ["trip_id", "route_id", "service_id"]
-    if "direction_id" in trips.columns:
-        trip_cols.append("direction_id")
+    trip_cols.extend(c for c in ("direction_id", "trip_headsign") if c in trips.columns)
     trips_slim = trips[trip_cols].copy()
     if "direction_id" not in trips_slim.columns:
         trips_slim["direction_id"] = ""
     trips_slim["direction_id"] = trips_slim["direction_id"].fillna("").astype(str).str.strip()
+    if "trip_headsign" not in trips_slim.columns:
+        trips_slim["trip_headsign"] = ""
+    trips_slim["trip_headsign"] = trips_slim["trip_headsign"].fillna("").str.strip()
 
     if service_ids:
         trips_slim = trips_slim[trips_slim["service_id"].astype(str).isin(service_ids)]
@@ -585,6 +605,77 @@ def build_unique_stop_table(
     return unique
 
 
+def _identifier_order(value: str) -> tuple[bool, int, str]:
+    """Sort numeric identifiers first without changing leading zeros in the CSV."""
+    return (False, int(value), value) if value.isdecimal() else (True, 0, value)
+
+
+def _direction_label(route: str, direction: str, headsign: str) -> str:
+    """Remove a repeated route prefix, including spaced variants such as Ribs 1."""
+    prefix = r"\s*".join(re.escape(part) for part in re.split(r"(?<=[A-Za-z])(?=\d)", route))
+    destination = re.sub(rf"^{prefix}(?:\s+|$)", "", headsign, flags=re.IGNORECASE)
+    label = f"{route} ({direction})" if direction else route
+    return f"{label} {destination}".strip()
+
+
+def build_stop_inventory(
+    stops: pd.DataFrame,
+    visits: pd.DataFrame,
+    detail: pd.DataFrame,
+    primary_stop_key: str,
+    include_unserved: bool,
+    scheduled_stops: set[str],
+) -> pd.DataFrame:
+    """Collect distinct trip headsigns at the stops each selected trip actually visits.
+
+    Match the detail table on GTFS IDs. Use the agency key only for display and
+    sorting. An absent headsign or direction leaves the remaining label intact.
+    """
+    keys = ["stop_id", "route_id", "direction_id"]
+    calls = (
+        visits[keys + ["trip_headsign"]]
+        .drop_duplicates()
+        .merge(detail[keys + ["route_short_name", "route_long_name"]], on=keys, how="inner")
+    )
+    labels: dict[str, set[tuple[str, str, str]]] = {}
+    inactive: dict[str, set[str]] = {}
+    for call in calls.itertuples(index=False):
+        sid, headsign = str(call.stop_id), str(call.trip_headsign)
+        if headsign.casefold() == "not in service":
+            inactive.setdefault(sid, set()).add(str(call.route_long_name))
+            continue
+        route = route_label(str(call.route_short_name), str(call.route_id))
+        labels.setdefault(sid, set()).add((route, str(call.direction_id), headsign))
+
+    def describe(stop_id: str) -> str:
+        if stop_id in labels:
+            services = sorted(labels[stop_id], key=lambda x: (_identifier_order(x[0]), x[1], x[2]))
+            return " | ".join(dict.fromkeys(_direction_label(*service) for service in services))
+        if stop_id in inactive:
+            if all(re.search(r"\btest\b", name, re.IGNORECASE) for name in inactive[stop_id]):
+                return "Test trips only"
+            return "Non-revenue trips only"
+        if stop_id in scheduled_stops:
+            return "No selected service"
+        return "No scheduled trips"
+
+    kept = stops if include_unserved else stops[stops["stop_id"].isin(labels)]
+    if primary_stop_key not in kept:
+        raise ValueError(f"stops.txt lacks {primary_stop_key}. Use --primary-stop-key stop_id.")
+    for field in dict.fromkeys(["stop_id", primary_stop_key]):
+        values = kept[field].fillna("").str.strip()
+        if values.eq("").any() or values.duplicated().any():
+            raise ValueError(
+                f"stops.txt: {field} must be populated and unique for inventory stops. "
+                f"Found {values.eq('').sum()} blanks and {values.duplicated().sum()} duplicates."
+            )
+
+    result = kept.reindex(columns=[primary_stop_key, "stop_name", "stop_lon", "stop_lat"]).copy()
+    result.insert(2, "Routes and directions", kept["stop_id"].map(describe))
+    result = result.rename(columns={"stop_lon": "X (longitude)", "stop_lat": "Y (latitude)"})
+    return result.sort_values(primary_stop_key, key=lambda s: s.map(_identifier_order))
+
+
 def _extract_config_from_text(source_text: str, source_label: str) -> str:
     """Return the text between the CONFIG markers in *source_text*.
 
@@ -727,6 +818,10 @@ def run(
     route_names_file: Optional[str] = None,
     service_ids: Optional[Sequence[str]] = None,
     platform_stops_only: Optional[bool] = None,
+    all_routes: bool | None = None,
+    stop_inventory: str | None = None,
+    primary_stop_key: str | None = None,
+    inventory_non_revenue_ids: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load the feed, resolve the routes, and write both stop tables.
 
@@ -740,6 +835,10 @@ def run(
         route_names_file: Optional text file of route names (one per line).
         service_ids: Calendars to keep; empty/None per config = all.
         platform_stops_only: Keep only ``location_type`` 0/blank stops.
+        all_routes: Select every route in routes.txt instead of using a list.
+        stop_inventory: Additional CSV scope (off, served or all).
+        primary_stop_key: Inventory identifier (stop_code or stop_id).
+        inventory_non_revenue_ids: Route IDs excluded only from the inventory.
 
     Returns:
         Tuple of (detail table, unique-stop table).
@@ -755,6 +854,20 @@ def run(
     route_names = ROUTE_NAMES if route_names is None else route_names
     route_names_file = ROUTE_NAMES_FILE if route_names_file is None else route_names_file
     service_ids = SERVICE_IDS if service_ids is None else service_ids
+    all_routes = ALL_ROUTES if all_routes is None else all_routes
+    stop_inventory = STOP_INVENTORY if stop_inventory is None else stop_inventory
+    primary_stop_key = PRIMARY_STOP_KEY if primary_stop_key is None else primary_stop_key
+    non_revenue = set(
+        INVENTORY_NON_REVENUE_IDS
+        if inventory_non_revenue_ids is None
+        else inventory_non_revenue_ids
+    )
+    if stop_inventory not in {"off", "served", "all"}:
+        raise ValueError("STOP_INVENTORY must be off, served or all.")
+    if primary_stop_key not in {"stop_code", "stop_id"}:
+        raise ValueError("PRIMARY_STOP_KEY must be stop_code or stop_id.")
+    if all_routes and (route_names or route_names_file):
+        raise ValueError("Use --all-routes alone or supply --routes / --routes-file.")
     platform_stops_only = (
         PLATFORM_STOPS_ONLY if platform_stops_only is None else platform_stops_only
     )
@@ -771,7 +884,7 @@ def run(
         source_label = "<unknown>"
 
     names = load_id_set(route_names, route_names_file or None, kind="route")
-    if not names:
+    if not names and not all_routes:
         raise ValueError("No route names given — set ROUTE_NAMES / ROUTE_NAMES_FILE.")
     service_id_set = {str(s).strip() for s in service_ids if str(s).strip()}
 
@@ -783,7 +896,11 @@ def run(
         gtfs["stops"],
     )
 
-    target_route_ids, unmatched = identify_target_route_ids(routes, names)
+    if all_routes:
+        target_route_ids = set(routes["route_id"].dropna())
+        unmatched: set[str] = set()
+    else:
+        target_route_ids, unmatched = identify_target_route_ids(routes, names)
     if unmatched:
         logging.warning(
             "%d route name(s) matched no route_short_name or route_id and were skipped: %s",
@@ -796,8 +913,7 @@ def run(
             "route_id in routes.txt."
         )
     logging.info(
-        "Resolved %d name(s) to %d route_id(s): %s",
-        len(names) - len(unmatched),
+        "Selected %d route_id(s): %s",
         len(target_route_ids),
         ", ".join(sorted(target_route_ids)),
     )
@@ -809,12 +925,56 @@ def run(
 
     visits = build_stop_visits(trips, stop_times, service_id_set)
     detail = build_route_stop_detail(visits, routes, stops, target_route_ids)
-    if detail.empty:
+    if detail.empty and stop_inventory != "all":
         raise ValueError(
             "The selected routes have no stop_times rows for the kept stops "
             "(check SERVICE_IDS and PLATFORM_STOPS_ONLY)."
         )
     unique = build_unique_stop_table(detail, visits, routes, target_route_ids)
+    inventory = None
+    inventory_warning = ""
+    excluded_stops: set[str] = set()
+    if stop_inventory != "off":
+        scheduled_stops = set(stop_times["stop_id"])
+        inventory_detail = detail
+        if non_revenue:
+            unknown = non_revenue - set(routes["route_id"])
+            if unknown:
+                raise ValueError(
+                    f"Unknown non-revenue route_id values in inventory: {sorted(unknown)}"
+                )
+            # Classify against all visits, even if a service, event or route
+            # selection hides the passenger trip at a shared stop.
+            internal_trips = trips.loc[trips["route_id"].isin(non_revenue), "trip_id"]
+            other = ~stop_times["trip_id"].isin(internal_trips)
+            excluded_stops = scheduled_stops - set(stop_times.loc[other, "stop_id"])
+            inventory_detail = detail[~detail["route_id"].isin(non_revenue)]
+        inventory_stops = stops[~stops["stop_id"].isin(excluded_stops)]
+        inventory = build_stop_inventory(
+            inventory_stops,
+            visits,
+            inventory_detail,
+            primary_stop_key,
+            stop_inventory == "all",
+            scheduled_stops,
+        )
+        if stop_inventory == "all":
+            # Stations and entrances need not have stop times. Route and calendar
+            # filters must not turn a scheduled platform into a warning.
+            platforms = filter_platform_stops(inventory_stops)
+            unscheduled = platforms[~platforms["stop_id"].isin(scheduled_stops)]
+            if not unscheduled.empty:
+                examples = ", ".join(
+                    f"{key} ({name})"
+                    for key, name in unscheduled[[primary_stop_key, "stop_name"]]
+                    .head(5)
+                    .itertuples(index=False, name=None)
+                )
+                inventory_warning = (
+                    f"No scheduled trips in this feed for {len(unscheduled)} boarding stop(s). "
+                    f"Kept in inventory. Check for event or seasonal service. "
+                    f"{primary_stop_key}: {examples}"
+                )
 
     for (rid, short), grp in detail.groupby(["route_id", "route_short_name"], sort=True):
         logging.info(
@@ -835,7 +995,7 @@ def run(
 
     summary_lines = [
         f"GTFS feed:          {gtfs_dir}",
-        f"Route names:        {', '.join(sorted(names))}",
+        f"Route names:        {'all routes' if all_routes else ', '.join(sorted(names))}",
         f"Unmatched names:    {', '.join(sorted(unmatched)) or '-'}",
         f"Resolved route_ids: {', '.join(sorted(target_route_ids))}",
         f"Service filter:     {', '.join(sorted(service_id_set)) or 'all service_ids'}",
@@ -844,7 +1004,27 @@ def run(
         f"Unique stops:       {len(unique)}",
         f"Detail CSV:         {detail_path}",
         f"Unique-stop CSV:    {unique_path}",
+        f"Stop inventory:     {stop_inventory}",
+        f"Primary stop key:   {primary_stop_key}",
     ]
+    if inventory is not None:
+        inventory_path = output_dir / INVENTORY_FILENAME
+        inventory.to_csv(inventory_path, index=False)
+        logging.info("Wrote %d inventory stops → %s", len(inventory), inventory_path)
+        summary_lines.extend(
+            [f"Inventory rows:     {len(inventory)}", f"Inventory CSV:      {inventory_path}"]
+        )
+        if non_revenue:
+            summary_lines.append(
+                f"Inventory non-revenue route_ids: {', '.join(sorted(non_revenue))}"
+            )
+            omitted = stops.loc[stops["stop_id"].isin(excluded_stops), "stop_id"]
+            summary_lines.append(
+                f"Non-revenue-only stop_ids ({len(omitted)}): {', '.join(sorted(omitted))}"
+            )
+        if inventory_warning:
+            logging.warning("%s", inventory_warning)
+            summary_lines.append(f"WARNING: {inventory_warning}")
     if not write_run_log(output_dir, summary_lines, config_text, source_label) and REQUIRE_RUN_LOG:
         raise OSError(
             f"Run log could not be written to '{output_dir}' and REQUIRE_RUN_LOG is True."
@@ -883,6 +1063,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-dir", type=Path, default=OUTPUT_DIR, help="Folder for the CSVs and run log."
+    )
+    parser.add_argument(
+        "--all-routes",
+        action=argparse.BooleanOptionalAction,
+        default=ALL_ROUTES,
+        help="Select every route instead of providing route names.",
+    )
+    parser.add_argument(
+        "--stop-inventory",
+        choices=["off", "served", "all"],
+        default=STOP_INVENTORY,
+        help="Add a stop inventory for selected passenger service or all kept stops.",
+    )
+    parser.add_argument(
+        "--inventory-non-revenue-ids",
+        nargs="+",
+        default=INVENTORY_NON_REVENUE_IDS,
+        metavar="ROUTE_ID",
+        help="Omit these routes and their exclusive stops from the inventory only.",
+    )
+    parser.add_argument(
+        "--primary-stop-key",
+        choices=["stop_code", "stop_id"],
+        default=PRIMARY_STOP_KEY,
+        help="Identifier for the inventory CSV. GTFS joins always use stop_id.",
     )
     parser.add_argument(
         "--routes",
@@ -937,10 +1142,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "block or pass --gtfs-path/--output-dir before running."
         )
         return 2
-    if not args.routes and not args.routes_file:
+    if not args.all_routes and not args.routes and not args.routes_file:
         logging.warning(
             "No routes selected. Fill in ROUTE_NAMES (or ROUTE_NAMES_FILE) in the "
-            "configuration block, or pass --routes/--routes-file."
+            "configuration block, or pass --routes, --routes-file or --all-routes."
         )
         return 2
     try:
@@ -951,6 +1156,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             route_names_file=args.routes_file,
             service_ids=args.service_ids,
             platform_stops_only=args.platform_stops_only,
+            all_routes=args.all_routes,
+            stop_inventory=args.stop_inventory,
+            primary_stop_key=args.primary_stop_key,
+            inventory_non_revenue_ids=args.inventory_non_revenue_ids,
         )
     except (OSError, ValueError) as exc:
         logging.error("%s", exc)

@@ -108,7 +108,7 @@ PLOT_DPI: int = 160
 
 # TIDES-specific configuration
 OTP_EARLY_MIN: int = -1
-OTP_LATE_MIN: int = 5  # Inclusive, consistent with otp_runtime_from_tides.py
+OTP_LATE_MIN: int = 5  # Inclusive, consistent with otp_runtime.py
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 

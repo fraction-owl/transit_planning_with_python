@@ -1,5 +1,5 @@
 # profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, spatial, coverage, changes, history, facilities
+# qa, scheduled, operations, ridership, crowding, spatial, coverage, changes, history, facilities
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
@@ -10,6 +10,8 @@
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # Set allow_unfiltered_census to true only to allow all counties with no codes.
 # coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
+# route_stops can add stop_inventory.csv. Choose off, served, all or passenger.
+# passenger keeps unscheduled stops and omits stops used only by non_revenue_routes.txt.
 archive_operating_days = 1111111
 clever_routes = ""
 tides_routes = 
@@ -24,3 +26,4 @@ exclude_events = false
 allow_unfiltered_census = false
 coverage_service_ids = 
 stop_scope = all_stops
+route_stop_inventory = off

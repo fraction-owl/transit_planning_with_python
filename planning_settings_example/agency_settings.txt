@@ -1,15 +1,21 @@
 # stop_key = stop_code or stop_id. Use a projected EPSG in feet.
 # route_key = auto, route_id or route_short_name sets how route lists are read.
+# bus_seats is the seated capacity for every trip in max_load. Check the example value.
 agency = Mock DC Transit
 timezone = America/New_York
 projected_epsg = 2248
 stop_key = stop_code
 route_key = auto
-# Optional examples. Omit spare_ratio_pct to report PVR alone.
+bus_seats = 39
+# Optional operating rules.
 # fiscal_year_start_month = 7
-# spare_ratio_pct = 20
 # layover_in_revenue_hours = true
 # Optional coverage rules. Use an ACS B19001 upper boundary in dollars.
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg
 # title_vi_geography = block_group
+# Optional Title VI review thresholds. Blank or omitted disables each rule.
+# Enter percent change for service and percentage points for equity gaps.
+# major_service_change_pct =
+# disparate_impact_pct_points =
+# disproportionate_burden_pct_points =

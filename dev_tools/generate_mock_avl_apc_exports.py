@@ -33,7 +33,7 @@ an average over the dates the trip was observed, in the vendor's 42 columns and 
   ``actual_trip_end``, and ``DWELL_TIME`` the visits' dwell summed. Speeds are the
   revenue miles over the scheduled, actual and actual-minus-dwell hours.
 - On-time performance: timepoint visits marked Scheduled, scored as in
-  ``otp_runtime_from_tides.py``: actual minus scheduled departure (falling back to
+  ``otp_runtime.py``: actual minus scheduled departure (falling back to
   arrival), on time within [EARLY_MIN, LATE_MIN] minutes. ``TP_*`` are visits per
   run, and ``ONTIME`` is on-time visits over all scored visits.
 - ``SERVICED`` is the share of visits, Skipped ones left out, with a boarding or
@@ -142,7 +142,7 @@ TIME_COLUMNS: Final[tuple[str, ...]] = (
     "schedule_arrival_time",
 )
 
-# On-time window in minutes, inclusive: otp_runtime_from_tides.py's defaults.
+# On-time window in minutes, inclusive: otp_runtime.py's defaults.
 EARLY_MIN: Final[float] = -1.0
 LATE_MIN: Final[float] = 5.0
 

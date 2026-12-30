@@ -1,12 +1,12 @@
 """Compute route-level running-time features from TIDES, windowed for ridership modeling.
 
 This is the *modeling-feature* counterpart to the trip running-time tables of
-``otp_runtime_from_tides.py``. Where that script diagnoses individual scheduled
+``otp_runtime.py``. Where that script diagnoses individual scheduled
 trips (per-trip stats, variation flags, day-of-week anomalies), this one rolls
 observed running time up to one value per route so it can be joined to other
 route-level tables.
 
-It runs in two stages, mirroring the OTP pipeline (``otp_runtime_from_tides.py`` ->
+It runs in two stages, mirroring the OTP pipeline (``otp_runtime.py`` ->
 ``otp_by_route.py``) but packaged in a single file with its own all-days panel
 (the exporter's route x month running times are split by day type):
 
@@ -34,6 +34,8 @@ ridership model.
 Inputs:
     - A TIDES ``stop_visits`` CSV or Parquet (stop-level actual arrival/departure events).
     - A TIDES ``trips_performed`` CSV or Parquet (trip-level attributes incl. ``route_id``).
+    - Either may be a folder, such as one of monthly files. Files whose names contain the
+      table name are combined. Conflicting records for a trip or stop sequence stop the run.
 
 Outputs:
     - ``route_runtime_monthly.csv`` - the route x month panel.
@@ -70,6 +72,8 @@ OUTPUT_DIR: str = r"Path\To\Your\Output_Folder"
 # Outlier trimming: drop the shortest and longest TRIM_FRAC of runtimes per
 # scheduled trip before aggregating. 0.01 = 1%, 0.05 = 5%. Set 0 to disable.
 TRIM_FRAC: float = 0.01
+# Require actual trip bounds and scheduled terminal matches for whole-trip runtimes.
+REQUIRE_COMPLETE_TRIPS: bool = True
 
 # Trailing window length, in months, used to build the route-level rollup. The
 # most recent WINDOW_MONTHS months present (up to END_MONTH, if set) are pooled.
@@ -129,11 +133,12 @@ class Config:
     min_obs_per_month: int = MIN_OBS_PER_MONTH
     routes_to_include: Sequence[str] = ()
     routes_to_exclude: Sequence[str] = ()
+    require_complete_trips: bool = REQUIRE_COMPLETE_TRIPS
 
 
 # =============================================================================
 # LOADING & RUNTIME DERIVATION
-#   (mechanics mirror otp_runtime_from_tides.py; kept self-contained on purpose)
+#   (mechanics mirror otp_runtime.py; kept self-contained on purpose)
 # =============================================================================
 
 # TIDES identifies a performed trip by (service_date, trip_id_performed): the same
@@ -141,9 +146,15 @@ class Config:
 TRIP_KEY: List[str] = ["service_date", "trip_id_performed"]
 
 
+def _parse_datetimes(values: pd.Series) -> pd.Series:
+    """Allow each export to use its own date and timestamp formats on pandas 1 and 2."""
+    fmt = "mixed" if int(pd.__version__.split(".", 1)[0]) >= 2 else None
+    return pd.to_datetime(values, format=fmt, errors="coerce")
+
+
 def _parse_service_date(df: pd.DataFrame) -> pd.DataFrame:
     """Return a copy of *df* with ``service_date`` parsed, so both tables key alike."""
-    return df.assign(service_date=pd.to_datetime(df["service_date"], errors="coerce"))
+    return df.assign(service_date=_parse_datetimes(df["service_date"]).dt.normalize())
 
 
 def _parquet_frame(
@@ -197,54 +208,120 @@ def _parquet_frame(
         raise ValueError(f"Could not read Parquet table {path}: {exc}") from exc
 
 
-def load_stop_visits(path: Path) -> pd.DataFrame:
-    """Read ``stop_visits`` and parse the actual timestamps + stop sequence."""
-    if path.suffix.casefold() == ".parquet":
-        df = _parquet_frame(
-            path,
-            columns=TRIP_KEY
-            + [
-                "actual_arrival_time",
-                "actual_departure_time",
-                "trip_stop_sequence",
-                "schedule_relationship",
-            ],
+def _table_files(path: Path, table: str) -> List[Path]:
+    """Return *path*, or the files in that folder whose names contain *table*."""
+    if not path.is_dir():
+        return [path]
+    files = sorted(
+        p
+        for p in path.iterdir()
+        if p.is_file()
+        and table in p.name.casefold()
+        and p.suffix.casefold() in {".csv", ".parquet"}
+    )
+    if not files:
+        raise ValueError(f"No {table} CSV or Parquet file in {path}.")
+    if len({p.suffix.casefold() for p in files}) > 1:
+        raise ValueError(f"Both CSV and Parquet match {table} in {path}. Keep one format.")
+    return files
+
+
+def _read_table(path: Path, table: str, required: List[str], optional: List[str]) -> pd.DataFrame:
+    """Validate each input and reject conflicting versions of a trip or stop visit."""
+    files = _table_files(path, table)
+    columns = required + optional
+    visits = table == "stop_visits"
+    keys = TRIP_KEY + ["trip_stop_sequence"] if visits else TRIP_KEY
+    frames: List[pd.DataFrame] = []
+    seen: set[pd.Timestamp] = set()
+    shared: set[pd.Timestamp] = set()
+    for file in files:
+        if file.suffix.casefold() == ".parquet":
+            frame = _parquet_frame(file, columns=columns)
+        else:
+            frame = pd.read_csv(file, dtype=str, usecols=lambda c: c in columns)
+        missing = [c for c in required if c not in frame.columns]
+        if missing:
+            raise ValueError(f"{file} is missing required columns: {', '.join(missing)}")
+        frame = _parse_service_date(frame)
+        if visits:
+            for col in ("actual_arrival_time", "actual_departure_time"):
+                frame[col] = _parse_datetimes(frame[col])
+            frame["trip_stop_sequence"] = pd.to_numeric(
+                frame["trip_stop_sequence"], errors="coerce"
+            )
+        frames.append(frame)
+        days = set(frame["service_date"].dropna().drop_duplicates())
+        shared.update(seen & days)
+        seen.update(days)
+    combined = frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True, sort=False)
+    rows = len(combined)
+    if combined.duplicated(keys).any():
+        combined = combined.drop_duplicates(ignore_index=True)
+        # Otherwise the first departure and last arrival could come from different trips.
+        conflicts = combined.duplicated(keys)
+        if conflicts.any():
+            example = combined.loc[conflicts, keys].iloc[0]
+            detail = ", ".join(f"{key}={example[key]}" for key in keys)
+            raise ValueError(
+                f"Conflicting {table} records in {path} for {detail}. "
+                "Keep only one version of each record."
+            )
+    if shared:
+        logging.warning(
+            "%d service date(s) appear in more than one %s file. Dropped %d repeated row(s).",
+            len(shared),
+            table,
+            rows - len(combined),
         )
-    else:
-        df = pd.read_csv(path, dtype=str)
-    for col in ("actual_arrival_time", "actual_departure_time"):
-        if col in df.columns:
-            df[col] = pd.to_datetime(df[col], errors="coerce")
-    df["service_date"] = pd.to_datetime(df["service_date"], errors="coerce")
-    df["trip_stop_sequence"] = pd.to_numeric(df["trip_stop_sequence"], errors="coerce")
-    return df
+    if len(files) > 1:
+        logging.info("Combined %d %s files: %d rows.", len(files), table, len(combined))
+    return combined
 
 
-def load_trips_performed(path: Path) -> pd.DataFrame:
-    """Read ``trips_performed`` (trip-level attributes; timestamps left as str)."""
-    if path.suffix.casefold() == ".parquet":
-        return _parquet_frame(
-            path,
-            columns=TRIP_KEY
-            + [
-                "route_id",
-                "direction_id",
-                "trip_id_scheduled",
-                "schedule_trip_start",
-                "schedule_relationship",
-                "trip_type",
-            ],
-        )
-    return pd.read_csv(path, dtype=str)
+def load_stop_visits(path: Path, *, require_complete_trips: bool = False) -> pd.DataFrame:
+    """Read stop visits, adding schedule fields for optional endpoint checks."""
+    schedule = (
+        ["schedule_arrival_time", "schedule_departure_time"] if require_complete_trips else []
+    )
+    return _read_table(
+        path,
+        "stop_visits",
+        TRIP_KEY + ["trip_stop_sequence", "actual_arrival_time", "actual_departure_time"],
+        ["schedule_relationship", *schedule],
+    )
 
 
-def compute_trip_runtimes(stop_visits: pd.DataFrame) -> pd.DataFrame:
+def load_trips_performed(path: Path, *, require_complete_trips: bool = False) -> pd.DataFrame:
+    """Read trip attributes, requiring actual bounds only for the endpoint check."""
+    bounds = (
+        ["schedule_trip_start", "schedule_trip_end", "actual_trip_start", "actual_trip_end"]
+        if require_complete_trips
+        else []
+    )
+    return _read_table(
+        path,
+        "trips_performed",
+        TRIP_KEY + ["route_id", *bounds],
+        [
+            "direction_id",
+            "trip_id_scheduled",
+            *([] if require_complete_trips else ["schedule_trip_start"]),
+            "schedule_relationship",
+            "trip_type",
+        ],
+    )
+
+
+def compute_trip_runtimes(
+    stop_visits: pd.DataFrame, *, verify_against: Optional[pd.DataFrame] = None
+) -> pd.DataFrame:
     """Derive observed running time for each performed trip.
 
-    The running time is the last usable actual arrival minus the first usable
-    actual departure on the trip. Skipped stop visits (no actual time) are
-    excluded before picking the endpoints, so a trip's runtime spans its first
-    to last *served* stop. A trip is grouped by ``TRIP_KEY``, so the same
+    Reports verify the scheduled endpoints and use the departure at the
+    origin and arrival at the destination. Without a verification table the
+    legacy calculation uses the first and last available events on served
+    stops. A trip is grouped by ``TRIP_KEY``, so the same
     ``trip_id_performed`` on two dates yields two runtimes.
 
     A trip is omitted (and counted in a warning) unless its arrival endpoint is
@@ -254,12 +331,16 @@ def compute_trip_runtimes(stop_visits: pd.DataFrame) -> pd.DataFrame:
 
     Args:
         stop_visits: Output of :func:`load_stop_visits`.
+        verify_against: Optional trips_performed table. When given, require
+            valid actual trip times and matching scheduled endpoints.
 
     Returns:
         DataFrame with one row per performed trip (``TRIP_KEY``) and columns
         ``service_date``, ``trip_id_performed``, ``start_time``, and
         ``actual_runtime_min``.
     """
+    if verify_against is not None:
+        return _verified_trip_runtimes(stop_visits, verify_against)
     work = stop_visits
     if "schedule_relationship" in work.columns:
         work = work.loc[work["schedule_relationship"].fillna("Scheduled") != "Skipped"]
@@ -299,6 +380,52 @@ def compute_trip_runtimes(stop_visits: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _verified_trip_runtimes(visits: pd.DataFrame, trips: pd.DataFrame) -> pd.DataFrame:
+    """Select the scheduled terminal rows first, including skipped and untimed visits."""
+    if not {"schedule_departure_time", "schedule_arrival_time"}.intersection(visits.columns):
+        raise ValueError("--require-complete-trips needs scheduled times in stop_visits.")
+    work = _parse_service_date(visits).sort_values([*TRIP_KEY, "trip_stop_sequence"])
+    if "schedule_relationship" in work:
+        rel = work.schedule_relationship.fillna("").str.strip().str.casefold()
+        work = work.loc[rel.isin(["", "scheduled", "skipped"])].copy()
+        work.loc[rel.eq("skipped"), ["actual_departure_time", "actual_arrival_time"]] = pd.NaT
+    missing = pd.Series(pd.NaT, index=work.index)
+    dep = _parse_datetimes(work.get("schedule_departure_time", missing))
+    arr = _parse_datetimes(work.get("schedule_arrival_time", missing))
+    work = work.assign(_sched_start=dep.fillna(arr), _sched_end=arr.fillna(dep))
+    first = work.drop_duplicates(TRIP_KEY)[
+        [*TRIP_KEY, "trip_stop_sequence", "_sched_start", "actual_departure_time"]
+    ]
+    last = work.drop_duplicates(TRIP_KEY, keep="last")[
+        [*TRIP_KEY, "trip_stop_sequence", "_sched_end", "actual_arrival_time"]
+    ]
+    bounds = first.merge(last, on=TRIP_KEY, suffixes=("_first", "_last"), validate="1:1")
+    fields = ["schedule_trip_start", "schedule_trip_end", "actual_trip_start", "actual_trip_end"]
+    rows = bounds.merge(
+        _parse_service_date(trips[[*TRIP_KEY, *fields]]), how="left", on=TRIP_KEY, validate="1:1"
+    )
+    valid = (
+        rows.trip_stop_sequence_last.gt(rows.trip_stop_sequence_first)
+        & rows._sched_start.eq(_parse_datetimes(rows.schedule_trip_start))
+        & rows._sched_end.eq(_parse_datetimes(rows.schedule_trip_end))
+        & rows._sched_end.gt(rows._sched_start)
+        & _parse_datetimes(rows.actual_trip_end).gt(_parse_datetimes(rows.actual_trip_start))
+        & rows.actual_arrival_time.gt(rows.actual_departure_time)
+    )
+    logging.info("Excluded %d trips with missing or mismatched endpoints.", (~valid).sum())
+    if len(valid) and not valid.any():
+        logging.warning(
+            "No runtimes passed the endpoint check. Review the feed's timing definitions."
+        )
+    out = rows.loc[valid, ["trip_id_performed", "service_date", "actual_departure_time"]].rename(
+        columns={"actual_departure_time": "start_time"}
+    )
+    out["actual_runtime_min"] = (
+        rows.loc[valid, "actual_arrival_time"] - out.start_time
+    ).dt.total_seconds() / 60
+    return out.reset_index(drop=True)
+
+
 def join_route_attributes(
     trip_runtimes: pd.DataFrame, trips_performed: pd.DataFrame
 ) -> pd.DataFrame:
@@ -333,7 +460,7 @@ def join_route_attributes(
 
     merged = _parse_service_date(trip_runtimes).merge(trips_small, on=TRIP_KEY, how="inner")
 
-    start_label = merged["start_time"].dt.strftime("%H:%M")
+    start_label = _parse_datetimes(merged["start_time"]).dt.strftime("%H:%M")
     direction = merged["direction_id"].astype(str) if "direction_id" in merged.columns else ""
     fallback = merged["route_id"].astype(str) + "_" + direction + "_" + start_label
     if "trip_id_scheduled" in merged.columns:
@@ -656,10 +783,17 @@ def run(cfg: Config) -> Dict[str, pd.DataFrame]:
     Returns:
         Mapping with keys ``panel`` (route x month) and ``rollup`` (route level).
     """
-    stop_visits = load_stop_visits(cfg.stop_visits_path)
-    trips = load_trips_performed(cfg.trips_performed_path)
-
-    runtimes = compute_trip_runtimes(stop_visits)
+    if not cfg.require_complete_trips:
+        logging.warning("Endpoint checks disabled. Trip runtimes may include partial trips.")
+    stop_visits = load_stop_visits(
+        cfg.stop_visits_path, require_complete_trips=cfg.require_complete_trips
+    )
+    trips = load_trips_performed(
+        cfg.trips_performed_path, require_complete_trips=cfg.require_complete_trips
+    )
+    runtimes = compute_trip_runtimes(
+        stop_visits, verify_against=trips if cfg.require_complete_trips else None
+    )
     joined = join_route_attributes(runtimes, trips)
 
     if cfg.routes_to_include:
@@ -697,6 +831,7 @@ def run(cfg: Config) -> Dict[str, pd.DataFrame]:
         f"{window[-1] if window else 'none'} ({len(window)} month(s))",
         f"Aggregation:        {agg_label}",
         f"Panel rows:         {len(panel)}",
+        f"Require matching trip endpoints: {cfg.require_complete_trips}",
     ]
     if not write_run_log(cfg.output_dir, summary_lines) and REQUIRE_RUN_LOG:
         raise RuntimeError(
@@ -747,14 +882,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument(
-        "--stop-visits", default=STOP_VISITS_PATH, help="Path to stop_visits CSV or Parquet."
+        "--stop-visits",
+        default=STOP_VISITS_PATH,
+        help="Path to stop_visits CSV or Parquet, or a folder.",
     )
     p.add_argument(
         "--trips-performed",
         default=TRIPS_PERFORMED_PATH,
-        help="Path to trips_performed CSV or Parquet.",
+        help="Path to trips_performed CSV or Parquet, or a folder.",
     )
     p.add_argument("--output-dir", default=OUTPUT_DIR, help="Directory for outputs.")
+    p.add_argument(
+        "--require-complete-trips",
+        action=argparse.BooleanOptionalAction,
+        default=REQUIRE_COMPLETE_TRIPS,
+        help="Verify trip endpoints. --no-require-complete-trips allows partial runtimes.",
+    )
     p.add_argument(
         "--trim-frac",
         type=float,
@@ -817,6 +960,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         trips_performed_path=Path(args.trips_performed).expanduser(),
         output_dir=Path(args.output_dir).expanduser(),
         trim_frac=args.trim_frac,
+        require_complete_trips=args.require_complete_trips,
         window_months=args.window_months,
         normalize_by_month=args.normalize,
         end_month=args.end_month,

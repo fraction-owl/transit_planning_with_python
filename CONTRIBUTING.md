@@ -66,9 +66,29 @@ For scheduled service and observed operations/ridership, analysis scripts should
 
 - **AVL and APC exports go through a converter.** A script that reads an AVL or APC export (CLEVER, for example) is a converter: it goes in `scripts/conversion_tools/` and writes TIDES (see File Organization). Analysis scripts read the TIDES tables, not the export.
 - **The runner converts, checks, then analyzes.** When the selected jobs need raw exports converted, `run_planning_tools.py` runs the converter first, then TIDES QA/QC (`tides_qaqc`), then the analysis. It does this for CLEVER today.
-- **One OTP calculation.** `otp_runtime_from_tides.py` is the reference for on-time performance. Other scripts that score OTP should give the same result for the same TIDES input.
+- **One OTP calculation.** `otp_runtime.py` is the reference for on-time performance. Other scripts that score OTP should give the same result for the same TIDES input.
 - **Keep the vendor input until the TIDES path matches it.** When an analysis script moves from a vendor export to TIDES, keep the vendor input working until a test shows that the TIDES path produces the same outputs, for example by converting a sample export and comparing the two runs. Then retire the vendor input and remove vendor terms such as `_from_avl` from the script's name.
-- Some scripts still read AVL exports directly: `runtime_workflow.py` (prepared CLEVER trip and timepoint exports, with no TIDES input yet), `trip_runtime_diagnostics_from_avl.py` (vendor trip CSVs as well as TIDES `trips_performed`) and `otp_by_timepoint_from_avl.py` (the vendor OTP-by-timepoint CSV as well as a joined TIDES table).
+
+Existing exceptions include prepared CLEVER inputs for historical runs of `runtime_workflow.py` and vendor summaries in `otp_by_timepoint_from_avl.py`. See the [operations migration guide](PLANNING_RUNNER.md#update-saved-operations-commands-and-notebooks) for TIDES workflows and historical comparisons.
+
+### Handling agency exports
+
+- **Document the input before adding a workaround.** Say what one row represents, which columns
+  and units are required, what makes a row unique, which identifiers to use, and how to prepare a
+  clean example. For monthly NTD inputs, use one workbook per month with one detail sheet, column
+  names in row 1, and no subtotals, footers or repeated data.
+- **Normalize formatting only when the meaning is clear.** Preserve source identifiers as text.
+  Use documented aliases or explicit mappings. Keep vendor-specific parsing in converters.
+  Preserve the actual detail of aggregate reports. Never invent individual events from averages.
+- **Report ambiguity before it affects a result.** If several files, worksheets or column mappings
+  could supply the same records, stop the affected analysis and explain how to select a single
+  authoritative input. Do not guess a direction, replace an unknown count with zero, or sum
+  duplicate rows unless the documented input rules establish that the rows are additive.
+- **Make problems easy to correct.** Identify the file, sheet, row or record key, field, and
+  corrective action where available. Record any exclusions and their effects on coverage.
+  Mark affected measures as incomplete or unavailable. Keep independent checks running.
+- **Test the boundary.** Use synthetic examples for a valid export, a harmless format variation
+  and an ambiguous or invalid export. Verify the resulting totals and the diagnostic message.
 
 ## ⚙️ Runtime Behavior
 
@@ -214,7 +234,7 @@ Guidelines:
 
   ```python
   See Also:
-      - ``otp_runtime_from_tides.py``
+      - ``otp_runtime.py``
       - ``otp_by_route.py``
   ```
 

@@ -32,7 +32,7 @@ The [workbook](completed_checklist.xlsx) uses stop codes. The importer looks up 
 | --- | --- | --- |
 | 1001 | S1 | Entering N confirms the bench was removed. Seating changes from 1 to 2. |
 | 1002 | S2 | The unchecked row produces no review entries, even with a prefilled Y. |
-| 1004 | S4 | Clearing a prefilled Y flags seating for review. Its status stays 1. |
+| 1004 | S4 | The cleared Y produces one review entry. Both status columns show 1 because seating stays on record. |
 | 1010 | S10 | The first visit adds a nearby shelter (3) and explicitly unknown seating (0). |
 
 Mark inspected stops with X. Leave unobserved amenities blank and enter N for a confirmed absence.

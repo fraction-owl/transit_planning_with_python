@@ -52,9 +52,23 @@ def test_profile_errors(tmp_path: Path) -> None:
         runner.selection(cfg, "otpp")
 
 
+def test_profiles_ignore_retired_spare_ratio_but_reject_unknown_keys(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    profile = tmp_path / "agency_settings.txt"
+    assert "spare_ratio_pct" not in profile.read_text()
+    assert "spare_ratio_pct" not in cfg
+    with profile.open("a") as f:
+        f.write("spare_ratio_pct = 20\n")
+    assert runner.settings_from(tmp_path) == cfg
+    with profile.open("a") as f:
+        f.write("unknown_setting = 20\n")
+    with pytest.raises(ValueError, match="unknown setting"):
+        runner.settings_from(tmp_path)
+
+
 def test_optional_hours_policy(tmp_path: Path) -> None:
     cfg = config(tmp_path)
-    assert cfg["spare_ratio_pct"] == cfg["min_recovery_pct"] == ""
+    assert cfg["min_recovery_pct"] == ""
     assert cfg["recovery_basis"] == "running_time"
     assert cfg["layover_in_revenue_hours"] == "true"
     profile = tmp_path / "agency_settings.txt"
@@ -237,6 +251,63 @@ def test_route_stops_never_selects_excluded_routes(tmp_path: Path) -> None:
     args, _ = runner.arguments("route_stops", cfg, inv, tmp_path, tmp_path, "gpd")
     names = set(args[args.index("--routes") + 1 :])
     assert exporter.identify_target_route_ids(routes, names)[0] == {"B", "C"}
+
+
+def test_route_stop_inventory_uses_profile_and_exclusions(tmp_path: Path) -> None:
+    runner.templates(tmp_path)
+    feed = tiny_feed(tmp_path)
+    with (feed / "stop_times.txt").open("a") as times:
+        times.write("t4,s1,1,09:00:00,09:00:00\n")
+    (tmp_path / "non_revenue_routes.txt").write_text("R4\n")
+    edit(tmp_path, "input_paths", "gtfs_current", "feed")
+    edit(tmp_path, "agency_settings", "stop_key", "stop_id")
+    edit(tmp_path, "run_settings", "route_stop_inventory", "all")
+    assert runner.main(run_args(tmp_path, "--only", "route_stops")) == 0
+    path = next((tmp_path / "runs").rglob("stop_inventory.csv"))
+    with path.open(newline="", encoding="utf-8") as inventory:
+        assert list(csv.reader(inventory)) == [
+            ["stop_id", "stop_name", "Routes and directions", "X (longitude)", "Y (latitude)"],
+            ["s1", "One", "10", "", ""],
+        ]
+
+
+def test_passenger_inventory_preserves_event_shared_and_unscheduled_stops(tmp_path: Path) -> None:
+    runner.templates(tmp_path)
+    feed = tiny_feed(tmp_path)
+    with (feed / "stops.txt").open("a") as stops:
+        stops.write("s2,Garage,2\ns3,Event Center,3\ns4,Seasonal,4\n")
+    with (feed / "stop_times.txt").open("a") as times:
+        times.write(
+            "t4,s1,1,09:00:00,09:00:00\nt4,s2,2,09:05:00,09:05:00\nt2,s3,1,10:00:00,10:00:00\n"
+        )
+    (tmp_path / "non_revenue_routes.txt").write_text("40\n")
+    (tmp_path / "event_routes.txt").write_text("R2\n")
+    edit(tmp_path, "input_paths", "gtfs_current", "feed")
+    edit(tmp_path, "run_settings", "exclude_events", "true")
+    edit(tmp_path, "run_settings", "route_stop_inventory", "passenger")
+    assert runner.main(run_args(tmp_path, "--only", "route_stops")) == 0
+    path = next((tmp_path / "runs").rglob("stop_inventory.csv"))
+    with path.open(newline="", encoding="utf-8") as inventory:
+        assert list(csv.reader(inventory))[1:] == [
+            ["1", "One", "10", "", ""],
+            ["3", "Event Center", "No selected service", "", ""],
+            ["4", "Seasonal", "No scheduled trips", "", ""],
+        ]
+    log = (path.parent / "route_stops_exporter_runlog.txt").read_text(encoding="utf-8")
+    assert "Non-revenue-only stop_ids (1): s2" in log
+    assert "stop_code: 4 (Seasonal)" in log
+
+
+def test_route_stop_inventory_legacy_and_invalid_settings(tmp_path: Path) -> None:
+    config(tmp_path)
+    path = tmp_path / "run_settings.txt"
+    path.write_text(re.sub(r"(?m)^route_stop_inventory = .*\n", "", path.read_text()))
+    cfg = runner.settings_from(tmp_path)
+    assert cfg["route_stop_inventory"] == "off"
+    cfg["route_stop_inventory"] = "invalid"
+    problems = runner.setting_problems(cfg)
+    assert set(problems) == {"route_stop_inventory"}
+    assert "route_stop_inventory" in runner.JOBS["route_stops"].needs.split()
 
 
 def test_python_paths_keep_symlinks(tmp_path: Path) -> None:
@@ -565,7 +636,7 @@ def test_tods_checks(tmp_path: Path, files: dict[str, str], complete: str, messa
 @pytest.mark.parametrize(
     ("job", "module"),
     [
-        ("otp", "scripts.operations_tools.otp_runtime_from_tides"),
+        ("otp", "scripts.operations_tools.otp_runtime"),
         ("ridership", "scripts.ridership_tools.ridership_from_tides"),
     ],
 )
@@ -637,7 +708,7 @@ def test_pasted_runner_ignores_kernel_flags_and_stale_file(tmp_path: Path, monke
 
 def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
     """Scope TIDES jobs with tides_routes, never with the conversion-only clever_routes."""
-    from scripts.operations_tools import otp_runtime_from_tides, tides_qaqc
+    from scripts.operations_tools import otp_runtime, tides_qaqc
 
     cfg = config(tmp_path)
     feed = runner.inspect_feed(Path(cfg["gtfs"]), "stop_code")
@@ -660,10 +731,10 @@ def test_qa_preserves_requested_routes_and_rejects(tmp_path: Path) -> None:
     assert qa.routes == sorted(set(feed.routes) - {routes[2]})
     assert qa.unmatched_visits == str(rejected)
     assert not qa.stop_visits
-    assert not parsed("otp", otp_runtime_from_tides).routes_include
+    assert not parsed("otp", otp_runtime).routes_include
     cfg["tides_routes"] = ",".join(routes[:2])
     assert parsed("tides_qaqc", tides_qaqc).routes == routes[:2]
-    assert parsed("otp", otp_runtime_from_tides).routes_include == routes[:2]
+    assert parsed("otp", otp_runtime).routes_include == routes[:2]
     cfg["tides_routes"] = ",".join(routes)
     with pytest.raises(ValueError, match="route lists exclude"):
         parsed("tides_qaqc", tides_qaqc)
@@ -775,6 +846,46 @@ def partial_clever_exports(root: Path) -> tuple[Path, Path]:
         with (raw / name).open("w", encoding="utf-8", newline="") as f:
             csv.writer(f).writerows(rows)
     return gtfs, raw
+
+
+def test_clever_uses_non_revenue_route_list(tmp_path: Path) -> None:
+    gtfs, raw = partial_clever_exports(tmp_path)
+    routes = gtfs / "routes.txt"
+    routes.write_text(
+        routes.read_text().replace("B,T,B,", "B,T,9999A,").replace("C,T,C,", "C,T,9999C,")
+    )
+    with (raw / "runtime.csv").open("a") as f:
+        f.write("X,STRGR,N,X1,X,Revenue,1/5/2026 08:00,1/5/2026 08:20,,\n")
+    run = tmp_path / "run"
+    settings = run / "settings"
+    cfg = config(settings)
+    cfg.update(gtfs=str(gtfs), period_start="2026-01-05", period_end="2026-01-07")
+    path = settings / "non_revenue_routes.txt"
+    path.write_text("9999* # two short names\nSTRGR\n")
+    commands = {}
+    report = runner.prepare_clever(ROOT, raw, run, cfg, ["tides_qaqc"], False, commands)
+    assert report.status == "SUCCESS", report.detail
+    with (run / "clever" / "excluded_routes.csv").open() as f:
+        assert {row["route_id"] for row in csv.DictReader(f)} == {"B", "C", "STRGR"}
+    inv = runner.inventory(cfg, settings, ["tides_qaqc"])
+    assert inv.excluded == ["B", "C"]
+    assert "exclusions" not in inv.blocked
+    assert runner.clever_exclusions(dict(cfg, route_key="route_short_name"), settings) == ["B", "C"]
+    assert runner.clever_exclusions(dict(cfg, route_key="route_id"), settings) == ["9999*", "STRGR"]
+
+
+def test_clever_invalid_non_revenue_lists_block_conversion(tmp_path: Path) -> None:
+    gtfs, raw = partial_clever_exports(tmp_path)
+    routes = gtfs / "routes.txt"
+    routes.write_text(routes.read_text().replace("B,T,B,", "B,T,A,"))
+    settings = tmp_path / "settings"
+    cfg = config(settings)
+    cfg.update(gtfs=str(gtfs))
+    for entry in ("A", "*", "A*B"):
+        (settings / "non_revenue_routes.txt").write_text(entry)
+        report = runner.prepare_clever(ROOT, raw, tmp_path, cfg, ["tides_qaqc"], False, {})
+        assert report.status == "BLOCKED" and "non_revenue_routes.txt" in report.detail
+        assert "exclusions" in runner.inventory(cfg, settings, ["tides_qaqc"]).blocked
 
 
 @pytest.mark.parametrize(("scope", "checked"), [("A,B", {"A", "B"}), ("", {"A", "B", "C"})])
@@ -1236,3 +1347,171 @@ def test_show_failed_coverage_without_warnings(
     assert "OSError: work layer does not exist" in text and "first line" not in text
     assert runner.main(["--coverage-log", str(tmp_path)]) == 0
     assert "OSError: work layer does not exist" in capsys.readouterr().out
+
+
+LOAD_FIXTURE = FIXTURES / "avl_apc_exports" / "mock_statistics_by_route_and_trip_dc.xlsx"
+
+
+def test_sample_max_load(tmp_path: Path) -> None:
+    """Exercise the aggregate fixture, GTFS ID to short name conversion and actual child."""
+    before = LOAD_FIXTURE.read_bytes()
+    assert runner.main(["--sample", "--only", "max_load", "--output-dir", str(tmp_path)]) == 0
+    assert LOAD_FIXTURE.read_bytes() == before
+    report = summary_rows(tmp_path)["max_load"]
+    assert report["status"] == "SUCCESS"
+    assert "7 over limit out of 10 measured trip rows. 0 unknown." in report["detail"]
+    assert "max_load/load_flags.txt" in report["detail"]
+    folder = next(tmp_path.glob("run_*")) / "max_load"
+    log = (folder / "load_flags.txt").read_text(encoding="utf-8")
+    assert "1000009" in log and "1000004" not in log
+    assert "TRIPS_COUNT" in log and "TRIP_NUMBER" in log
+    with next(folder.glob("*_processed.csv")).open(encoding="utf-8-sig") as handle:
+        trips = list(csv.DictReader(handle))
+    assert len(trips) == 10
+    for row in trips:
+        express = row["ROUTE_NAME"] == "20"
+        assert float(row["LOAD_FACTOR_LIMIT"]) == (1.0 if express else 1.25)
+        assert row["BUS_SEATS"] == "39"
+        assert row["LOAD_FACTOR_VIOLATION"] == ("FALSE" if express else "TRUE")
+    assert len(list(folder.glob("*.xlsx"))) == 4
+    assert "['20']" in next(folder.glob("*_runlog.txt")).read_text(encoding="utf-8")
+
+
+def test_max_load_selection_and_old_settings(tmp_path: Path) -> None:
+    config(tmp_path)
+    for name in ("input_paths", "agency_settings", "service_standards"):
+        path = tmp_path / f"{name}.txt"
+        path.write_text(
+            re.sub(
+                r"(?m)^(bus_seats|max_load_workbook|\w+_load_factor_limit) = .*\n",
+                "",
+                path.read_text(),
+            )
+        )
+    cfg = runner.settings_from(tmp_path)
+    assert cfg["bus_seats"] == "39"
+    assert "max_load" not in runner.selection(cfg)
+    assert runner.main(run_args(tmp_path, "--only", "max_load", "--validate-only")) == 2
+    assert "max_load_workbook" in summary_rows(tmp_path)["max_load"]["detail"]
+    cfg["max_load_workbook"] = str(LOAD_FIXTURE)
+    jobs = runner.selection(cfg)
+    assert "max_load" in jobs and "ridership" not in jobs and "otp" not in jobs
+    cfg["exclude"] = "max_load"
+    assert "max_load" not in runner.selection(cfg)
+    assert runner.selection(cfg, "max_load") == ["max_load"]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("bus_seats", "0"),
+        ("bus_seats", "2.5"),
+        ("express_load_factor_limit", "nan"),
+        ("local_load_factor_limit", "inf"),
+        ("local_load_factor_limit", "-1"),
+    ],
+)
+def test_bad_load_settings_are_isolated(tmp_path: Path, name: str, value: str) -> None:
+    cfg = config(tmp_path)
+    cfg[name] = value
+    problems = runner.setting_problems(cfg)
+    assert set(problems) == {"max_load"}
+    assert name in problems["max_load"]
+
+
+def test_mixed_service_class_cannot_share_a_short_name(tmp_path: Path) -> None:
+    config(tmp_path)
+    edit(tmp_path, "input_paths", "gtfs", str(tiny_feed(tmp_path)))
+    edit(tmp_path, "input_paths", "max_load_workbook", str(LOAD_FIXTURE))
+    edit(tmp_path, "agency_settings", "route_key", "route_id")
+    (tmp_path / "express_routes.txt").write_text("R1\n")
+    assert runner.main(run_args(tmp_path, "--only", "calendar,max_load", "--validate-only")) == 2
+    rows = summary_rows(tmp_path)
+    assert rows["calendar"]["status"] == "READY"
+    assert rows["max_load"]["status"] == "BLOCKED"
+    assert "express_routes.txt" in rows["max_load"]["detail"]
+
+
+def test_load_alerts_and_unknowns(tmp_path: Path) -> None:
+    """Apply agency overrides to a prepared month without TIDES and respect exclusions."""
+    from openpyxl import load_workbook
+
+    config(tmp_path)
+    book = load_workbook(LOAD_FIXTURE)
+    sheet = book.worksheets[0]
+    # Three local and three express trips. Exclude the remaining route.
+    for row, value in enumerate((60, 60.01, None, 40, 40.01, 0), 2):
+        sheet[f"O{row}"].value = value
+    book.save(tmp_path / "month.xlsx")
+    edit(tmp_path, "input_paths", "max_load_workbook", "month.xlsx")
+    edit(tmp_path, "agency_settings", "bus_seats", "50")
+    edit(tmp_path, "service_standards", "express_load_factor_limit", "0.8")
+    edit(tmp_path, "service_standards", "local_load_factor_limit", "1.2")
+    (tmp_path / "express_routes.txt").write_text("20 # express\n")
+    (tmp_path / "non_revenue_routes.txt").write_text("DC_R30\n")
+    assert runner.main(run_args(tmp_path, "--only", "max_load")) == 0
+    report = summary_rows(tmp_path)["max_load"]
+    assert report["status"] == "SUCCESS"
+    assert "2 over limit out of 5 measured trip rows. 1 unknown." in report["detail"]
+    folder = next(tmp_path.glob("runs/run_*/max_load"))
+    over, unknown = (folder / "load_flags.txt").read_text().split("1 trip(s) have no MAX_LOAD")
+    assert "1000002" in over and "1000005" in over
+    assert "1000003" in unknown and "1000003" not in over
+    assert not (folder / "30.xlsx").exists()
+    assert "Seats: 50" in (folder / "month_processed_runlog.txt").read_text()
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_invalid_workbook_blocks_only_max_load(tmp_path: Path, validate: bool) -> None:
+    from openpyxl import load_workbook
+
+    config(tmp_path)
+    book = load_workbook(LOAD_FIXTURE)
+    book.create_sheet("Totals")
+    book.save(tmp_path / "month.xlsx")
+    edit(tmp_path, "input_paths", "max_load_workbook", "month.xlsx")
+    args = run_args(tmp_path, "--only", "calendar,max_load")
+    assert runner.main([*args, "--validate-only"] if validate else args) == 2
+    rows = summary_rows(tmp_path)
+    assert rows["calendar"]["status"] == ("READY" if validate else "SUCCESS")
+    assert rows["max_load"]["status"] == "BLOCKED"
+    assert "one detail sheet" in rows["max_load"]["detail"]
+    assert not list(tmp_path.rglob("*_processed.xlsx"))
+
+
+def test_validate_max_load_does_not_export_trips(tmp_path: Path) -> None:
+    config(tmp_path)
+    edit(tmp_path, "input_paths", "max_load_workbook", str(LOAD_FIXTURE))
+    args = run_args(tmp_path, "--only", "max_load", "--validate-only")
+    assert runner.main(args) == 0
+    assert summary_rows(tmp_path)["max_load"]["status"] == "READY"
+    assert not list(tmp_path.rglob("*_processed.*"))
+    assert not list(tmp_path.rglob("load_flags.txt"))
+    (tmp_path / "express_routes.txt").write_text("missing_route\n")
+    assert runner.main([*args, "--output-dir", str(tmp_path / "retry")]) == 2
+    assert "missing_route" in summary_rows(tmp_path / "retry")["max_load"]["detail"]
+
+
+@pytest.mark.parametrize("key", runner.TITLE_VI_THRESHOLDS)
+def test_title_vi_thresholds(tmp_path: Path, key: str) -> None:
+    runner.templates(tmp_path)
+    profile = tmp_path / "agency_settings.txt"
+    original = profile.read_text()
+    for suffix in ("", f"{key} =\n"):
+        profile.write_text(original + suffix)
+        cfg = runner.read_settings(tmp_path, ["agency_settings"])
+        assert runner.title_vi_threshold_met(cfg, key, 100) is None
+
+    profile.write_text(original + f"{key} = 12.5\n")
+    cfg = runner.read_settings(tmp_path, ["agency_settings"])
+    assert runner.title_vi_threshold_met(cfg, key, 12.5) is True
+    assert runner.title_vi_threshold_met(cfg, key, 12.49) is False
+    assert runner.title_vi_threshold_met(cfg, key, -13) is (key == "major_service_change_pct")
+    assert all(not cfg[k] for k in runner.TITLE_VI_THRESHOLDS if k != key)
+    with pytest.raises(ValueError, match="finite"):
+        runner.title_vi_threshold_met(cfg, key, float("nan"))
+
+    for bad in ("0", "-1", "100.1", "nan", "inf", "10%"):
+        profile.write_text(original + f"{key} = {bad}\n")
+        with pytest.raises(ValueError, match=key):
+            runner.read_settings(tmp_path, ["agency_settings"])
