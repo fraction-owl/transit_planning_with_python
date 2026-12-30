@@ -15,6 +15,15 @@ Outputs:
     The run log records the loaded configuration text and resolved paths. Optional
     garage assignments add metadata to detailed data and route summaries.
 
+Trend flags:
+    NegativeTrendFlags.txt compares weekday average boardings and passengers per
+    revenue hour, trip and revenue mile with the same calendar month a year ago.
+    By default each of the latest two months must be down at least 10% on the
+    same metric. This requires 14 calendar months of history (13 for one month).
+    Only the paired months need data. Missing or excluded comparisons are listed
+    separately. Older configs and run logs use this same year-over-year test.
+    The old rolling_window and min_coverage settings are ignored.
+
 Typical usage:
     In MANUAL mode, set DATA_ROOT and OUTPUT_DIR below. Use filenames with
     one English month (full or abbreviated) and year, e.g. August 2030.xlsx.
@@ -105,8 +114,8 @@ SERVICE_TYPES: Final[dict[str, str]] = {}  # {"local": "A1, A2"}
 CORRIDORS: Final[dict[str, str]] = {}  # {"River": "A1, B1"}
 GARAGE_ASSIGNMENTS: Final[dict[str, str]] = {}  # {"North": "A1, A2"}
 EXCLUDE_DATA: Final[dict[str, str]] = {}  # {"Aug-2030": "A1, A2"} or {"Aug-2030": "*"}
-ROLLING_WINDOW: Final[int] = 12
-MIN_COVERAGE: Final[float] = 0.75
+# Minimum year-over-year drop in each required month. Set REQUIRE_TWO_MONTHS
+# to False to check just the latest month against the same month last year.
 DECLINE_THRESH_PCT: Final[float] = 10.0
 REQUIRE_TWO_MONTHS: Final[bool] = True
 LOG_LEVEL: Final[str] = "INFO"
@@ -188,8 +197,6 @@ class AppConfig:
     service_types: dict[str, list[str]]
     corridors: dict[str, list[str]]
     garage_assignments: dict[str, list[str]]
-    rolling_window: int
-    min_coverage: float
     decline_thresh_pct: float
     require_two_months: bool
     exclude_data: dict[str, str | list[str]]
@@ -199,6 +206,7 @@ class AppConfig:
     from_manual: bool = False
     config_base_dir: Path | None = None
     ignored_sections: tuple[str, ...] = ()
+    ignored_trend_keys: tuple[str, ...] = ()
 
     @property
     def ordered_periods(self) -> list[str]:
@@ -467,8 +475,6 @@ def manual_config_text(base: Path) -> str:
             "garage_assignments": GARAGE_ASSIGNMENTS,
             "exclude_data": EXCLUDE_DATA,
             "trend": {
-                "rolling_window": str(ROLLING_WINDOW),
-                "min_coverage": str(MIN_COVERAGE),
                 "decline_thresh_pct": str(DECLINE_THRESH_PCT),
                 "require_two_months": str(REQUIRE_TWO_MONTHS),
             },
@@ -522,10 +528,11 @@ def parse_config(
     base_dir: Path | None = None,
 ) -> AppConfig:
     """Convert a ConfigParser into a typed configuration with no silent defaults."""
+    legacy_trend_keys = {"rolling_window", "min_coverage"}
     fixed_keys = {
         "paths": {"data_root", "output_dir"},
         "holidays": {"dates"},
-        "trend": {"rolling_window", "min_coverage", "decline_thresh_pct", "require_two_months"},
+        "trend": {"decline_thresh_pct", "require_two_months"},
         "logging": {"level", "require_run_log"},
     }
     required_sections = set(fixed_keys) | {
@@ -547,6 +554,8 @@ def parse_config(
         )
     for section, expected in fixed_keys.items():
         actual = set(parser[section])
+        if section == "trend":
+            actual -= legacy_trend_keys
         if actual != expected:
             raise ConfigError(
                 f"[{section}]: missing settings={sorted(expected - actual)}, "
@@ -618,11 +627,9 @@ def parse_config(
         if not exclusions[label]:
             raise ConfigError(f"[exclude_data] {label}: supply * or route IDs.")
 
-    window = parser.getint("trend", "rolling_window")
-    coverage = parser.getfloat("trend", "min_coverage")
     threshold = parser.getfloat("trend", "decline_thresh_pct")
-    if window < 1 or not 0 < coverage <= 1 or not 0 < threshold <= 100:
-        raise ConfigError("[trend]: require window >= 1, 0 < coverage <= 1, 0 < decline <= 100.")
+    if not 0 < threshold <= 100:
+        raise ConfigError("[trend]: require 0 < decline_thresh_pct <= 100.")
 
     levels = {
         "DEBUG": logging.DEBUG,
@@ -646,8 +653,7 @@ def parse_config(
         service_types=read_groups(parser, "service_types", exclusive=True),
         corridors=read_groups(parser, "corridors", exclusive=False),
         garage_assignments=read_groups(parser, "garage_assignments", exclusive=True),
-        rolling_window=window,
-        min_coverage=coverage,
+        ignored_trend_keys=tuple(sorted(legacy_trend_keys.intersection(parser["trend"]))),
         decline_thresh_pct=threshold,
         require_two_months=parser.getboolean("trend", "require_two_months"),
         exclude_data=exclusions,
@@ -1231,96 +1237,83 @@ def with_weekday_ex_holiday_columns(
     return out.drop(columns="_removed")
 
 
-def detect_negative_trends_12m(
-    df_time: pd.DataFrame,
-    config: AppConfig,
-) -> pd.DataFrame:
-    """Flag routes with two‑month declines vs. 12‑month baseline.
-
-    Returns one row per route flagged.
-    """
-    window = config.rolling_window
-    pct_threshold = config.decline_thresh_pct
-    min_coverage = config.min_coverage
-    confirm_prev = config.require_two_months
-    flags: list[dict[str, Any]] = []
-
-    metrics = ["weekday_avg", "pph", "ppt", "ppm"]  # adjust if desired
-    periods = config.timeline  # include missing calendar months as gaps
-
-    for route, grp in df_time.groupby("route"):
-        grp = grp.set_index("period").reindex(periods)  # align to master timeline
-
-        for metric in metrics:
-            vals = pd.to_numeric(grp[metric], errors="coerce")
-
-            # Build exclusion mask
-            excl_mask = [_is_excluded(p, str(route), config) for p in periods]
-            vals = vals.mask(pd.Series(excl_mask, index=vals.index))  # convert excluded to NaN
-
-            if vals.notna().sum() < window + 1:
-                continue  # not enough data overall
-
-            latest = vals.iloc[-1]
-            prev = vals.iloc[-2]
-
-            # Rolling baseline excludes latest month
-            baseline_window = vals.iloc[-(window + 1) : -1]  # previous 12
-            valid_fraction = baseline_window.notna().mean()
-
-            if latest is None or pd.isna(latest) or valid_fraction < min_coverage:
-                continue  # insufficient baseline
-
-            baseline_mean = baseline_window.mean(skipna=True)
-            pct_change = 100 * (latest - baseline_mean) / baseline_mean
-
-            # Optionally require previous month below baseline too
-            prev_ok = not confirm_prev or (
-                prev is not None and not pd.isna(prev) and prev < baseline_mean
+def evaluate_year_over_year_trends(df_time: pd.DataFrame, config: AppConfig) -> pd.DataFrame:
+    """Classify each route and metric as flagged, clear or lacking comparable months."""
+    periods = config.timeline
+    required = 2 if config.require_two_months else 1
+    cutoff = -config.decline_thresh_pct
+    rows: list[dict[str, Any]] = []
+    for route, group in df_time.groupby("route"):
+        # On the full calendar grid a 12-row shift always means the same month last year.
+        monthly = group.set_index("period").reindex(periods)
+        excluded = [p for p in periods if _is_excluded(p, str(route), config)]
+        monthly.loc[excluded, :] = float("nan")
+        for metric in ("weekday_avg", "pph", "ppt", "ppm"):
+            values = pd.to_numeric(monthly[metric], errors="coerce")
+            values = values.where((values > 0) & (values < math.inf))
+            prior = values.shift(12)
+            changes = (100 * (values - prior) / prior).tail(required)
+            # An exact 10% drop from 3.0 to 2.7 computes as 9.999999999999995%.
+            if len(changes) < required or changes.isna().any():
+                status = "insufficient"
+            elif all(
+                change <= cutoff or math.isclose(change, cutoff, rel_tol=1e-12)
+                for change in changes
+            ):
+                status = "flagged"
+            else:
+                status = "clear"
+            rows.append(
+                {
+                    "route": route,
+                    "metric": metric,
+                    "status": status,
+                    "latest_value": values.iloc[-1],
+                    "prior_year_value": prior.iloc[-1],
+                    "pct_change": changes.iloc[-1],
+                    "previous_pct_change": changes.iloc[0] if required == 2 else None,
+                }
             )
-
-            if pct_change <= -pct_threshold and prev_ok:
-                flags.append(
-                    {
-                        "route": route,
-                        "metric": metric,
-                        "latest_value": latest,
-                        "baseline_mean": baseline_mean,
-                        "pct_change": pct_change,
-                        "window_months": int(baseline_window.notna().sum()),
-                    }
-                )
-
-    return pd.DataFrame(flags)
+    return pd.DataFrame(rows)
 
 
-def write_trend_log(df_flags: pd.DataFrame, output_dir: Path) -> Path:
-    """Write a plain‑text summary of flagged routes. Return the file path."""
-    out_path = output_dir / "NegativeTrendFlags.txt"
+def write_trend_log(results: pd.DataFrame, config: AppConfig) -> Path:
+    """List sustained declines separately from metrics that could not be evaluated."""
+    out_path = config.output_dir / "NegativeTrendFlags.txt"
+    flagged = results[results["status"] == "flagged"]
+    skipped = results[results["status"] == "insufficient"]
+    duration = "each of the last two months" if config.require_two_months else "the latest month"
+    lines = [
+        f"# Year-over-year declines through {config.ordered_periods[-1]}",
+        f"# At least {config.decline_thresh_pct:g}% below the same month last year in {duration}.",
+        f"# Generated {datetime.now():%Y-%m-%d %H:%M}",
+        "",
+    ]
+    if len(skipped) == len(results):
+        lines.append("# No comparable route metrics.")
+    elif flagged.empty:
+        lines.append("# No negative trends detected among comparable route metrics.")
 
-    if df_flags.empty:
-        logging.info("No negative trends detected.")
-        # create/overwrite an empty file to avoid downstream errors
-        out_path.write_text("# No negative trends detected.\n", encoding="utf-8")
-        return out_path
-
-    lines: list[str] = []
-    header = (
-        f"# Routes flagged for negative trends\n# Generated {datetime.now():%Y-%m-%d %H:%M}\n\n"
-    )
-    lines.append(header)
-
-    for route, grp in df_flags.groupby("route"):
+    for route, group in flagged.groupby("route"):
         lines.append(f"Route {route}:")
-        for _, row in grp.iterrows():
-            lines.append(
+        for _, row in group.iterrows():
+            detail = (
                 f"  • {row['metric']} ↓ {abs(row['pct_change']):.1f}% "
-                f"(latest = {row['latest_value']:.1f}, "
-                f"baseline = {row['baseline_mean']:.1f})"
+                f"(latest = {row['latest_value']:g}, last year = {row['prior_year_value']:g})"
             )
-        lines.append("")  # blank line between routes
+            if config.require_two_months:
+                detail += (
+                    f", previous month ↓ {abs(row['previous_pct_change']):.1f}% year over year"
+                )
+            lines.append(detail)
+        lines.append("")
 
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    if not skipped.empty:
+        lines.append("# Insufficient history or missing, invalid or excluded comparison data")
+        for route, group in skipped.groupby("route"):
+            lines.append(f"  {route} — {', '.join(group['metric'])}")
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     logging.info("Trend log written → %s", out_path)
     return out_path
 
@@ -1523,6 +1516,7 @@ def write_run_log(
         f"Config base directory: {config.config_base_dir or config.source_path.parent}",
         f"Configuration source: {source_kind}",
         f"Input directory:  {config.data_root}",
+        "Trend method: year-over-year decline in each required month.",
         f"Period order:     {', '.join(config.ordered_periods)}",
         "",
         "-" * 72,
@@ -1532,6 +1526,9 @@ def write_run_log(
         config.source_text,
         REPLAY_CONFIG_END,
     ]
+
+    if config.ignored_trend_keys:
+        lines.append(f"Ignored [trend] settings: {', '.join(config.ignored_trend_keys)}")
 
     if service_days is not None and not service_days.empty:
         lines += [
@@ -1663,11 +1660,11 @@ def run_analysis(config: AppConfig) -> int:
             out.to_excel(xw, sheet_name=f"{label}_Route_Level", index=False)
         logging.info("%s summary exported.", label)
 
-    # === STEP 5: TREND FLAGGING (12‑mo baseline) =============================
-    logging.info("\n=== STEP 5: TREND FLAGGING (12‑mo baseline) ===")
+    # === STEP 5: YEAR-OVER-YEAR TREND FLAGGING =============================
+    logging.info("\n=== STEP 5: YEAR-OVER-YEAR TREND FLAGGING ===")
     ts = build_monthly_timeseries(summary_data, config)
-    flags = detect_negative_trends_12m(ts, config)
-    write_trend_log(flags, config.output_dir)
+    trends = evaluate_year_over_year_trends(ts, config)
+    write_trend_log(trends, config)
 
     # === STEP 6: USER-DEFINED TIME WINDOWS ===================================
     logging.info("\n=== STEP 6: TIME-WINDOW OUTPUTS ===")
@@ -1766,6 +1763,11 @@ def main(config_file: str | Path | None = None, *, validate_only: bool = False) 
     )
     # Honor the configured level when an IDE or notebook already has handlers.
     logging.getLogger().setLevel(config.log_level)
+    if config.ignored_trend_keys:
+        logging.warning(
+            "Ignoring [trend] %s. Trend flags now compare the same month year over year.",
+            ", ".join(config.ignored_trend_keys),
+        )
     if config.ignored_sections:
         logging.warning(
             "Ignoring %s: this script no longer makes charts, so these sections can be "

@@ -70,13 +70,12 @@ i_4_corridor = 707, 808
 # south_garage = 505, 606, 707, 808
 
 [trend]
-# Months in the baseline.
-rolling_window = 12
-# Share of the baseline window that must hold valid data.
-min_coverage = 0.75
-# Percent drop vs. baseline that triggers a flag.
+# Minimum percent drop from the same calendar month last year.
 decline_thresh_pct = 10.0
-# true = the latest AND previous month must both be below the baseline.
+# true checks both the latest and preceding month. Each must meet the threshold
+# against its own prior-year month. false checks only the latest month.
+# Allow at least 14 calendar months for two comparisons, or 13 for one.
+# Missing or excluded months in either pair prevent a flag for that metric.
 require_two_months = true
 
 # Months to ignore in trend flagging (e.g. strikes, data outages):
