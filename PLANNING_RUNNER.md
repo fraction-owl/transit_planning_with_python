@@ -358,7 +358,10 @@ TIDES for observed visits and the applicable GTFS feed for scheduled service
 and coverage checks. Use vendor converters before analysis.
 
 For trip diagnostics, convert raw trip CSVs with
-`scripts/conversion_tools/convert_to_tides_trips_performed.py`. Set
+`scripts/conversion_tools/convert_to_tides_trips_performed.py`. For paired
+CLEVER reports, use `clever_to_tides.py` and check the
+[terminal timing policy](#trip-times-for-planning). Match the historical
+trip clock with `--no-planning-times` when comparing older runs. Set
 `INPUT_ROOT_DIR` to the folder containing TIDES `trips_performed` CSV or
 Parquet files. Keep one copy of each export. Set `OUTPUT_ROOT_DIR`,
 `DATE_START`, `DATE_END`, `EXCLUDE_DATES` and `SERVICE_DAY_FILTER` in the

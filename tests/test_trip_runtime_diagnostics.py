@@ -161,6 +161,8 @@ def _write_tides_trips(folder: Path, rows: list[dict[str, str]]) -> Path:
 def test_discover_route_csvs_reads_route_id_from_trip_converter_output(tmp_path: Path) -> None:
     """route_type is blank in converter output; discovery must use route_id."""
     path = _write_tides_trips(tmp_path, [_clever_runtime_row()])
+    audit = pd.read_csv(path, dtype=str).drop(columns=["actual_trip_start", "actual_trip_end"])
+    audit.to_csv(tmp_path / "trip_match_audit.csv", index=False)
     assert dict(target._discover_route_csvs(tmp_path)) == {"301": [path]}
 
 

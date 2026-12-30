@@ -301,6 +301,10 @@ def _discover_route_csvs(
                     "Skipping %s. Convert vendor trips to TIDES trips_performed first.", path
                 )
             continue
+        # A GTFS match audit also carries scheduled trip times but no actuals.
+        if "actual_trip_start" not in header and "actual_trip_end" not in header:
+            logging.info("Skipping %s without TIDES actual trip columns.", path)
+            continue
         if "route_id" not in header:
             raise ValueError(f"{path} is missing route_id. Check the TIDES trips_performed export.")
         if stems.setdefault(path.stem.casefold(), suffix) != suffix:
