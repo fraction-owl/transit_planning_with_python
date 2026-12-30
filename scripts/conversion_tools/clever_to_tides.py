@@ -3,8 +3,8 @@
 Run from run_planning_tools.py or with --folder and a fresh --output directory.
 This file includes both converters. Select either table or both. Omitting GTFS
 leaves scheduled trip IDs blank. For visits alone GTFS checks route/date coverage.
-Use a list of feeds or a directory of ZIPs for calendar-based matching. If overlapping
-schedules disagree, specify dated signup windows in a CSV. Parquet requires
+Point GTFS_PATH or --gtfs to a folder of ZIPs with non-overlapping service dates.
+If overlapping schedules disagree, specify dated signup windows in a CSV. Parquet requires
 pyarrow. For data files only, select --no-diagnostics --no-run-log.
 The source export dates and folder labels do not determine service dates or routes.
 
@@ -57,7 +57,8 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 INPUT_DIR: Path | None = None  # Nested Event Runtime Analysis and Stop Visit Events
-GTFS_PATH: Path | list[Path] | None = None  # ZIP, folder, list of feeds or dated signup CSV
+# Set to a folder of GTFS ZIPs with non-overlapping service dates, e.g. Path("feeds").
+GTFS_PATH: Path | list[Path] | None = None  # None skips GTFS checks with a warning.
 OUTPUT_DIR: Path | None = None  # Empty destination outside the export tree
 CROSSWALK_PATH: Path | None = None
 SPLIT_FOLDERS = False
@@ -1226,11 +1227,9 @@ def signup_windows(gtfs: Path, days: set[str]) -> list[tuple[Path, str, list[str
 
 def gtfs_input(value: Path | str | Sequence[Path | str] | None) -> Path | list[Path] | None:
     """Validate notebook and CLI paths before scanning potentially large CLEVER exports."""
-    if value is None:
+    if not value or (isinstance(value, str) and not value.strip()):
         return None
     entries = value if isinstance(value, (list, tuple)) else [value]
-    if not entries:
-        raise ValueError("GTFS_PATH is empty. Supply a feed or use None to skip GTFS.")
     paths = []
     for entry in entries:
         if not isinstance(entry, (str, Path)) or not str(entry).strip():
@@ -1274,6 +1273,8 @@ def combined_schedules(
     empty = pd.DataFrame(columns=fields)
     plans: dict[str, pd.DataFrame] = {}
     sources: dict[str, list[str]] = {}
+    date_keys = {day: day.replace("-", "") for day in sorted(days)}
+    uncovered = days.copy()
     for path in feeds:
         # Avoid loading potentially large stop_times files for historical signups.
         meta = feed_tables(path, ("calendar", "calendar_dates", "feed_info"))
@@ -1292,24 +1293,20 @@ def combined_schedules(
         )
         info = meta.get("feed_info", pd.DataFrame())
         limits = info.iloc[0] if len(info) == 1 else {}
-        starts = limits.get("feed_start_date") or "00000000"
-        ends = limits.get("feed_end_date") or "99999999"
+        bounds = []
         if not cal.empty:
-            starts = max(
-                starts,
-                min(cal.start_date.min(), exc.date.min())
-                if not exc.empty
-                else cal.start_date.min(),
-            )
-            ends = min(
-                ends,
-                max(cal.end_date.max(), exc.date.max()) if not exc.empty else cal.end_date.max(),
-            )
-        elif not exc.empty:
-            starts, ends = max(starts, exc.date.min()), min(ends, exc.date.max())
-        eligible = [d for d in sorted(days) if starts <= d.replace("-", "") <= ends]
+            bounds.append((cal.start_date.min(), cal.end_date.max()))
+        if not exc.empty:
+            bounds.append((exc.date.min(), exc.date.max()))
+        if not bounds:
+            raise ValueError(f"{path.name} has no GTFS calendar dates.")
+        # A feed can explicitly cover days without scheduled service.
+        starts = limits.get("feed_start_date") or min(first for first, _ in bounds)
+        ends = limits.get("feed_end_date") or max(last for _, last in bounds)
+        eligible = [day for day, key in date_keys.items() if starts <= key <= ends]
         if not eligible:
             continue
+        uncovered.difference_update(eligible)
         logger.info("Checking GTFS %s for %s through %s", path.name, eligible[0], eligible[-1])
         schedule, _, _ = read_feed(path, crosswalk_path)
         if routes:
@@ -1331,6 +1328,11 @@ def combined_schedules(
                 )
             plans[day] = plan
             sources.setdefault(day, []).append(path.name)
+    if uncovered:
+        logger.warning(
+            "Cannot check scheduled coverage for dates outside all GTFS feed ranges: %s",
+            date_ranges(uncovered),
+        )
     overlaps = sum(len(names) > 1 for names in sources.values())
     if overlaps:
         logger.info("Overlapping GTFS feeds agreed on matching fields for %d dates.", overlaps)
@@ -2197,6 +2199,10 @@ def write_table(
 
 def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
     """Stage TIDES and diagnostics separately from the original CLEVER reports."""
+    if not args.gtfs:
+        logger.warning(
+            "No GTFS feed supplied. Skipping schedule checks. Scheduled trip IDs will be blank."
+        )
     codec = parquet_compression() if args.parquet else None
     monthly = args.output_grouping == "month"
     summary = Audit()
@@ -2277,6 +2283,8 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
         detail += ". GTFS route-days " + ", ".join(
             f"{flag} {n:,}" for flag, n in sorted(summary.flags.items())
         )
+    elif not args.gtfs:
+        detail += ". GTFS checks skipped"
     return detail, empty
 
 
@@ -2512,7 +2520,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "For multiple GTFS signups, pass --gtfs a CSV with signup,start_date,end_date,gtfs. "
+            "For conflicting GTFS signups, pass --gtfs a CSV with signup,start_date,end_date,gtfs. "
             "Use non-overlapping inclusive YYYY-MM-DD windows and paths relative to the CSV. "
             "Example row: winter,2026-01-01,2026-03-31,feeds/winter.zip"
         ),
@@ -2521,12 +2529,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--folder", type=Path, default=INPUT_DIR, help="Raw CLEVER CSV folder")
     parser.add_argument("--output", type=Path, default=OUTPUT_DIR, help="New run directory")
-    parser.add_argument(
+    feeds = parser.add_mutually_exclusive_group()
+    feeds.add_argument(
         "--gtfs",
-        type=Path,
         nargs="+",
         default=GTFS_PATH,
-        help="One or more GTFS ZIPs or feed folders, or a single dated signup CSV",
+        help="Folder of GTFS ZIPs, one or more individual feeds, or a dated signup CSV",
+    )
+    feeds.add_argument(
+        "--no-gtfs",
+        dest="gtfs",
+        action="store_const",
+        const=None,
+        help="Skip schedule checks even when GTFS_PATH is set",
     )
     parser.add_argument("--crosswalk", type=Path, default=CROSSWALK_PATH, help="Trip lookup CSV")
     parser.add_argument("--routes", nargs="+", default=ROUTES, help="Limit to these route IDs")

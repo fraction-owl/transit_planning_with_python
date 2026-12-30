@@ -514,8 +514,12 @@ The converter reads nested CSVs by header, warns about any Excel files it skips,
 For a standalone run, download just `clever_to_tides.py`. Set the paths and export
 switches at the top or pass flags. Install PyArrow with `python -m pip install pyarrow`
 for the default Parquet output. For CSV alone use `--csv --no-parquet`.
-Omit GTFS to leave scheduled trip IDs blank. With only stop events, GTFS can check
-active routes by date but cannot assign a trip from runtime bounds.
+GTFS is optional. With `GTFS_PATH = None` and no `--gtfs`, the converter warns
+once, leaves scheduled trip IDs blank and skips schedule reports. It still logs
+input gaps and duplicate removals. It never searches for a nearby feed. Use
+`--no-gtfs` to ignore a configured path. A supplied path must be readable.
+With only stop events, GTFS can check active routes by date but cannot assign a
+trip from runtime bounds.
 
 ```shell
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output visits --no-trips-performed
@@ -557,19 +561,27 @@ source exports and earlier outputs are not changed.
 Use `--no-stop-visits` for runtime alone. Parquet needs PyArrow and tries Zstandard,
 Snappy, gzip and finally uncompressed output.
 
-For multiple feeds, select the ZIPs or extracted feed folders in the notebook.
+For a year spanning multiple schedules, point the converter to a folder with
+GTFS ZIPs covering non-overlapping dates. Put the ZIPs directly in that folder.
+For example, use the following notebook settings or pass `--gtfs feeds` with the
+same start and end dates.
 
 ```python
-GTFS_PATH = [Path("feeds/winter.zip"), Path("feeds/summer.zip")]
+GTFS_PATH = Path("feeds")
 START_DATE = "2026-01-01"
 END_DATE = "2026-12-31"
 ```
 
-The command-line equivalent is `--gtfs feeds/winter.zip feeds/summer.zip`. You can
-also point to a folder of ZIPs. Calendars and exceptions determine service dates.
-The converter counts agreeing overlaps once. Overlapping feeds must agree on
-service IDs and trip matching fields for selected routes. Resolve conflicts with a
-single dated signup CSV using confirmed service dates. In a notebook, check
+Calendars and exceptions determine service dates. For a folder of ZIPs or a list
+of feeds, the log flags dates outside every feed's range separately from dates
+with scheduled service and no matches. Feed ranges come from `feed_info.txt`
+when available, otherwise from the calendar and exception dates. Overlapping
+feeds count once if their service IDs and trip matching fields agree for the
+selected routes. Resolve conflicts with a dated signup CSV using confirmed dates.
+
+You can also supply a single ZIP, an extracted feed or an explicit list such as
+`GTFS_PATH = [Path("feeds/winter.zip"), Path("feeds/summer.zip")]`. The CLI
+equivalent is `--gtfs feeds/winter.zip feeds/summer.zip`. In a notebook, check
 `exit_code` after running the cell. Use a fresh output folder after a failed run.
 
 Diagnostics include `rejected_runtime.csv` and `rejected_visits.csv` when missing
@@ -655,7 +667,7 @@ Review the following files in the run's `clever` directory before interpreting O
 
 - `trip_match_summary.csv` and `trip_match_audit.csv` show which assignments succeeded or conflicted. Unresolved scheduled IDs stay blank. For a unique candidate, compare the proposed GTFS trip and block with the reported block. The start and end differences are CLEVER minus GTFS in whole seconds. Exact time comparisons avoid floating-point rounding without allowing real discrepancies.
 - `schedule_by_date.csv` and `coverage_by_service.csv` show [scheduled service coverage](#check-clever-coverage-against-scheduled-service).
-- `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. Conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
+- `route_coverage.csv` separates runtime-only routes from routes with linked timepoints. When GTFS is supplied, conversion fails if no GTFS trips match or if a route with visits has no GTFS-linked timepoint trips.
 - `runtime_by_date.csv` compares durations for trips with valid scheduled and actual times. Inspect coverage before generalizing to a full service period.
 
 ## Review stop amenities

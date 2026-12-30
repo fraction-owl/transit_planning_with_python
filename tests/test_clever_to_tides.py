@@ -411,6 +411,78 @@ def test_zip_directory_overlap(tmp_path: Path, feed: Path) -> None:
         list(conversion.active_schedules(folder, days, {"B"}, None))
 
 
+@pytest.mark.parametrize("notebook", [True, False])
+def test_explicit_gtfs_folder(
+    tmp_path: Path,
+    feed: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    notebook: bool,
+) -> None:
+    """A gap between feeds differs from a covered day with no service or missing CLEVER."""
+    from zipfile import ZipFile
+
+    folder = tmp_path / "selected"
+    folder.mkdir()
+    for name, start, end in [
+        ("winter.zip", "20260105", "20260106"),
+        ("spring.ZIP", "20260108", "20260108"),
+    ]:
+        with ZipFile(folder / name, "w") as z:
+            for source in feed.iterdir():
+                if source.name == "feed_info.txt":
+                    z.writestr(source.name, f"feed_start_date,feed_end_date\n{start},{end}\n")
+                else:
+                    z.writestr(source.name, source.read_text().replace("20260105", start))
+    raw, dest = tmp_path / "raw", tmp_path / "dest"
+    raw.mkdir()
+    runtime().iloc[[1]].to_csv(raw / "runtime.csv", index=False)
+    args = [*CSV, "--folder", str(raw), "--output", str(dest), "--routes", "B"]
+    args += ["--start", "2026-01-05", "--end", "2026-01-08"]
+    if notebook:
+        monkeypatch.setattr(conversion, "GTFS_PATH", folder)
+    else:
+        args.extend(["--gtfs", str(folder)])
+    assert conversion.main(args) == 0
+    daily = pd.read_csv(dest / "schedule_by_date.csv")
+    assert daily.service_date.tolist() == ["2026-01-05", "2026-01-08"]
+    assert daily.signup.tolist() == ["winter.zip", "spring.ZIP"]
+    assert daily.schedule_flag.tolist() == ["OK", "NO_RECORDS"]
+    assert "dates outside all GTFS feed ranges: 2026-01-07" in caplog.text
+    assert "No GTFS feed supplied" not in caplog.text
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_no_gtfs_warns_once_and_ignores_nearby_feeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    override: bool,
+) -> None:
+    raw, dest = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    first = runtime().iloc[[1]]
+    second = first.replace("1/5/2026", "2/5/2026", regex=True)
+    pd.concat([first, first, second]).to_csv(raw / "runtime.csv", index=False)
+    nearby = tmp_path / "GTFS"
+    nearby.mkdir()
+    (nearby / "unrequested.zip").write_text("unreadable")
+    args = [*CSV, "--folder", str(raw), "--output", str(dest)]
+    if override:
+        monkeypatch.setattr(conversion, "GTFS_PATH", nearby)
+        args.append("--no-gtfs")
+    assert conversion.main(args) == 0
+    assert caplog.text.count("No GTFS feed supplied") == 1
+    assert "CLEVER input gaps for runtime" in caplog.text
+    assert "1 duplicate source row removed" in caplog.text
+    for month in ("01", "02"):
+        data = pd.read_csv(dest / f"trips_performed_2026-{month}.csv")
+        assert len(data) == 1 and data.trip_id_scheduled.isna().all()
+    assert "GTFS checks skipped" in (dest / "conversion.json").read_text()
+    assert not (dest / "schedule_by_date.csv").exists()
+    assert not (dest / "coverage_by_service.csv").exists()
+
+
 def test_codec_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     def write(self: pd.DataFrame, path: object, **kwargs: object) -> None:
         if kwargs["compression"] == "zstd":
