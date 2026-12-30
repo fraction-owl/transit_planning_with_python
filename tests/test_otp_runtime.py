@@ -1369,9 +1369,12 @@ def test_monthly_stop_detail_preserves_untimed_and_opposite_directions() -> None
     visits = target.add_parsed_timestamps(visits)
     scored, _ = target.score_otp(visits, timepoints_only=True)
     trips = visits[target.TRIP_KEY].assign(_start_min=[420, 435, 1470, 450])
-    tables = target.monthly_stop_reports(visits, scored, trips, True)
+    tables = target.monthly_stop_reports(visits, scored, trips, True, dev_abs_warn_min=5)
+    assert tables["direction_stop_start"].extreme_deviations.sum() == 1
     pooled = tables["direction_stop"].set_index("direction_id")
     assert pooled.loc["0", "otp_pct"] == 50
+    assert pooled.loc["0", "extreme_deviations"] == 1
+    assert pooled.loc["1", "extreme_deviations"] == 0
     assert pooled.loc["1", "missing_actual"] == 1
     assert pooled.loc["1", "coverage_pct"] == 0
     assert pd.isna(pooled.loc["1", "otp_pct"])

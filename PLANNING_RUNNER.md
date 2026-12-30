@@ -292,6 +292,113 @@ also match a vendor timepoint by a unique scheduled time on the linked trip.
 Check the feed version, identifiers, clocks and export scope before drawing
 conclusions. A flag alone cannot distinguish missed service from a recording gap.
 
+### Review monthly OTP and runtime
+
+Run `python run_planning_tools.py --only tides_qaqc,otp` with the full date range
+and the GTFS feed for that service. Try `--sample` to see overlapping groups
+and gaps in the mock data. The `otp` job produces the detailed reports and
+starts a separate `operations_trends` step. Its charts cover the system, each
+route and each named group across all included days. A gap in the line means
+the measure was unavailable. Shading marks months with a coverage or sample
+warning. Use `otp/otp_target.csv` to check individual day types.
+
+Add these optional files to the agency profile. Running `--init` adds missing
+templates and preserves existing settings. Older profiles can omit both files.
+
+**[service_groups.txt](planning_settings_example/service_groups.txt)**
+
+```text
+Rt-66 = 101, 102, 103
+Circulator = 103, 105
+```
+
+The runner resolves these lists using `route_key` from `agency_settings.txt`.
+A route can belong to several groups and counts once in the system results.
+Exclusions and `tides_routes` still apply. Check the resolved IDs in
+`run_summary_runlog.txt`. Empty groups are skipped. An unknown route or ambiguous
+`auto` match blocks the review and leaves the standard OTP reports available.
+Use `express_routes.txt` separately for policies such as passenger load limits.
+
+**[timepoint_notes.txt](planning_settings_example/timepoint_notes.txt)**
+
+```text
+0012 = Underground terminal. Check signal coverage with AVL support.
+```
+
+Use the exact TIDES `stop_id`, including leading zeros. A note brings that
+stop's history into the review. All visits and flags remain in the results.
+A garage, geofence, clock error or incorrect schedule match is a hypothesis
+to check with Operations and AVL staff. Compare actual trips and dates before
+recommending a schedule change.
+
+#### Read the evidence
+
+Start in `operations_trends/`. The first two files are always written. Detail
+files appear when there are relevant observations.
+
+| Output | What to check |
+| --- | --- |
+| `monthly.csv` and `charts/` | OTP against target, actual median and 85th percentile (P85) trip runtime, scheduled median on the same retained trips, sample sizes and coverage. A changing mix of long and short trips can shift pooled runtime. |
+| `flags.csv` | Months with missing data, small samples, low coverage, OTP below target, a drop in OTP or a rise in P85. Check the route rows when a system or group trend changes. |
+| `timepoint_coverage.csv` | GTFS route and timepoint by month, including expected calls with zero observations. Check `routes_low_coverage` and `no_trip_record` to distinguish a shared location from gaps affecting whole trips. |
+| `timepoints.csv` | Monthly TIDES route, direction and stop history for flagged routes, flagged locations and annotated stops. Check the full-period `cross_route_flag`, missing times, monthly route counts and `extreme_deviations` (over 120 minutes early or late by default). GTFS and TIDES stop IDs can differ. Verify the mapping before comparing the two files. |
+| `segments.csv` | Monthly traversals by route, direction, position and stop pair for routes with performance alerts, including members of flagged groups. Compare actual median and P85 with scheduled median. Missing or negative times are counted separately and excluded from these statistics. |
+
+For **all segments**, use `otp/segment_runtime/segment_runtime_observations.csv`.
+Runtime goes from departure at one served timepoint to arrival at the next.
+A skipped timepoint can change the stop pair. Compare the same pair and
+direction, then check [scheduled departures](#investigate-a-recurring-departure)
+and trip records. For cross-route comparisons over the full period see
+`otp/otp/otp_stop_flags.csv` and `otp/otp/otp_stop_route_detail.csv`.
+
+#### Interpret coverage and trends
+
+| Column in `monthly.csv` | Denominator |
+| --- | --- |
+| `schedule_pct` | Scheduled GTFS trips. A matched trip record can include a cancellation. |
+| `call_pct` | Expected GTFS timepoint calls after cancellations. A linked actual arrival or departure counts as observed. |
+| `otp_trip_pct` | Eligible trips listed in TIDES. At least one scored visit counts. |
+| `visit_pct` | Candidate TIDES visits. A visit needs a usable schedule and actual time to count as scored. |
+| `runtime_trip_pct` | Eligible trips listed in TIDES. `runtime_measured` counts measured trips before trimming and `runtime_n` counts those retained for statistics. |
+
+A blank percentage means no denominator was available. When running only
+`otp`, GTFS coverage is unavailable and the checks use the available TIDES
+measures. A file can have complete observations on listed trips while
+omitting entire days. Always review the matching QA reports before publication.
+
+By default, coverage below 90% or fewer than 20 scored visits or five retained
+runtimes suppresses the affected performance alert. Scheduled trip coverage
+applies to both measures. Visit and call coverage apply to OTP. The review
+flags zero observations at a timepoint even for small samples. For nonzero
+samples it checks coverage from 20 candidates or expected calls. Performance
+alerts use the agency OTP target, a drop of at least five percentage points or
+a P85 increase of at least 10%. Changes require adjacent calendar months, with
+both months meeting the relevant checks. These thresholds are screening choices.
+Confirm comparable schedules, service days and coverage with Operations.
+
+**Weighting.** Each evaluated visit has one vote. Suppose two timepoints each
+have 100 scheduled calls. If 90 of 100 and 5 of 10 observed visits were on time,
+the reported OTP is 95/110 (86.4%). Weighting by scheduled calls would give 70%,
+with half the estimate based on ten visits. Missing observations may depend on
+delays or equipment. Keep the observed result alongside coverage. A future
+sensitivity comparison would need verified scheduled calls by route, direction,
+pattern, stop occurrence and time period, plus rules for sparse or missing
+samples. A missing visit has no known OTP outcome.
+
+#### Run the monthly review separately
+
+Use one fresh `otp_runtime.py --monthly-reports` export with the default
+measures and levels. The script reads the existing counts and observations.
+Point `--qa-dir` at the matching QA run for the same routes and dates. Use exact
+route IDs on the command line. Choose a new output directory for each run.
+
+```shell
+python scripts/operations_tools/operations_trends.py --input-dir reports --qa-dir qa --output-dir review --group "Rt-66=101,102,103" --group "Circulator=103,105" --timepoint-notes planning_settings/timepoint_notes.txt
+```
+
+Use `--no-charts` for tables alone. See `--help` to adjust coverage, sample
+limits, target or change thresholds for a separate review.
+
 ### Investigate a recurring departure
 
 Run the standalone OTP exporter with monthly reports and the `route_stop` level.
@@ -685,7 +792,7 @@ Add `spacing` to `include` for regular spatial QA. Use `all` to assess every reg
 | history | archive | Feed periods, calendar issues, trip counts by date and route changes |
 | qa | calendar | Service IDs, calendar and representative day counts |
 | scheduled | headways, route_stops, interlining, hours | Representative weekday headways and span, stop lists, shared blocks and scheduled service hours |
-| operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, and an agency target comparison |
+| operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, an agency target comparison and [monthly charts and alerts](#review-monthly-otp-and-runtime) |
 | ridership | ridership | TIDES ridership and load summaries where counts are available |
 | crowding | max_load | Trip load flags from one prepared Statistics by Route and Trip workbook |
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |

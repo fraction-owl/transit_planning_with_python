@@ -3343,7 +3343,11 @@ def summarize_otp(
 
 
 def monthly_stop_reports(
-    visits: pd.DataFrame, scored: pd.DataFrame, trips: pd.DataFrame, timepoints_only: bool
+    visits: pd.DataFrame,
+    scored: pd.DataFrame,
+    trips: pd.DataFrame,
+    timepoints_only: bool,
+    dev_abs_warn_min: float = DEV_ABS_WARN_MIN,
 ) -> Dict[str, pd.DataFrame]:
     """Pool candidates once by direction and stop, then split by scheduled start.
 
@@ -3362,6 +3366,7 @@ def monthly_stop_reports(
         rows["direction_id"] = BLANK_LABEL
     rows["month"] = rows["service_date"].dt.strftime("%Y-%m")
     rows["dev_min"] = scored["dev_min"]
+    rows["extreme"] = rows["dev_min"].abs() > dev_abs_warn_min
     for name in ("early", "on_time", "late"):
         rows[name] = scored["otp_class"].reindex(rows.index).eq(name).fillna(False)
     rows["missing_actual"] = rows["_sched_ts"].notna() & rows["_actual_ts"].isna()
@@ -3385,6 +3390,7 @@ def monthly_stop_reports(
                 early=("early", "sum"),
                 on_time=("on_time", "sum"),
                 late=("late", "sum"),
+                extreme_deviations=("extreme", "sum"),
                 median_dev_min=("dev_min", "median"),
                 arrival_count=("arrival_dev", "count"),
                 median_arrival_dev_min=("arrival_dev", "median"),
@@ -5548,7 +5554,9 @@ def run(settings: RunSettings) -> RunResult:
             trips_kept = label_blank_groups(trips_kept, GROUP_KEY_COLUMNS, warn=False)
         if settings.export_monthly_reports:
             detail = (
-                monthly_stop_reports(visits, scored, trip_frame, settings.timepoints_only)
+                monthly_stop_reports(
+                    visits, scored, trip_frame, settings.timepoints_only, settings.dev_abs_warn_min
+                )
                 if "route_stop" in levels
                 else {}
             )
