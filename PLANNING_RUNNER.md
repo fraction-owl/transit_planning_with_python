@@ -451,6 +451,33 @@ fields for the selected routes. Resolve conflicts with a dated signup CSV.
 Diagnostics include `rejected_runtime.csv` and `rejected_visits.csv` when missing
 vehicles exclude rows. Check those files before interpreting a gap as missed service.
 
+### Trip times for planning
+
+When both reports are present the converter uses the same planning fields in
+Parquet and CSV. It keeps the original Event Runtime Analysis timestamps in
+`raw_actual_trip_start` and `raw_actual_trip_end`. Schedules and trip identifiers
+are unchanged. Set `PLANNING_TIMES = False` or pass `--no-planning-times` to
+restore the previous columns and timing definitions. Runtime-only exports
+continue to use the original trip clock.
+
+- `actual_trip_start` uses Departure Time at sequence 1. `actual_trip_end`
+  uses Arrival Time at the last timepoint with sequence greater than 1.
+  Each visit must uniquely match the corresponding scheduled timestamp,
+  including the date. An intermediate timepoint cannot fill a missing terminal.
+- `planning_runtime_min` is the difference in minutes. Filter
+  `trip_timing_status` to `complete` for full-trip analysis. Other values are
+  `missing_departure`, `missing_arrival`, `missing_both` and `invalid_order`.
+  A lone usable endpoint remains available. If arrival is at or before
+  departure, both planning timestamps are blank. Coverage can vary by route.
+- Visit fields `arrival_time_source` and `departure_time_source` identify
+  the original field used. The generic Actual Time fallback remains visible
+  on visits. It does not qualify as a direct terminal event. Trip fields
+  `actual_trip_start_source` and `actual_trip_end_source` show the source or
+  the reason for a blank. `no_terminal` indicates no unique scheduled match.
+- Check endpoint coverage before interpreting percentiles. A usable
+  intermediate stop observation can still support stop or segment analysis
+  even if the trip has no verified full runtime.
+
 ### How to interpret matches
 
 The performed key uses service date, CLEVER trip token and vehicle. It stays the same when a GTFS trip is assigned. The schedule lookup checks the active service, including calendar exceptions and scheduled times beyond midnight. Runtime starts before 03:00 belong to the preceding service day by default. Stop Visit Events must carry the operating date in `Date`.
