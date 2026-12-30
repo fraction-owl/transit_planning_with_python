@@ -68,7 +68,8 @@ For scheduled service and observed operations/ridership, analysis scripts should
 - **The runner converts, checks, then analyzes.** When the selected jobs need raw exports converted, `run_planning_tools.py` runs the converter first, then TIDES QA/QC (`tides_qaqc`), then the analysis. It does this for CLEVER today.
 - **One OTP calculation.** `otp_runtime_from_tides.py` is the reference for on-time performance. Other scripts that score OTP should give the same result for the same TIDES input.
 - **Keep the vendor input until the TIDES path matches it.** When an analysis script moves from a vendor export to TIDES, keep the vendor input working until a test shows that the TIDES path produces the same outputs, for example by converting a sample export and comparing the two runs. Then retire the vendor input and remove vendor terms such as `_from_avl` from the script's name.
-- Some scripts still read AVL exports directly: `runtime_workflow.py` (prepared CLEVER trip and timepoint exports, with no TIDES input yet), `trip_runtime_diagnostics_from_avl.py` (vendor trip CSVs as well as TIDES `trips_performed`) and `otp_by_timepoint_from_avl.py` (the vendor OTP-by-timepoint CSV as well as a joined TIDES table).
+- For new timepoint analyses use `otp_runtime_from_tides.py` with monthly reports at the `route_stop` level. `otp_by_timepoint_from_avl.py` is deprecated. Retain its historical summary input and legacy outputs until migration is verified. Vendor totals cannot reconstruct TIDES event records.
+- Keep vendor compatibility paths separate during migration. `runtime_workflow.py` supports prepared CLEVER reports. Stage 1 uses GTFS. `trip_runtime_diagnostics_from_avl.py` supports TIDES `trips_performed` alongside vendor trip CSVs. Use the TIDES input for new work.
 
 ### Handling agency exports
 

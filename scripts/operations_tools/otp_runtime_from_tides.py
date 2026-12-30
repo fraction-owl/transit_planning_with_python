@@ -37,7 +37,9 @@ Outputs
   run log with the CONFIGURATION block.
 - Optional ``otp/monthly/``: pooled monthly counts, month-column OTP tables, corridor
   summaries, line charts and scored-trip coverage. Enable ``EXPORT_MONTHLY_REPORTS``
-  or ``--monthly-reports``; uses the same scored visits and date/route filters.
+  or ``--monthly-reports``. The route_stop level includes ordered monthly OTP
+  and counts by route pattern when pattern IDs and scheduled sequences are
+  available. All monthly tables use the same scored visits and date/route filters.
 
 Limitations
 -----------
@@ -3342,7 +3344,7 @@ def summarize_otp(
 def monthly_stop_reports(
     visits: pd.DataFrame, scored: pd.DataFrame, trips: pd.DataFrame, timepoints_only: bool
 ) -> Dict[str, pd.DataFrame]:
-    """Pool candidates once by direction and stop, then split by scheduled start.
+    """Pool candidates by direction and stop, scheduled start and ordered pattern.
 
     Visits and their scored subset share a unique row index. A group with no
     actual times keeps its candidate count and an undefined OTP. Missing trips
@@ -3371,9 +3373,9 @@ def monthly_stop_reports(
     )
     rows["scheduled_start"] = rows["_start_min"].map(lambda x: minutes_to_hhmm(x, BLANK_LABEL))
 
-    def summarize(group: List[str]) -> pd.DataFrame:
+    def summarize(source: pd.DataFrame, group: List[str]) -> pd.DataFrame:
         summary = (
-            rows.groupby(group, dropna=False, observed=True)
+            source.groupby(group, dropna=False, observed=True)
             .agg(
                 candidates=("dev_min", "size"),
                 evaluated=("dev_min", "count"),
@@ -3392,10 +3394,52 @@ def monthly_stop_reports(
         summary["otp_pct"] = 100 * summary["on_time"] / summary["evaluated"].replace(0, np.nan)
         return summary
 
-    return {
-        "direction_stop": summarize(keys),
-        "direction_stop_start": summarize([*keys, "scheduled_start"]),
+    tables = {
+        "direction_stop": summarize(rows, keys),
+        "direction_stop_start": summarize(rows, [*keys, "scheduled_start"]),
     }
+    # A repeated stop on a loop can have several scheduled positions. Keep
+    # both keys, including when a pattern changes stops during the window.
+    if not {"pattern_id", "scheduled_stop_sequence"}.issubset(rows.columns):
+        logging.info("Skipping ordered OTP. Supply pattern_id and scheduled_stop_sequence.")
+        return tables
+    pattern = rows["pattern_id"].astype("string").fillna("").str.strip()
+    seq = pd.to_numeric(rows["scheduled_stop_sequence"], errors="coerce")
+    usable = pattern.ne("") & seq.ge(0) & seq.mod(1).eq(0)
+    if not usable.all():
+        logging.warning(
+            "Omitted %d visits from ordered OTP only. Missing pattern or invalid sequence.",
+            (~usable).sum(),
+        )
+    if usable.any():
+        ordered = rows.loc[usable].assign(
+            pattern_id=pattern[usable], scheduled_stop_sequence=seq[usable].astype("int64")
+        )
+        tables["pattern_stop"] = summarize(
+            ordered,
+            [
+                "route_id",
+                "direction_id",
+                "pattern_id",
+                "month",
+                "scheduled_stop_sequence",
+                "stop_id",
+            ],
+        )
+    return tables
+
+
+def monthly_pattern_pivots(table: pd.DataFrame, months: Sequence[str]) -> Dict[str, pd.DataFrame]:
+    """Put ordered stops on rows, with monthly percentages and sample sizes side by side."""
+    keys = ["route_id", "direction_id", "pattern_id", "scheduled_stop_sequence", "stop_id"]
+    result = {}
+    for name, metric in (("pattern_stop_pct", "otp_pct"), ("pattern_stop_counts", "evaluated")):
+        wide = table.pivot(index=keys, columns="month", values=metric)  # noqa: PD010
+        wide = wide.reindex(columns=list(months)).sort_index()
+        result[name] = (
+            wide.round(1) if metric == "otp_pct" else wide.astype("Int64")
+        ).reset_index()
+    return result
 
 
 def monthly_group_columns(level: str) -> List[str]:
@@ -5496,7 +5540,18 @@ def run(settings: RunSettings) -> RunResult:
                 if "route_stop" in levels
                 else {}
             )
-            for suffix in ("direction_stop", "direction_stop_start"):
+            monthly_months = (
+                pd.period_range(min(kept_dates), max(kept_dates), freq="M").astype(str).tolist()
+            )
+            if "pattern_stop" in detail:
+                detail.update(monthly_pattern_pivots(detail["pattern_stop"], monthly_months))
+            for suffix in (
+                "direction_stop",
+                "direction_stop_start",
+                "pattern_stop",
+                "pattern_stop_pct",
+                "pattern_stop_counts",
+            ):
                 path = out_dir / OTP_SUBDIR / MONTHLY_SUBDIR / f"otp_monthly_{suffix}.csv"
                 if suffix in detail:
                     _write_csv(detail[suffix], path, files)
@@ -5504,9 +5559,6 @@ def run(settings: RunSettings) -> RunResult:
                     path.unlink()
             monthly_tables = build_monthly_otp_tables(scored, levels, corridors, periods)
             monthly_coverage = monthly_trip_coverage(trips_kept, scored)
-            monthly_months = (
-                pd.period_range(min(kept_dates), max(kept_dates), freq="M").astype(str).tolist()
-            )
             write_monthly_reports(
                 monthly_tables,
                 monthly_coverage,

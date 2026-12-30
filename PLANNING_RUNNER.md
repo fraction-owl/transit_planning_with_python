@@ -309,10 +309,27 @@ candidate visits that could be scored. Compare the median arrival deviation
 with the departure-first deviation to investigate dwell. The two medians may
 use different samples.
 
-Both TIDES OTP scripts default to one minute early through five minutes late,
-inclusive. To reproduce the earlier six-minute allowance in
-`otp_by_timepoint_from_avl.py`, set `OTP_LATE_MIN = 6`. Existing vendor
-summary counts are not rescored.
+### Review timepoints in route order
+
+For new reports, use the command above. Add `--early-min -1 --late-min 6`
+for an inclusive one-minute-early to six-minutes-late window. The default
+ends at five minutes late. The score uses departure times with arrival
+fallback when a departure is missing.
+
+Under `otp/monthly`, open `otp_monthly_pattern_stop_pct.csv` for OTP by month
+and `otp_monthly_pattern_stop_counts.csv` for the number of visits scored.
+Each row shows one stop in scheduled order within a route, direction and
+pattern. Repeated stops keep their separate positions. An empty OTP cell
+means no visits were scored. The unrounded `otp_monthly_pattern_stop.csv`
+includes early, on-time and late counts, missing observations and coverage.
+Only these pattern tables omit visits without a usable `pattern_id` and
+`scheduled_stop_sequence`. The pooled direction tables still include them.
+
+`otp_by_timepoint_from_avl.py` is deprecated for new analyses. Keep using it
+when reproducing its variation plots and file layout or reading archived
+vendor totals. Those counts cannot be rescored for a different time window
+or split into individual arrival and departure events. Start new analyses
+with event records converted to TIDES.
 
 A trip missing entirely from TIDES will have no visit to count. Check
 `block_date.csv` from `tides_qaqc.py` for gaps across scheduled blocks.
