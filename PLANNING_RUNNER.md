@@ -323,6 +323,55 @@ feed directory paths relative to the CSV. Use the feed versions that produced
 the scheduled trip IDs. A replacement feed with different identifiers can
 create false gaps. A missing record alone cannot establish cancellation.
 
+### Verify whole-trip runtimes
+
+The planning runner and the standalone `otp_runtime_from_tides.py` and
+`runtime_by_route.py` reports check whole-trip observations before trimming.
+Select the first and last scheduled stops before looking for actual times.
+The departure and arrival schedule must match `schedule_trip_start` and
+`schedule_trip_end`, including the date. The trip record must have both actual trip times in chronological
+order. Runtime comes from the stop events, so small differences between trip
+and stop clocks are fine. A partial trip can still contribute stop OTP and
+segment observations.
+
+Review the exclusion count in the log. Matching schedule times alone cannot
+distinguish two stops assigned the same time. For historical comparisons
+or feeds without these timestamp columns, the standalone reports accept
+`--no-require-complete-trips` or `REQUIRE_COMPLETE_TRIPS = False`. This
+explicitly allows partial runtimes between the first and last available events.
+
+### Build a runtime workbook from TIDES
+
+For observed trips and segments, pass both files. Each path can also point to
+a folder containing monthly files of one format. Use local dated timestamps,
+preserve identifiers as text and keep only one version of each export.
+Conflicting records for a trip or stop sequence stop the run.
+
+```shell
+python scripts/operations_tools/runtime_workflow.py --trips-performed trips_performed.parquet --stop-visits stop_visits.parquet --stages 2 3 --output reports
+```
+
+For schedule tables and recommendations, add `--gtfs feed.zip` and
+`--gtfs-service-date YYYY-MM-DD` and select `--stages 1 2 3 4`. In a notebook
+set `TRIPS_PERFORMED_PATH` and `STOP_VISITS_PATH` to the two paths. The
+prepared-file flags remain available for historical runs. Use one source
+format per run. TIDES errors never trigger a vendor-file fallback.
+
+The workflow joins on service date and performed trip ID. Stage 2 leaves
+the runtime blank if either endpoint fails verification. Compare **N listed**
+(eligible TIDES trips with valid schedules) with **N incomplete** and
+**N before trim** in the workbook. The daily trip CSV records the reason
+in `runtime_status`. Trips absent from TIDES require a separate GTFS coverage
+check. A missing observation alone cannot establish a missed trip.
+
+Stage 3 uses
+departure to departure and ends at the final arrival. Intermediate dwell
+is included. Skipped or untimed timepoints remain gaps. Without a unique
+GTFS match the workflow reports source timings and conservatively omits
+intervals across gaps in the supplied stop sequence. Stage 4 only recommends
+changes for matched GTFS patterns. Check `run.log`, `settings.json` and
+the daily CSVs in the run's `data` folder alongside the workbooks.
+
 ## Check monthly trip loads
 
 Run the synthetic example from the repository root.
@@ -402,6 +451,33 @@ calendars and exceptions. Overlapping feeds must agree on the trip matching
 fields for the selected routes. Resolve conflicts with a dated signup CSV.
 Diagnostics include `rejected_runtime.csv` and `rejected_visits.csv` when missing
 vehicles exclude rows. Check those files before interpreting a gap as missed service.
+
+### Trip times for planning
+
+When both reports are present the converter uses the same planning fields in
+Parquet and CSV. It keeps the original Event Runtime Analysis timestamps in
+`raw_actual_trip_start` and `raw_actual_trip_end`. Schedules and trip identifiers
+are unchanged. Set `PLANNING_TIMES = False` or pass `--no-planning-times` to
+restore the previous columns and timing definitions. Runtime-only exports
+continue to use the original trip clock.
+
+- `actual_trip_start` uses Departure Time at sequence 1. `actual_trip_end`
+  uses Arrival Time at the last timepoint with sequence greater than 1.
+  Each visit must uniquely match the corresponding scheduled timestamp,
+  including the date. An intermediate timepoint cannot fill a missing terminal.
+- `planning_runtime_min` is the difference in minutes. Filter
+  `trip_timing_status` to `complete` for full-trip analysis. Other values are
+  `missing_departure`, `missing_arrival`, `missing_both` and `invalid_order`.
+  A lone usable endpoint remains available. If arrival is at or before
+  departure, both planning timestamps are blank. Coverage can vary by route.
+- Visit fields `arrival_time_source` and `departure_time_source` identify
+  the original field used. The generic Actual Time fallback remains visible
+  on visits. It does not qualify as a direct terminal event. Trip fields
+  `actual_trip_start_source` and `actual_trip_end_source` show the source or
+  the reason for a blank. `no_terminal` indicates no unique scheduled match.
+- Check endpoint coverage before interpreting percentiles. A usable
+  intermediate stop observation can still support stop or segment analysis
+  even if the trip has no verified full runtime.
 
 ### How to interpret matches
 

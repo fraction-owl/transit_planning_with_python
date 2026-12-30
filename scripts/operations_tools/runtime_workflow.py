@@ -1,12 +1,14 @@
 """Run all four runtime-analysis stages from one self-contained Python script.
 
 Edit the CONFIGURATION section below, then run this file with Python 3.9 or later.
-Dependencies: pandas, numpy, openpyxl. No other workflow .py files are needed.
+Dependencies: pandas, numpy, openpyxl and optionally PyArrow for Parquet.
+Supply --trips-performed and --stop-visits together as TIDES files or folders.
+Prepared CLEVER inputs remain available for reproducing older reports.
 
 Workflow:
     1. GTFS scheduled movement, holding, total runtime, and known layover.
-    2. CLEVER observed whole-trip runtime compared with its own schedule.
-    3. CLEVER observed timepoint intervals compared with scheduled intervals.
+    2. TIDES terminal-to-terminal runtime compared with its own schedule.
+    3. TIDES observed timepoint intervals compared with scheduled intervals.
     4. Percentile-based segment recommendations for manual schedule drafting.
 
 Outputs:
@@ -21,7 +23,7 @@ Outputs:
 Typical usage:
     Select stages with STAGES below, or at the command line:
         python runtime_workflow.py --stages 1
-        python runtime_workflow.py --stages 2 3 4
+        python runtime_workflow.py --trips-performed data --stop-visits data --stages 2 3 4
 
     In an ArcGIS Pro notebook:
         %run "C:/path/to/runtime_workflow.py"
@@ -76,6 +78,10 @@ from openpyxl.workbook.properties import CalcProperties
 PROJECT_DIR = r"Path\To\Your\Project_Folder"
 GTFS_PATH = r"Path\To\Your\GTFS_Folder"  # folder of .txt files or a .zip
 GTFS_SERVICE_DATE = "2025-11-10"
+# Point both settings to TIDES CSVs, Parquet files or folders of monthly files.
+TRIPS_PERFORMED_PATH: Path | None = None
+STOP_VISITS_PATH: Path | None = None
+# Legacy prepared inputs are used only when both TIDES settings are unset.
 RUNTIME_PATH = PROJECT_DIR + r"\raw_data\runtime_prepared.csv"
 TIMEPOINT_PATH = PROJECT_DIR + r"\output_clean_data\timepoint_prepared.xlsx"
 OUTPUT_DIR = PROJECT_DIR + r"\output"
@@ -83,7 +89,7 @@ OUTPUT_DIR = PROJECT_DIR + r"\output"
 # of the selected STAGES. A listed route that GTFS cannot supply cleanly stops the
 # GTFS stage; with no list, such a route is left out of GTFS output with a warning.
 ROUTES: tuple[str, ...] = ()  # e.g. ("101", "202")
-STAGES = (1, 2, 3, 4)  # Set (1,) to export GTFS only; no CLEVER files are needed.
+STAGES = (1, 2, 3, 4)  # Set (1,) to export GTFS only; no observed files are needed.
 DATE_START = ""
 DATE_END = ""
 DAYS_OF_WEEK = (0, 1, 2, 3, 4)  # Monday=0. Different day types are kept separate.
@@ -122,6 +128,8 @@ class Settings:
     rounding: float = ROUND_UP_TO_MINUTES
     min_observations: int = MIN_OBSERVATIONS
     match_tolerance: float = GTFS_MATCH_TOLERANCE_MIN
+    trips_performed_path: Path | None = TRIPS_PERFORMED_PATH
+    stop_visits_path: Path | None = STOP_VISITS_PATH
 
 
 # =============================================================================
@@ -579,6 +587,18 @@ def load_clever(path: Path, cfg: Settings, required: Sequence[str]) -> pd.DataFr
             int(bad.sum()),
         )
     frame = frame.loc[~bad].copy()
+    frame = _select_days(frame, cfg)
+    logging.info(
+        "%s: selected %d rows for %s.",
+        path.name,
+        len(frame),
+        ", ".join(cfg.routes) or "all routes",
+    )
+    return frame
+
+
+def _select_days(frame: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
+    """Apply the same service calendar to both observed input paths."""
     if cfg.date_start:
         frame = frame.loc[frame.date.ge(pd.Timestamp(cfg.date_start))]
     if cfg.date_end:
@@ -595,13 +615,215 @@ def load_clever(path: Path, cfg: Settings, required: Sequence[str]) -> pd.DataFr
         np.where(frame.date.dt.dayofweek.eq(5), "Saturday", "Sunday"),
     )
     frame = frame.drop_duplicates().reset_index(drop=True)
-    logging.info(
-        "%s: selected %d rows for %s.",
-        path.name,
-        len(frame),
-        ", ".join(cfg.routes) or "all routes",
-    )
     return frame
+
+
+TIDES_KEY = ["date", "trip_id"]
+
+
+def _read_tides_input(
+    path: Path, table: str, required: list[str], optional: list[str]
+) -> pd.DataFrame:
+    """Read a TIDES file or matching monthly files. Keep identifiers as text."""
+    files = [path]
+    if path.is_dir():
+        files = sorted(
+            p
+            for p in path.iterdir()
+            if p.is_file() and table in p.name.lower() and p.suffix.lower() in {".csv", ".parquet"}
+        )
+    if not files or len({p.suffix.lower() for p in files}) != 1:
+        raise ValueError(f"Select a single format of {table} files in {path}.")
+    frames = []
+    for file in files:
+        if file.suffix.lower() == ".csv":
+            frame = read_csv_text(file)
+        elif file.suffix.lower() == ".parquet":
+            try:
+                from importlib import import_module
+
+                pq = import_module("pyarrow.parquet")
+                pa = import_module("pyarrow")
+            except (ImportError, OSError) as exc:
+                raise ValueError("Install PyArrow for TIDES Parquet input.") from exc
+            # Cast before pandas can convert nullable integer identifiers to floats.
+            with file.open("rb") as stream:
+                reader = pq.ParquetFile(stream)
+                names = reader.schema_arrow.names
+                columns = [c for c in required + optional if c in names]
+                data = reader.read(columns=columns)
+                frame = data.cast(pa.schema([(c, pa.string()) for c in columns])).to_pandas(
+                    ignore_metadata=True
+                )
+        else:
+            raise ValueError(f"Expected a CSV or Parquet file for {table}.")
+        _check_columns(frame, required, table, file)
+        frames.append(frame.reindex(columns=required + optional).fillna("").astype(str))
+    rows = pd.concat(frames, ignore_index=True)
+    rows = rows.rename(columns={"service_date": "date", "trip_id_performed": "trip_id"})
+    rows["date"] = parse_datetimes(rows.date).dt.normalize()
+    if rows.date.isna().any() or rows.trip_id.str.strip().eq("").any():
+        raise ValueError(f"Missing or invalid service_date or trip_id_performed in {table}.")
+    keys = list(TIDES_KEY)
+    if table == "stop_visits":
+        rows["trip_stop_sequence"] = pd.to_numeric(rows.trip_stop_sequence, errors="coerce")
+        if not rows.trip_stop_sequence.mod(1).eq(0).all():
+            raise ValueError("Expected integer trip_stop_sequence in stop_visits.")
+        keys.append("trip_stop_sequence")
+    rows = rows.drop_duplicates()
+    if rows.duplicated(keys).any():
+        raise ValueError(f"Conflicting {table} records for the same {', '.join(keys)}.")
+    return rows
+
+
+def load_tides(
+    cfg: Settings, schedule: dict[str, pd.DataFrame] | None
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build trip runtimes and ordered timepoints from the same two TIDES tables.
+
+    A trip's dated schedule identifies its endpoints. Stop events determine
+    elapsed time. A missing endpoint leaves the full-trip observation blank
+    without affecting the remaining segments.
+    """
+    if cfg.trips_performed_path is None or cfg.stop_visits_path is None:
+        raise ValueError("Supply both --trips-performed and --stop-visits for TIDES.")
+    keys = ["service_date", "trip_id_performed"]
+    trips = _read_tides_input(
+        cfg.trips_performed_path,
+        "trips_performed",
+        [
+            *keys,
+            "route_id",
+            "schedule_trip_start",
+            "schedule_trip_end",
+            "actual_trip_start",
+            "actual_trip_end",
+        ],
+        ["direction_id", "trip_type", "schedule_relationship", "trip_id_scheduled", "pattern_id"],
+    )
+    active = trips.trip_type.str.strip().str.casefold().isin(["", "in service"])
+    canceled = (
+        trips.schedule_relationship.str.strip().str.casefold().isin(["canceled", "cancelled"])
+    )
+    trips = trips.loc[active & ~canceled & trips.route_id.str.strip().ne("")].copy()
+    labels = {}
+    if schedule is not None:
+        labels = dict(zip(schedule["trips"].route_id, schedule["trips"].route))
+    trips["route"] = trips.route_id.map(labels).fillna(trips.route_id)
+    if cfg.routes:
+        trips = trips.loc[trips.route.isin(cfg.routes) | trips.route_id.isin(cfg.routes)].copy()
+    trips["direction"] = trips.direction_id.str.strip().replace("", "UNKNOWN")
+    trips = _select_days(trips, cfg)
+    trips["scheduled_start"] = parse_datetimes(trips.schedule_trip_start)
+    trips["scheduled_end"] = parse_datetimes(trips.schedule_trip_end)
+    trips = trips.loc[trips.scheduled_end.gt(trips.scheduled_start)].copy()
+    trips["start"] = (trips.scheduled_start - trips.date).dt.total_seconds() / 60
+    trips["end"] = (trips.scheduled_end - trips.date).dt.total_seconds() / 60
+    trips["scheduled"] = trips.end - trips.start
+
+    visits = _read_tides_input(
+        cfg.stop_visits_path,
+        "stop_visits",
+        [*keys, "trip_stop_sequence", "stop_id", "actual_arrival_time", "actual_departure_time"],
+        [
+            "timepoint",
+            "scheduled_stop_sequence",
+            "schedule_arrival_time",
+            "schedule_departure_time",
+            "schedule_relationship",
+            "stop_name",
+        ],
+    )
+    # Keep skipped rows in the sequence so a missing timepoint cannot
+    # silently combine the intervals on either side.
+    relationship = visits.schedule_relationship.str.strip().str.casefold()
+    visits = visits.loc[relationship.isin(["", "scheduled", "skipped"])].copy()
+    visits = visits.merge(
+        trips[
+            [
+                *TIDES_KEY,
+                "route",
+                "direction",
+                "day_type",
+                "start",
+                "end",
+                "scheduled_start",
+                "scheduled_end",
+                "trip_id_scheduled",
+                "pattern_id",
+            ]
+        ],
+        on=TIDES_KEY,
+        validate="many_to_one",
+    ).sort_values([*TIDES_KEY, "trip_stop_sequence"])
+    if visits.empty and not trips.empty:
+        raise ValueError(
+            "No stop_visits match the selected service_date and trip_id_performed keys."
+        )
+    if (
+        not visits.empty
+        and not trips.empty
+        and visits[["schedule_departure_time", "schedule_arrival_time"]].eq("").all().all()
+    ):
+        raise ValueError("TIDES stop_visits needs scheduled arrival or departure times.")
+    skipped = visits.schedule_relationship.str.strip().str.casefold().eq("skipped")
+    for event, kind in [("arrival", "arr"), ("departure", "dep")]:
+        visits["_" + event] = parse_datetimes(visits["actual_" + event + "_time"]).mask(skipped)
+        visits["_sched_" + kind] = parse_datetimes(visits["schedule_" + event + "_time"])
+    dep = visits._sched_dep.fillna(visits._sched_arr)
+    arr = visits._sched_arr.fillna(visits._sched_dep)
+    origin = ~visits.duplicated(TIDES_KEY) & dep.eq(visits.scheduled_start)
+    terminal = ~visits.duplicated(TIDES_KEY, keep="last") & arr.eq(visits.scheduled_end)
+    visits["_terminal"] = terminal
+    visits["_scheduled"] = dep.where(~terminal, arr)
+    # Only the scheduled endpoints can supply whole-trip runtime. The trip
+    # clock must also be usable, but may differ from stop timestamps by seconds.
+    first = visits.loc[origin, [*TIDES_KEY, "_departure", "trip_stop_sequence"]]
+    last = visits.loc[terminal, [*TIDES_KEY, "_arrival", "trip_stop_sequence"]]
+    trips = trips.merge(first, on=TIDES_KEY, how="left", validate="1:1")
+    trips = trips.merge(
+        last, on=TIDES_KEY, how="left", suffixes=("_first", "_last"), validate="1:1"
+    )
+    valid = parse_datetimes(trips.actual_trip_end).gt(parse_datetimes(trips.actual_trip_start))
+    minutes = (trips._arrival - trips._departure).dt.total_seconds() / 60
+    missing_start = trips._departure.isna()
+    missing_end = trips._arrival.isna()
+    trips["runtime_status"] = np.select(
+        [
+            missing_start & missing_end,
+            missing_start,
+            missing_end,
+            ~valid,
+            ~trips.trip_stop_sequence_last.gt(trips.trip_stop_sequence_first) | ~minutes.gt(0),
+        ],
+        [
+            "unverified_both_endpoints",
+            "unverified_origin_departure",
+            "unverified_terminal_arrival",
+            "invalid_trip_clock",
+            "invalid_event_order",
+        ],
+        default="complete",
+    )
+    trips["actual"] = minutes.where(trips.runtime_status.eq("complete"))
+    logging.info(
+        "TIDES whole trips with both endpoints: %d of %d.", trips.actual.notna().sum(), len(trips)
+    )
+
+    # Detect sequence gaps before dropping ordinary stops. A known ordinary
+    # stop between two timepoints is different from a missing record.
+    sequence = pd.to_numeric(visits.scheduled_stop_sequence, errors="coerce")
+    visits["order"] = sequence.fillna(visits.trip_stop_sequence)
+    jumps = visits.groupby(TIDES_KEY, sort=False).order.diff()
+    visits["_section"] = jumps.notna() & jumps.ne(1)
+    visits["_section"] = visits.groupby(TIDES_KEY, sort=False)["_section"].cumsum()
+    is_point = visits.timepoint.str.strip().str.casefold().isin(["true", "t", "1", "yes", "y"])
+    if visits.timepoint.eq("").all():
+        is_point = pd.Series(True, index=visits.index)
+    visits = visits.loc[is_point | origin | terminal].copy()
+    visits["timepoint_id"] = visits.stop_id
+    visits["timepoint"] = visits.stop_name
+    return trips, visits
 
 
 def parse_field(frame: pd.DataFrame, name: str, anchor: pd.Series | None = None) -> pd.Series:
@@ -900,7 +1122,7 @@ def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
     trips["layover"] = np.nan
     trips["layover_status"] = np.where(trips.block.eq(""), "No block", "Last trip in block")
     trips["bad"] = (
-        ~np.isfinite(trips[["start", "end"]]).all(axis=1)
+        ~(np.isfinite(trips.start) & np.isfinite(trips.end))
         | trips.runtime.le(0)
         | trips.trip_id.isin(invalid_ids | frequency_ids)
     )
@@ -933,7 +1155,7 @@ def load_schedule(cfg: Settings) -> dict[str, pd.DataFrame]:
     times["holding"] = times.departure - times.arrival
     trip_routes = trips.set_index("trip_id").route
     bad_times = (
-        ~np.isfinite(times[["arrival", "departure"]]).all(axis=1)
+        ~(np.isfinite(times.arrival) & np.isfinite(times.departure))
         | times.holding.lt(0)
         | times.arrival.lt(times.groupby("trip_id").departure.shift())
     )
@@ -1038,19 +1260,31 @@ def match_points(
     tolerance: float,
     points: PointLookup,
     require_terminal: bool = True,
+    trip_bounds: tuple[float, float] | None = None,
+    scheduled_id: str = "",
+    direction: str = "",
 ) -> pd.DataFrame | None:
-    """Optionally enrich one CLEVER trip using a unique timetable/ordered-stop match.
+    """Optionally enrich one observed trip using a unique timetable/ordered-stop match.
 
     Source direction labels and repeated source codes are not global constraints.
-    A failed or ambiguous match returns None; CLEVER observations remain usable.
+    An ambiguous match keeps the source schedule and cannot drive recommendations.
     """
     if schedule is None or len(scheduled) < 2 or not np.isfinite(scheduled).all():
         return None
     roster = schedule["trips"]
     candidates = roster.loc[
-        roster.route.eq(route) & roster.start.sub(scheduled[0]).abs().le(tolerance)
+        roster.route.eq(route)
+        & roster.start.sub(scheduled[0] if trip_bounds is None else trip_bounds[0])
+        .abs()
+        .le(tolerance)
     ]
-    if require_terminal:
+    if trip_bounds is not None:
+        candidates = candidates.loc[candidates.end.sub(trip_bounds[1]).abs().le(tolerance)]
+        if scheduled_id:
+            candidates = candidates.loc[candidates.trip_id.eq(scheduled_id)]
+        if direction in {"0", "1"}:
+            candidates = candidates.loc[candidates.direction.isin(["", direction])]
+    elif require_terminal:
         candidates = candidates.loc[candidates.end.sub(scheduled[-1]).abs().le(tolerance)]
     solutions = []
     for trip in candidates.itertuples():
@@ -1063,7 +1297,13 @@ def match_points(
             direct = target.stop_id.eq(code) | target.stop_code.eq(code)
             if code in points.codes:
                 allowed &= direct
-            if i == 0:
+            if trip_bounds is not None:
+                # An intermediate observation cannot become a terminal by tolerance.
+                if minute != trip_bounds[0]:
+                    allowed &= target.seq.ne(1)
+                if minute != trip_bounds[1]:
+                    allowed &= target.seq.ne(target["count"])
+            elif i == 0:
                 allowed &= target.seq.eq(1)
             elif i == len(scheduled) - 1 and require_terminal:
                 allowed &= target.seq.eq(target["count"])
@@ -1111,7 +1351,7 @@ def load_runtime(cfg: Settings) -> pd.DataFrame:
     frame["end"] = (frame.scheduled_end - frame.date).dt.total_seconds() / 60
     frame["scheduled"] = frame.end - frame.start
     frame["actual"] = (frame.actual_end - frame.actual_start).dt.total_seconds() / 60
-    valid_schedule = np.isfinite(frame[["start", "end"]]).all(axis=1) & frame.scheduled.gt(0)
+    valid_schedule = (np.isfinite(frame.start) & np.isfinite(frame.end)) & frame.scheduled.gt(0)
     logging.info("CLEVER runtime: %d rows have invalid schedules.", int((~valid_schedule).sum()))
     frame = frame.loc[valid_schedule].copy()
     frame.loc[frame.actual.le(0), "actual"] = np.nan
@@ -1148,6 +1388,9 @@ def summarize_runtime(frame: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
                 else "Observed",
             }
         )
+        if "runtime_status" in frame:
+            records[-1]["N listed"] = len(group)
+            records[-1]["N incomplete"] = int(group.actual.isna().sum())
     return pd.DataFrame(records)
 
 
@@ -1173,19 +1416,8 @@ def display_trip_table(summary: pd.DataFrame, route: str) -> pd.DataFrame:
 SEGMENT_KEYS = ["route", "direction", "day_type", "start", "end", "profile", "pattern_key", "seq"]
 
 
-def build_observations(
-    cfg: Settings,
-    runtime: pd.DataFrame | None = None,
-    schedule: dict[str, pd.DataFrame] | None = None,
-) -> pd.DataFrame:
-    """Keep source trips even when GTFS enrichment fails; never invent actual events.
-
-    Intermediate selected events are departures; the terminal selected event is
-    arrival. Generic Actual Time is a marked fallback. A uniquely identified
-    runtime-export endpoint can fill a missing endpoint only, using date, route,
-    direction and scheduled start/end, not assuming the two exports share IDs.
-    Duplicate daily rows are removed here, so CSV exports and summaries share a sample.
-    """
+def _prepared_points(cfg: Settings) -> pd.DataFrame:
+    """Adapt legacy prepared events to the common segment calculation."""
     frame = load_clever(
         cfg.timepoint_path,
         cfg,
@@ -1218,9 +1450,29 @@ def build_observations(
     frame = distinct_daily_rows(
         frame, ["date", "route", "direction", "trip_id", "order"], ["timepoint_id", *event_cols]
     )
+    return frame
+
+
+def build_observations(
+    cfg: Settings,
+    runtime: pd.DataFrame | None = None,
+    schedule: dict[str, pd.DataFrame] | None = None,
+    tides_visits: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Keep source trips even when GTFS enrichment fails; never invent actual events.
+
+    Intermediate selected events are departures; the terminal selected event is
+    arrival. TIDES uses the paired visits only. For legacy inputs, generic
+    Actual Time is a marked fallback. A uniquely identified
+    runtime-export endpoint can fill a missing endpoint only, using date, route,
+    direction and scheduled start/end, not assuming the two exports share IDs.
+    Duplicate daily rows are removed here, so CSV exports and summaries share a sample.
+    """
+    tides = tides_visits is not None
+    frame = tides_visits if tides_visits is not None else _prepared_points(cfg)
     runtime_groups = (
         {key: group for key, group in runtime.groupby(["date", "route", "direction"])}
-        if runtime is not None and not runtime.empty
+        if not tides and runtime is not None and not runtime.empty
         else {}
     )
     points = point_lookup(schedule)
@@ -1229,22 +1481,26 @@ def build_observations(
     for key, group in groups:
         date, route, direction, day_type, trip_id = cast("tuple[Any, ...]", key)
         group = group.sort_values("order").copy()
-        if len(group) < 2 or group.order.iloc[0] != 1:
+        if len(group) < 2 or (not tides and group.order.iloc[0] != 1):
             continue
         data = group.to_dict("records")
-        # Clock-only schedules crossing midnight are aligned in sequence.
-        scheduled, previous = [], pd.NaT
-        for i, row in enumerate(data):
-            explicit = row["_sched_arr"] if i == len(data) - 1 else row["_sched_dep"]
-            value = explicit if pd.notna(explicit) else row["_scheduled"]
-            raw = str(row["timepoint_scheduled_time_only"])
-            if pd.notna(previous) and pd.notna(value) and value < previous:
-                if ":" in raw and len(raw) <= 8 and previous - value > pd.Timedelta(hours=12):
-                    value += pd.Timedelta(days=1)
-            scheduled.append(value)
-            if pd.notna(value):
-                previous = value
-        start, end = service_minute(scheduled[0], date), service_minute(scheduled[-1], date)
+        if tides:
+            scheduled = group["_scheduled"].tolist()
+            start, end = data[0]["start"], data[0]["end"]
+        else:
+            # Clock-only schedules crossing midnight are aligned in sequence.
+            scheduled, previous = [], pd.NaT
+            for i, row in enumerate(data):
+                explicit = row["_sched_arr"] if i == len(data) - 1 else row["_sched_dep"]
+                value = explicit if pd.notna(explicit) else row["_scheduled"]
+                raw = str(row["timepoint_scheduled_time_only"])
+                if pd.notna(previous) and pd.notna(value) and value < previous:
+                    if ":" in raw and len(raw) <= 8 and previous - value > pd.Timedelta(hours=12):
+                        value += pd.Timedelta(days=1)
+                scheduled.append(value)
+                if pd.notna(value):
+                    previous = value
+            start, end = service_minute(scheduled[0], date), service_minute(scheduled[-1], date)
         if not np.isfinite([start, end]).all() or end <= start:
             continue
         source_codes = [row["timepoint_id"] for row in data]
@@ -1257,9 +1513,16 @@ def build_observations(
             cfg.match_tolerance,
             points,
             require_terminal=False,
+            trip_bounds=(start, end) if tides else None,
+            scheduled_id=data[0]["trip_id_scheduled"] if tides else "",
+            direction=direction if tides else "",
         )
         schedule_basis = (
-            "GTFS" if enriched is not None else "CLEVER passing times (verify event meaning)"
+            "GTFS"
+            if enriched is not None
+            else "TIDES"
+            if tides
+            else "CLEVER passing times (verify event meaning)"
         )
         matched_count += enriched is not None
         source_count += enriched is None
@@ -1285,9 +1548,9 @@ def build_observations(
             names = [str(row.get("timepoint", "")).strip() or row["timepoint_id"] for row in data]
             gtfs_trip = ""
             positions = list(range(len(data)))
-            pattern, gtfs_direction = "Unmatched", ""
+            pattern, gtfs_direction = (data[0].get("pattern_id") or "Unmatched"), ""
             stop_ids = source_codes
-            pattern_key = json.dumps(stop_ids)
+            pattern_key = json.dumps([pattern, stop_ids] if tides else stop_ids)
         fallback = runtime_groups.get((date, route, direction), pd.DataFrame())
         if not fallback.empty:
             fallback = fallback.loc[
@@ -1299,21 +1562,34 @@ def build_observations(
         dwell = [np.nan] * len(event_minutes)
         for i, row in enumerate(data):
             position = positions[i]
-            final = position == len(event_minutes) - 1
+            final = row["_terminal"] if tides else position == len(event_minutes) - 1
             field = "_arrival" if final else "_departure"
             value, label = row[field], "arrival" if final else "departure"
-            if pd.isna(value):
-                value, label = row["_generic"], "generic (unverified)"
-            if pd.isna(value) and position in (0, len(event_minutes) - 1) and len(fallback) == 1:
-                value = fallback.actual_end.iloc[0] if final else fallback.actual_start.iloc[0]
-                label = "runtime endpoint"
-            # Only clock-only source values are shifted; explicit dated timestamps stay intact.
-            source_field = "timepoint_arrival_time_raw" if final else "timepoint_departure_time_raw"
-            if label.startswith("generic"):
-                source_field = raw_generic
-            raw = str(row.get(source_field, ""))
-            if pd.notna(value) and ":" in raw and len(raw) <= 8 and pd.notna(scheduled[i]):
-                value += pd.Timedelta(days=round((scheduled[i] - value).total_seconds() / 86400))
+            if not tides:
+                if pd.isna(value):
+                    value, label = row["_generic"], "generic (unverified)"
+                if (
+                    pd.isna(value)
+                    and position in (0, len(event_minutes) - 1)
+                    and len(fallback) == 1
+                ):
+                    value = fallback.actual_end.iloc[0] if final else fallback.actual_start.iloc[0]
+                    label = "runtime endpoint"
+                # Only clock-only source values are shifted; explicit dated timestamps stay intact.
+                source_field = (
+                    "timepoint_arrival_time_raw" if final else "timepoint_departure_time_raw"
+                )
+                if label.startswith("generic"):
+                    source_field = (
+                        "timepoint_actual_time_original"
+                        if "timepoint_actual_time_original" in row
+                        else "timepoint_actual_time_only"
+                    )
+                raw = str(row.get(source_field, ""))
+                if pd.notna(value) and ":" in raw and len(raw) <= 8 and pd.notna(scheduled[i]):
+                    value += pd.Timedelta(
+                        days=round((scheduled[i] - value).total_seconds() / 86400)
+                    )
             actual[position] = value
             basis[position] = label if pd.notna(value) else "missing"
             pair = minutes_between(row["_departure"], row["_arrival"])
@@ -1326,6 +1602,13 @@ def build_observations(
                     basis[position] = "runtime endpoint"
         profile = json.dumps([pattern_key, event_minutes, gtfs_trip])
         for i in range(1, len(event_minutes)):
+            final = i == len(event_minutes) - 1
+            if tides and enriched is None:
+                if data[i]["_section"] != data[i - 1]["_section"]:
+                    continue
+                final = data[i]["_terminal"]
+                if not stop_ids[i - 1] or not stop_ids[i]:
+                    continue
             elapsed = minutes_between(actual[i], actual[i - 1])
             elapsed = elapsed if elapsed >= 0 else np.nan
             scheduled_elapsed = event_minutes[i] - event_minutes[i - 1]
@@ -1350,20 +1633,20 @@ def build_observations(
                     "to_id": stop_ids[i],
                     "actual": elapsed,
                     "scheduled": scheduled_elapsed,
-                    "scheduled_holding": holding[i] if i < len(event_minutes) - 1 else 0.0,
-                    "observed_dwell": dwell[i] if i < len(event_minutes) - 1 else np.nan,
+                    "scheduled_holding": holding[i] if not final else 0.0,
+                    "observed_dwell": dwell[i] if not final else np.nan,
                     "basis": schedule_basis,
                     "generic": "unverified" in basis[i] or "unverified" in basis[i - 1],
                     "gtfs_trip": gtfs_trip,
                 }
             )
     logging.info(
-        "CLEVER timepoint trips: %d enriched with GTFS; %d retained on CLEVER schedule.",
+        "Timepoint trips: %d matched GTFS, %d retained their source schedule.",
         matched_count,
         source_count,
     )
     observations = pd.DataFrame(rows)
-    if observations.empty:
+    if observations.empty or tides:
         return observations
     return distinct_daily_rows(
         observations, ["date", *SEGMENT_KEYS], ["actual", "scheduled", "observed_dwell"]
@@ -1653,6 +1936,8 @@ def trip_observation_table(runtime: pd.DataFrame) -> pd.DataFrame:
         "scheduled": "scheduled_min",
         "actual": "actual_min",
     }
+    if "runtime_status" in runtime:
+        names["runtime_status"] = "runtime_status"
     table = runtime[list(names)].rename(columns=names)
     table = table.assign(
         date=table.date.dt.strftime("%Y-%m-%d"), start=table.start_min.map(minutes_to_hhmm)
@@ -1770,9 +2055,11 @@ def notes(cfg: Settings, route: str, direction: str, status: dict[int, str]) -> 
             ],
             [
                 "2 — Observed trips",
-                "Runtime-export actual finish minus actual start, compared with "
-                "its own scheduled finish minus start. Independent of GTFS/timepoint matching. "
-                "Different scheduled start/end variants and day types remain separate.",
+                "First departure to terminal arrival, verified against the scheduled endpoints. "
+                "N listed counts eligible TIDES records. N incomplete counts those without a "
+                "verified runtime. See runtime_status in the daily trip CSV."
+                if cfg.trips_performed_path is not None
+                else "Runtime-export actual finish minus actual start, compared with its schedule.",
             ],
             [
                 "3 — Observed segments",
@@ -1786,8 +2073,8 @@ def notes(cfg: Settings, route: str, direction: str, status: dict[int, str]) -> 
             [
                 "Schedule comparison",
                 "Segment scheduled intervals use GTFS when timetable and ordered "
-                "points have one unique match. Otherwise CLEVER scheduled passing intervals remain "
-                "visible in the observed-segment summary with a verify-event-meaning label. "
+                "points have one unique match. Otherwise source intervals remain "
+                "visible in the observed-segment summary. "
                 "Unmatched records do not create recommendation sheets.",
             ],
             [
@@ -1842,7 +2129,7 @@ def notes(cfg: Settings, route: str, direction: str, status: dict[int, str]) -> 
                 "CSV data",
                 "The run folder's data/ subfolder holds these results as CSV tables for scripts "
                 "and AIs, one file per table for all routes, with plain minutes and stop IDs "
-                "(GTFS, or CLEVER timepoint IDs where Basis is not GTFS). *_by_date files list "
+                "(GTFS, or source IDs for unmatched trips). *_by_date files list "
                 "every service date before trimming: to test a planner period, pool its trips' "
                 "rows and recompute the percentile. The CSVs are read-only; edits here are not "
                 "written back.",
@@ -1945,7 +2232,14 @@ def run(cfg: Settings) -> dict[str, object]:
         raise ValueError("DAYS_OF_WEEK must contain values from 0 through 6.")
     if cfg.date_start and cfg.date_end and cfg.date_start > cfg.date_end:
         raise ValueError("DATE_START must not be later than DATE_END.")
-    routes = tuple(dict.fromkeys(route_label(r) for r in cfg.routes))
+    tides = cfg.trips_performed_path is not None or cfg.stop_visits_path is not None
+    if tides and (cfg.trips_performed_path is None or cfg.stop_visits_path is None):
+        raise ValueError("Supply both --trips-performed and --stop-visits for TIDES.")
+    if tides and (
+        cfg.runtime_path != Path(RUNTIME_PATH) or cfg.timepoint_path != Path(TIMEPOINT_PATH)
+    ):
+        raise ValueError("Choose TIDES or legacy prepared inputs for a run.")
+    routes = tuple(dict.fromkeys(str(r).strip() if tides else route_label(r) for r in cfg.routes))
     if any(not r or not all(c.isalnum() or c in "_-" for c in r) for r in routes):
         raise ValueError("Route labels must be nonblank letters/numbers, underscores or hyphens.")
     cfg = replace(cfg, routes=routes)
@@ -1959,6 +2253,7 @@ def run(cfg: Settings) -> dict[str, object]:
     logger.addHandler(handler)
     schedule, runtime, trips, segments = None, None, pd.DataFrame(), pd.DataFrame()
     observations = pd.DataFrame()
+    tides_visits = None
     status = {}
     files = []
     tables: dict[str, list[pd.DataFrame]] = {}
@@ -1972,34 +2267,44 @@ def run(cfg: Settings) -> dict[str, object]:
         logging.warning(
             "Use observation dates representative of the timetable, season and day type."
         )
-        if set(cfg.stages) & {1, 3, 4}:
+        if 1 in cfg.stages or (set(cfg.stages) & {3, 4} and cfg.gtfs_path.exists()):
             try:
                 with log_stage("Read GTFS", heartbeat=True):
                     schedule = load_schedule(cfg)
                 if 1 in cfg.stages:
                     status[1] = "Completed"
             except Exception as exc:
-                logging.exception("GTFS stage unavailable; CLEVER reports can still run.")
+                logging.exception("GTFS stage unavailable. Observed reports can still run.")
                 if 1 in cfg.stages:
                     status[1] = "FAILED: " + str(exc)
         if set(cfg.stages) & {2, 3, 4}:
             try:
-                with log_stage("Read CLEVER runtime export", heartbeat=True):
-                    runtime = load_runtime(cfg)
+                if tides:
+                    with log_stage("Read paired TIDES tables", heartbeat=True):
+                        runtime, tides_visits = load_tides(cfg, schedule)
+                else:
+                    logging.warning("Legacy prepared inputs. Use paired TIDES tables for new work.")
+                    with log_stage("Read CLEVER runtime export", heartbeat=True):
+                        runtime = load_runtime(cfg)
                 if 2 in cfg.stages:
                     trips = summarize_runtime(runtime, cfg)
                     status[2] = "Completed" if not trips.empty else "No selected observations"
             except Exception as exc:
+                if tides:
+                    # Never silently fall back to a prepared file if TIDES fails.
+                    raise
                 logging.exception("Runtime export unavailable; timepoint summaries can still run.")
                 if 2 in cfg.stages:
                     status[2] = "FAILED: " + str(exc)
         if set(cfg.stages) & {3, 4}:
             try:
-                with log_stage("Summarize CLEVER segments", heartbeat=True):
-                    observations = build_observations(cfg, runtime, schedule)
+                with log_stage("Summarize segments", heartbeat=True):
+                    observations = build_observations(cfg, runtime, schedule, tides_visits)
                     segments = summarize_segments(observations, cfg)
                 for stage in set(cfg.stages) & {3, 4}:
                     status[stage] = "Completed" if not segments.empty else "No selected segments"
+                    if stage == 4 and not segments.empty and not segments.basis.eq("GTFS").any():
+                        status[stage] = "No uniquely matched GTFS segments"
             except Exception as exc:
                 logging.exception("Segment calculation failed.")
                 for stage in set(cfg.stages) & {3, 4}:
@@ -2084,7 +2389,10 @@ def main(stages: Sequence[int] | None = None, argv: Sequence[str] | None = None)
     """Run the configured stages, supporting ArcGIS notebooks and normal Python execution."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--gtfs", type=Path)
-    parser.add_argument("--runtime", type=Path)
+    parser.add_argument("--gtfs-service-date", help="Reference date in YYYY-MM-DD format")
+    parser.add_argument("--trips-performed", type=Path, help="TIDES file or monthly folder")
+    parser.add_argument("--stop-visits", type=Path, help="TIDES file or monthly folder")
+    parser.add_argument("--runtime", type=Path, help="Legacy prepared trip file")
     parser.add_argument("--timepoints", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument(
@@ -2099,15 +2407,16 @@ def main(stages: Sequence[int] | None = None, argv: Sequence[str] | None = None)
     cfg = Settings()
     selected_stages = args.stages
     del args.stages
-    changes = {
-        key + "_path"
-        if key in ("gtfs", "runtime")
-        else "timepoint_path"
-        if key == "timepoints"
-        else "output_dir": value
-        for key, value in vars(args).items()
-        if value is not None
+    names = {
+        "gtfs": "gtfs_path",
+        "gtfs_service_date": "gtfs_service_date",
+        "runtime": "runtime_path",
+        "timepoints": "timepoint_path",
+        "trips_performed": "trips_performed_path",
+        "stop_visits": "stop_visits_path",
+        "output": "output_dir",
     }
+    changes = {names[k]: value for k, value in vars(args).items() if value is not None}
     if selected_stages is not None:
         changes["stages"] = tuple(selected_stages)
     if stages is not None:

@@ -14,6 +14,11 @@ in Date. For overnight service supply complete timestamps. Runtime records
 always require dated timestamps. Inspect source_files.csv for per-field counts
 after row filtering and before deduplication. Blank fields are not parse errors.
 
+When both reports are available, the default planning output uses departure
+at the scheduled first timepoint and arrival at the scheduled last timepoint.
+Original runtime stamps remain in raw_actual_trip_start and raw_actual_trip_end.
+Unverified endpoints stay blank. Use --no-planning-times for the legacy schema.
+
 Driver IDs are discarded by default as each file is read. operator_id stays in
 trips_performed as a blank column. Use --no-drop-operator to keep them. Vehicle,
 block and trip times remain, so records can still be linked to a driver by anyone
@@ -52,6 +57,7 @@ OUTPUT_DIR: Path | None = None  # Empty destination outside the export tree
 CROSSWALK_PATH: Path | None = None
 SPLIT_FOLDERS = False
 SAME_DAY_CLOCKS = False
+PLANNING_TIMES = True  # Paired exports use terminal times in both CSV and Parquet.
 DROP_OPERATOR = True  # False writes driver IDs to operator_id in trips_performed
 ROUTES: list[str] = []  # Optional source route IDs that agree with GTFS route_id
 START_DATE = ""
@@ -372,7 +378,7 @@ def warn_duplicate_sequences(
 # =============================================================================
 
 
-def visit_convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
+def visit_convert_to_tides(df: pd.DataFrame, *, include_sources: bool = False) -> pd.DataFrame:
     """Convert an AVL stop visit export to TIDES stop_visits.csv."""
     nonblank = df.astype("string").apply(lambda column: column.str.strip().fillna("").ne(""))
     df = df.loc[nonblank.any(axis=1)].copy()
@@ -593,6 +599,12 @@ def visit_convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
 
     # Final order + stable dtypes for CSV output
     out = out.reindex(columns=VISIT_TIDES_COLS)
+    if include_sources:
+        for event, direct in [("arrival", arrival_dt), ("departure", depart_dt)]:
+            source = pd.Series("missing", index=out.index, dtype="string")
+            source.loc[actual_dt.notna()] = "actual_time"
+            source.loc[direct.notna()] = f"{event}_time"
+            out[f"{event}_time_source"] = source
 
     # Convert nullable Int64 columns to plain strings/blank for cleaner CSV, if desired.
     # Keep as numeric if you prefer strict typing in downstream ingestion.
@@ -1834,6 +1846,62 @@ def unique(df: pd.DataFrame, keys: list[str], dest: Path, label: str) -> pd.Data
     return d.copy()
 
 
+def apply_planning_times(trips: pd.DataFrame, visits: pd.DataFrame) -> pd.DataFrame:
+    """Use scheduled terminal events for the planning clock, retaining both original stamps.
+
+    Trips and visits must already be matched and deduplicated. Match full scheduled
+    datetimes as well as sequence so a truncated visit list cannot silently shorten
+    a trip. A single validated endpoint can still be useful for OTP or a turnaround.
+    """
+    if "raw_actual_trip_start" in trips or "raw_actual_trip_end" in trips:
+        raise ValueError("Use the original trip records when applying planning times.")
+    keys = [*KEY, "vehicle_id"]
+    out = trips.copy().reset_index(drop=True)
+    seq = pd.to_numeric(visits.scheduled_stop_sequence, errors="raise")
+    last = seq.groupby([visits[k] for k in keys]).transform("max")
+    served = visits.schedule_relationship.fillna("").str.lower().ne("skipped")
+    for side, event, endpoint in [
+        ("start", "departure", seq.eq(1)),
+        ("end", "arrival", seq.eq(last) & seq.gt(1)),
+    ]:
+        stamp = f"actual_trip_{side}"
+        actual = f"actual_{event}_time"
+        scheduled = f"schedule_{event}_time"
+        origin = f"{event}_time_source"
+        match = f"schedule_trip_{side}"
+        out[f"raw_{stamp}"] = out[stamp]
+        # A duplicated scheduled time at multiple stops is not a unique terminal match.
+        ambiguous = visits.duplicated([*keys, scheduled], keep=False)
+        candidates = visits.loc[
+            served & endpoint & ~ambiguous & visits[scheduled].notna(),
+            [*keys, scheduled, actual, origin],
+        ].rename(columns={scheduled: match})
+        linked = out[[*keys, match]].merge(
+            candidates, on=[*keys, match], how="left", validate="one_to_one"
+        )
+        source = linked[origin].fillna("no_terminal").astype("string")
+        verified = source.eq(f"{event}_time")
+        out[stamp] = linked[actual].astype("string").where(verified)
+        out[f"{stamp}_source"] = source
+
+    duration = (
+        pd.to_datetime(out.actual_trip_end) - pd.to_datetime(out.actual_trip_start)
+    ).dt.total_seconds() / 60
+    invalid = duration.le(0)
+    if invalid.any():
+        out.loc[invalid, ["actual_trip_start", "actual_trip_end"]] = pd.NA
+        out.loc[invalid, ["actual_trip_start_source", "actual_trip_end_source"]] = "invalid_order"
+    out["planning_runtime_min"] = duration.where(duration.gt(0))
+    status = pd.Series("complete", index=out.index, dtype="string")
+    status.loc[out.actual_trip_start.isna()] = "missing_departure"
+    status.loc[out.actual_trip_end.isna()] = "missing_arrival"
+    status.loc[out.actual_trip_start.isna() & out.actual_trip_end.isna()] = "missing_both"
+    status.loc[invalid] = "invalid_order"
+    out["trip_timing_status"] = status
+    logger.info("Planning trip coverage: %s", status.value_counts().to_dict())
+    return out
+
+
 def runtime_summary(df: pd.DataFrame, dest: Path) -> None:
     """Summarize paired nonnegative trip lengths even without Stop Visit Events."""
     detail = df[KEY + ["route_id"]].copy()
@@ -1911,7 +1979,9 @@ def convert(args: argparse.Namespace, dest: Path) -> str:
         if "visits" not in raw:
             raise ValueError("No Stop Visit Events in range. Check headers, dates and routes.")
         source = raw["visits"]
-        sv = visit_convert_to_tides(source)
+        planning = args.planning_times and args.trips_performed
+        sv = visit_convert_to_tides(source, include_sources=planning)
+        visit_columns = list(sv.columns)
         sv["route_id"] = source.loc[sv.index, "Route"]
         invalid = (
             sv[KEY + ["trip_stop_sequence"]].isna().any(axis=1)
@@ -1930,7 +2000,7 @@ def convert(args: argparse.Namespace, dest: Path) -> str:
             if bad.any():
                 logger.warning("Excluded %d visits without matching runtime records.", bad.sum())
                 checked.loc[bad].to_csv(dest / "unmatched_visits.csv", index=False)
-            sv = checked.loc[~bad, VISIT_TIDES_COLS].copy()
+            sv = checked.loc[~bad, visit_columns].copy()
             patterns = sv[KEY + ["pattern_id"]].drop_duplicates()
             patterns = patterns.loc[~patterns.duplicated(KEY, keep=False)]
             tables["trips_performed"] = tr.drop(columns="pattern_id").merge(
@@ -1958,10 +2028,12 @@ def convert(args: argparse.Namespace, dest: Path) -> str:
                 "No usable visits. Check trip tokens, vehicles, routes and service dates."
             )
         sv = tables["stop_visits"] = unique(
-            sv[VISIT_TIDES_COLS], KEY + ["trip_stop_sequence"], dest, "visits"
+            sv[visit_columns], KEY + ["trip_stop_sequence"], dest, "visits"
         )
     if args.trips_performed:
         tr = tables["trips_performed"]
+        if args.planning_times and not sv.empty:
+            tr = tables["trips_performed"] = apply_planning_times(tr, sv)
         runtime_summary(tr, dest)
         coverage(tr, sv, raw, args, dest)
     codec = parquet_compression() if args.parquet else None
@@ -2167,6 +2239,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Discard driver IDs and leave operator_id blank",
     )
     for option, default, help_text in [
+        ("planning-times", PLANNING_TIMES, "Use verified terminal times in paired exports"),
         ("trips-performed", EXPORT_TRIPS_PERFORMED, "Convert runtime reports"),
         ("stop-visits", EXPORT_STOP_VISITS, "Convert stop events"),
         ("csv", EXPORT_CSV, "Write CSV tables"),
