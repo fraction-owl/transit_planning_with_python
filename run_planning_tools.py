@@ -2171,6 +2171,8 @@ def prepare_clever(
         "--end",
         cfg["period_end"],
         "--no-by-month",
+        "--csv",
+        "--no-parquet",
     ]
     if cfg["clever_routes"]:
         cmd.extend(["--routes", *split(cfg["clever_routes"])])

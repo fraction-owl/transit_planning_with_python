@@ -36,13 +36,13 @@ def reports(folder: Path) -> list[str]:
         "2/1/2026,4,R,W,1,A,2/1/2026 11:00,2/1/2026 11:00,2/1/2026 11:01,\n",
         encoding="utf-8",
     )
-    return ["--folder", str(raw), "--output", str(folder / "out")]
+    return ["--csv", "--folder", str(raw), "--output", str(folder / "out")]
 
 
 def test_planning_times_round_trip(tmp_path: Path) -> None:
     pytest.importorskip("pyarrow")
     out = tmp_path / "out"
-    assert converter.main([*reports(tmp_path), "--parquet"]) == 0
+    assert converter.main([*reports(tmp_path), "--parquet", "--no-by-month"]) == 0
     trips = pd.read_parquet(out / "trips_performed.parquet").sort_values("schedule_trip_start")
     assert trips.trip_timing_status.tolist() == [
         "complete",
@@ -79,10 +79,21 @@ def test_planning_times_round_trip(tmp_path: Path) -> None:
 
 def test_month_split_and_clock_opt_out(tmp_path: Path) -> None:
     args = reports(tmp_path)
-    assert converter.main([*args, "--by-month", "--no-diagnostics"]) == 0
+    assert converter.main([*args, "--by-month", "--no-parquet", "--no-diagnostics"]) == 0
     month = pd.read_csv(tmp_path / "out/trips_performed_2026-01.csv")
     assert month.planning_runtime_min.tolist() == [45.0]
-    assert converter.main([*args[:-1], str(tmp_path / "old"), "--no-planning-times"]) == 0
+    assert (
+        converter.main(
+            [
+                *args[:-1],
+                str(tmp_path / "old"),
+                "--no-planning-times",
+                "--no-by-month",
+                "--no-parquet",
+            ]
+        )
+        == 0
+    )
     legacy = pd.read_csv(tmp_path / "old/trips_performed.csv")
     assert list(legacy) == converter.TIDES_COLS
     assert legacy.actual_trip_start.iloc[0] == "2026-01-31T23:15:00"
@@ -95,8 +106,34 @@ def test_invalid_order_and_ambiguous_schedule(tmp_path: Path) -> None:
     rows = path.read_text().replace("2/1/2026 00:31", "1/31/2026 23:45")
     rows += "2/1/2026,3,R,V,3,C,2/1/2026 10:00,2/1/2026 10:18,2/1/2026 10:19,\n"
     path.write_text(rows, encoding="utf-8")
-    assert converter.main(args) == 0
+    assert converter.main([*args, "--no-by-month", "--no-parquet"]) == 0
     tr = pd.read_csv(tmp_path / "out/trips_performed.csv")
     assert tr.trip_timing_status.iloc[0] == "invalid_order"
     assert tr.actual_trip_start.isna().all() and tr.planning_runtime_min.isna().all()
     assert tr.actual_trip_start_source.iloc[2] == "no_terminal"
+
+
+def test_month_without_visits_uses_paired_schema(tmp_path: Path) -> None:
+    args = reports(tmp_path)
+    path = tmp_path / "raw/events.csv"
+    path.write_text("\n".join(r for r in path.read_text().splitlines() if not r.startswith("2/")))
+    assert converter.main([*args, "--no-parquet"]) == 1
+    out = tmp_path / "out"
+    assert (out / "stop_visits_2026-01.csv").is_file()
+    assert not (out / "stop_visits_2026-02.csv").exists()
+    february = pd.read_csv(out / "trips_performed_2026-02.csv")
+    assert february.trip_timing_status.tolist() == ["missing_both"] * 3
+    assert february.actual_trip_start.isna().all()
+    assert february.raw_actual_trip_start.notna().all()
+
+
+def test_late_conflict_prevents_partial_publication(tmp_path: Path) -> None:
+    args = reports(tmp_path)
+    path = tmp_path / "raw/runtime.csv"
+    lines = path.read_text().splitlines()
+    (path.parent / "overlap.csv").write_text(lines[0] + "\n" + lines[-1].replace("11:31", "11:34"))
+    assert converter.main([*args, "--no-parquet"]) == 1
+    out = tmp_path / "out"
+    assert (out / "trips_conflicts.csv").is_file()
+    assert not list(out.glob("trips_performed*.csv"))
+    assert not list(out.glob("stop_visits*.csv"))

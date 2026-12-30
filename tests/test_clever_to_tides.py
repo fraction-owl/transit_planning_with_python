@@ -10,6 +10,9 @@ import pytest
 from scripts.conversion_tools import clever_to_tides as conversion
 from scripts.conversion_tools import convert_to_tides_trips_performed as trips
 
+CSV = ["--csv", "--no-parquet"]
+SINGLE_CSV = [*CSV, "--no-by-month"]
+
 
 @pytest.fixture
 def feed(tmp_path: Path) -> Path:
@@ -61,6 +64,7 @@ def test_nested_overlap_runtime_only_route_and_actual_fallback(tmp_path: Path, f
         encoding="utf-8",
     )
     args = [
+        *SINGLE_CSV,
         "--folder",
         str(raw),
         "--gtfs",
@@ -130,7 +134,7 @@ def test_runtime_only_and_missing_vehicle(tmp_path: Path, feed: Path) -> None:
     rows.loc[1, "Vehicle"] = ""
     rows.to_csv(raw / "events.csv", index=False)
     dest = tmp_path / "runtime_only"
-    args = ["--folder", str(raw), "--gtfs", str(feed), "--output", str(dest)]
+    args = [*SINGLE_CSV, "--folder", str(raw), "--gtfs", str(feed), "--output", str(dest)]
     assert conversion.main(args) == 0
     assert pd.read_csv(dest / "source_files.csv").vehicle_blank_in_window.sum() == 1
     rejects = pd.read_csv(dest / "rejected_runtime.csv")
@@ -145,7 +149,12 @@ def test_zero_gtfs_matches_fails_with_audit(tmp_path: Path, feed: Path) -> None:
     raw.mkdir()
     runtime().assign(Block="wrong").to_csv(raw / "events.csv", index=False)
     dest = tmp_path / "check"
-    assert conversion.main(["--folder", str(raw), "--gtfs", str(feed), "--output", str(dest)]) == 1
+    assert (
+        conversion.main(
+            [*SINGLE_CSV, "--folder", str(raw), "--gtfs", str(feed), "--output", str(dest)]
+        )
+        == 1
+    )
     audit = pd.read_csv(dest / "trip_match_audit.csv")
     assert audit.gtfs_trip_id.isna().all()
     assert set(audit.method) == {"block_conflict"}
@@ -209,6 +218,7 @@ def test_split_daytime_exports(tmp_path: Path, feed: Path) -> None:
     assert (
         conversion.main(
             [
+                *SINGLE_CSV,
                 "--folder",
                 str(raw),
                 "--gtfs",
@@ -234,7 +244,7 @@ def test_split_daytime_exports(tmp_path: Path, feed: Path) -> None:
         assert audit.loc["visits", conversion.clean(col) + "_supplied"] == supplied
         assert audit.loc["visits", conversion.clean(col) + "_parsed"] == parsed
     # Folder selection alone must never imply a calendar date.
-    data = conversion.load(raw, tmp_path, [], split_folders=True)
+    data = conversion.load(raw, tmp_path, [], split_folders=True).read()
     assert pd.isna(data["visits"]["Actual Time"].iloc[0])
     assert data["visits"]["Actual Time"].iloc[1] == "2026-01-05 09:21:00"
 
@@ -243,7 +253,7 @@ def test_excel_exports_are_reported(tmp_path: Path, caplog: pytest.LogCaptureFix
     raw = tmp_path / "raw"
     (raw / "nested").mkdir(parents=True)
     runtime().to_csv(raw / "runs.csv", index=False)
-    args = ["--folder", str(raw), "--no-stop-visits", "--output"]
+    args = [*CSV, "--folder", str(raw), "--no-stop-visits", "--output"]
     assert conversion.main([*args, str(tmp_path / "csv_only")]) == 0
     assert "Excel" not in caplog.text
 
@@ -272,7 +282,7 @@ def test_drop_operator_removes_driver_ids_everywhere(
     rejected = rows.iloc[[0]].assign(Vehicle="")
     rejected[operator.upper()] = "DRIVER4"
     pd.concat([rows, rejected]).to_csv(raw / "runs.csv", index=False)
-    base = ["--folder", str(raw), "--gtfs", str(feed), "--output"]
+    base = [*SINGLE_CSV, "--folder", str(raw), "--gtfs", str(feed), "--output"]
 
     # Kept only on request. The same trip under two drivers is then a conflict.
     kept = tmp_path / "kept"
@@ -302,9 +312,9 @@ def test_by_month_splits_tables_by_service_date(tmp_path: Path) -> None:
     raw.mkdir()
     february = runtime().replace({"1/5/2026": "2/1/2026", "1/6/2026": "2/1/2026"}, regex=True)
     pd.concat([runtime(), february]).to_csv(raw / "runs.csv", index=False)
-    base = ["--folder", str(raw), "--no-stop-visits", "--output"]
+    base = [*CSV, "--folder", str(raw), "--no-stop-visits", "--output"]
     whole, split = tmp_path / "whole", tmp_path / "split"
-    assert conversion.main([*base, str(whole)]) == 0
+    assert conversion.main([*base, str(whole), "--no-by-month"]) == 0
     assert conversion.main([*base, str(split), "--by-month"]) == 0
 
     # The 00:10 trip on Feb 1 belongs to the Jan 31 service day, so it stays in January.
@@ -336,13 +346,21 @@ def test_table_and_format_choices(
     raw = tmp_path / "inputs"
     raw.mkdir()
     out = tmp_path / "outputs"
-    args = ["--folder", str(raw), "--output", str(out), "--no-run-log", "--no-diagnostics"]
+    args = [
+        "--no-by-month",
+        "--folder",
+        str(raw),
+        "--output",
+        str(out),
+        "--no-run-log",
+        "--no-diagnostics",
+    ]
     if with_gtfs:
         args += ["--gtfs", str(feed)]
-    if formats != "csv":
-        args += ["--parquet"]
-    if formats == "parquet":
-        args += ["--no-csv"]
+    if formats == "csv":
+        args += CSV
+    elif formats == "both":
+        args += ["--csv", "--parquet"]
     names = []
     if selection != "visits":
         runtime().iloc[[1]].to_csv(raw / "runs.csv", index=False)
@@ -400,3 +418,201 @@ def test_codec_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(pd.DataFrame, "to_parquet", write)
     assert conversion.parquet_compression() == "snappy"
+
+
+def test_sparse_months_default_parquet(
+    tmp_path: Path, feed: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A daily folder per month leaves absent service dates and entire routes visible."""
+    pytest.importorskip("pyarrow")
+    raw, dest = tmp_path / "raw", tmp_path / "monthly"
+    (feed / "calendar_dates.txt").write_text(
+        "service_id,date,exception_type\nW,20260105,1\nW,20260106,1\nW,20260202,1\nW,20260203,1\n"
+    )
+    for day, md in [("2026-01-05", "1/5"), ("2026-02-02", "2/2")]:
+        folder = raw / day
+        folder.mkdir(parents=True)
+        rows = runtime().iloc[[1]].replace("1/5/2026", md + "/2026", regex=True)
+        rows.to_csv(folder / "runtime.csv", index=False)
+        (folder / "events.csv").write_text(
+            "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,"
+            "Scheduled Passing Time\n"
+            f"{md}/2026,09:10 200,B,02,1,005,{md}/2026 09:12,{md}/2026 09:10\n"
+        )
+    seen = []
+    convert = conversion.convert_to_tides
+
+    def batch(df: pd.DataFrame) -> pd.DataFrame:
+        seen.append(len(df))
+        return convert(df)
+
+    monkeypatch.setattr(conversion, "convert_to_tides", batch)
+    args = [
+        "--folder",
+        str(raw),
+        "--gtfs",
+        str(feed),
+        "--output",
+        str(dest),
+        "--start",
+        "2026-01-01",
+        "--end",
+        "2026-02-28",
+    ]
+    assert conversion.main(args) == 0
+    assert seen == [1, 1]
+    assert {p.name for p in dest.glob("*.parquet")} == {
+        f"{name}_2026-{m}.parquet"
+        for name in ("stop_visits", "trips_performed")
+        for m in ("01", "02")
+    }
+    assert not list(dest.glob("trips_performed*.csv"))
+    assert pd.read_parquet(dest / "stop_visits_2026-02.parquet").stop_id.tolist() == ["005"]
+    assert "6 scheduled route-days with 0% coverage" in caplog.text
+    daily = pd.read_csv(dest / "schedule_by_date.csv")
+    assert daily.schedule_flag.value_counts().to_dict() == {"NO_RECORDS": 6, "OK": 2}
+    assert daily.loc[daily.route_id == "A-1", "coverage_pct"].eq(0).all()
+    for name in ("coverage_by_date", "runtime_by_date", "trip_match_audit"):
+        assert len(pd.read_csv(dest / f"{name}.csv")) == 2
+    assert pd.read_csv(dest / "trip_match_summary.csv").records.tolist() == [2]
+    assert pd.read_csv(dest / "route_coverage.csv").revenue_records.tolist() == [0, 2]
+    assert (dest / "coverage_by_service_runlog.txt").is_file()
+    service = pd.read_csv(dest / "coverage_by_service.csv").iloc[0]
+    assert (service.service_group, service.scheduled_days, service.days_with_data) == ("W", 4, 2)
+    assert (service.coverage_pct, service.coverage_on_data_days_pct) == (25, 50)
+
+
+@pytest.mark.parametrize(("threshold", "flag"), [(50, "OK"), (80, "LOW_COVERAGE"), (0, "OK")])
+def test_schedule_threshold_and_service_groups(
+    tmp_path: Path, feed: Path, threshold: int, flag: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two vehicles report one of two trips. Multiple active IDs share one labeled date."""
+    raw, dest = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    r = runtime().iloc[[1]]
+    pd.concat([r, r.assign(Vehicle="03")]).to_csv(raw / "runs.csv", index=False)
+    with (feed / "trips.txt").open("a") as f:
+        f.write("B,003,01,0,loop,c\n")
+    with (feed / "stop_times.txt").open("a") as f:
+        f.write("003,1,10:10:00,10:10:00\n003,2,10:20:00,10:20:00\n")
+    (feed / "calendar.txt").write_text(
+        "service_id,monday,tuesday,wednesday,start_date,end_date\nW,1,1,0,20260105,20260107\n"
+    )
+    (feed / "calendar_dates.txt").write_text(
+        "service_id,date,exception_type\nW,20260106,2\n01,20260105,1\n01,20260107,1\n"
+    )
+    args = [
+        *CSV,
+        "--folder",
+        str(raw),
+        "--gtfs",
+        str(feed),
+        "--output",
+        str(dest),
+        "--routes",
+        "B",
+        "--start",
+        "2026-01-05",
+        "--end",
+        "2026-01-07",
+        "--min-coverage",
+        str(threshold),
+        "--service-group",
+        "01=Weekday",
+        "--service-group",
+        "W=Weekday",
+    ]
+    assert conversion.main(args) == 0
+    daily = pd.read_csv(dest / "schedule_by_date.csv")
+    assert daily.service_date.tolist() == ["2026-01-05", "2026-01-07"]
+    assert daily.runtime_records.tolist() == [2, 0]
+    assert daily.coverage_pct.tolist() == [50, 0]
+    assert daily.schedule_flag.tolist() == [flag, "NO_RECORDS"]
+    assert "2026-01-07 route B" in caplog.text
+    assert ("positive coverage below" in caplog.text) == (flag == "LOW_COVERAGE")
+    summary = pd.read_csv(dest / "coverage_by_service.csv")
+    assert summary.service_group.tolist() == ["Weekday"]
+    assert summary.service_ids.tolist() == ["01 | W"]
+    row = summary.iloc[0]
+    assert (row.scheduled_days, row.days_with_data, row.scheduled, row.matched) == (2, 1, 3, 1)
+    assert (row.coverage_pct, row.coverage_on_data_days_pct) == (33.33, 50)
+
+
+@pytest.mark.parametrize("visits_only", [False, True])
+def test_route_files_keep_visit_schema_and_keys(tmp_path: Path, visits_only: bool) -> None:
+    raw, dest = tmp_path / "raw", tmp_path / "route"
+    raw.mkdir()
+    runtime().replace("A-1 - Terminal", "A/1 - Terminal").to_csv(raw / "runtime.csv", index=False)
+    (raw / "events.csv").write_text(
+        "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,Scheduled Passing Time\n"
+        "1/5/2026,100,A/1,01,1,005,1/6/2026 00:11,1/6/2026 00:10\n"
+        "1/5/2026,200,B,02,1,006,1/5/2026 09:11,1/5/2026 09:10\n"
+    )
+    args = [*CSV, "--folder", str(raw), "--output", str(dest), "--by-route"]
+    if visits_only:
+        args.append("--no-trips-performed")
+    assert conversion.main(args) == 0
+    for suffix, route, stop in [("A%2F1", "A/1", "005"), ("B", "B", "006")]:
+        visits = pd.read_csv(dest / f"stop_visits_route_{suffix}.csv", dtype=str)
+        assert "route_id" not in visits and visits.stop_id.tolist() == [stop]
+        path = dest / f"trips_performed_route_{suffix}.csv"
+        if visits_only:
+            assert not path.exists()
+        else:
+            trips_out = pd.read_csv(path, dtype=str)
+            assert trips_out.route_id.tolist() == [route]
+            assert visits.trip_id_performed.tolist() == trips_out.trip_id_performed.tolist()
+
+
+@pytest.mark.parametrize("mode", ["month", "route", "single"])
+def test_empty_outputs_fail_without_empty_tables(
+    tmp_path: Path, feed: Path, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw, dest = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    runtime().iloc[[1]].to_csv(raw / "one.csv", index=False)
+    args = [
+        *CSV,
+        "--folder",
+        str(raw),
+        "--gtfs",
+        str(feed),
+        "--output",
+        str(dest),
+        "--output-grouping",
+        mode,
+    ]
+    if mode == "month":
+        args += ["--start", "2026-01-01", "--end", "2026-02-28"]
+    if mode == "single":
+        args += ["--routes", "A-1"]
+    assert conversion.main(args) == 1
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+    files = sorted(dest.glob("trips_performed*.csv"))
+    if mode == "single":
+        assert not files
+    else:
+        suffix = "2026-01" if mode == "month" else "route_B"
+        assert files == [dest / f"trips_performed_{suffix}.csv"]
+        assert len(pd.read_csv(files[0])) == 1
+        assert ("month 2026-02" if mode == "month" else "route A-1") in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["--min-coverage", "nan"],
+        ["--min-coverage", "101"],
+        ["--min-coverage", "-1"],
+        ["--service-group", "W="],
+        ["--service-group", "W=X", "--service-group", "W=Y"],
+    ],
+)
+def test_invalid_coverage_configuration(tmp_path: Path, bad: list[str]) -> None:
+    assert (
+        conversion.main(
+            ["--folder", str(tmp_path / "raw"), "--output", str(tmp_path / "dest"), *bad]
+        )
+        == 2
+    )
+    assert not (tmp_path / "dest").exists()
