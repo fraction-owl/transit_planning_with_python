@@ -950,3 +950,39 @@ def test_best_connection_reports_wait_across_midnight(monkeypatch: pytest.Monkey
     )
     assert feasible
     assert wait == pytest.approx(300.0)
+
+
+def test_no_transfers_preserves_detail_csv_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The only connection in gtfs_basic requires a 25-minute wait."""
+    monkeypatch.setattr(rtc, "MAX_TRANSFER_WAIT_MINUTES", 10.0)
+    assert rtc.main(["--gtfs-dir", str(GTFS_BASIC), "--output-dir", str(tmp_path)]) == 0
+    detail = pd.read_csv(tmp_path / rtc.DETAIL_FILENAME)
+    assert detail.empty
+    assert detail.columns.tolist() == [
+        "target_agency_id",
+        "target_route_id",
+        "target_route_short_name",
+        "connector_agency_id",
+        "connector_route_id",
+        "connector_route_short_name",
+        "connector_label",
+        "cross_agency",
+        "qualifying_stop_pairs",
+        "nearest_walk_distance_m",
+        "min_transfer_wait_min",
+    ]
+    summary = pd.read_csv(tmp_path / rtc.SUMMARY_FILENAME)
+    assert summary["transfer_route_count"].tolist() == [0, 0, 0]
+    for filename in (rtc.SUMMARY_FILENAME, rtc.DETAIL_FILENAME):
+        log = (tmp_path / f"{Path(filename).stem}_runlog.txt").read_text(encoding="utf-8")
+        assert str(Path(rtc.__file__).resolve()) in log
+        assert rtc.extract_config_block(Path(rtc.__file__)) in log
+        assert "Timestamp:" in log
+
+
+def test_required_log_failure_prevents_csv_export(tmp_path: Path) -> None:
+    (tmp_path / "route_transfers_summary_runlog.txt").mkdir()
+    assert rtc.main(["--gtfs-dir", str(GTFS_BASIC), "--output-dir", str(tmp_path)]) == 1
+    assert not list(tmp_path.glob("*.csv"))
