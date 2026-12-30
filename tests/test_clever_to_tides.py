@@ -9,6 +9,7 @@ import pytest
 
 from scripts.conversion_tools import clever_to_tides as conversion
 from scripts.conversion_tools import convert_to_tides_trips_performed as trips
+from scripts.operations_tools import tides_qaqc
 
 CSV = ["--csv", "--no-parquet"]
 SINGLE_CSV = [*CSV, "--no-by-month"]
@@ -1113,6 +1114,79 @@ def test_visits_only_daily_volumes(
     assert check.runtime_status.eq("DISABLED").all()
     assert check.visits_comparison.eq("volume").all()
     assert check.visits_status.tolist() == ["REVIEW", "OK", "MISSING", "MISSING", "OK"]
+
+
+@pytest.mark.parametrize("fourth_stop", ["S4", "S2"], ids=["normal", "loop"])
+def test_timepoint_coverage_when_clever_order_overlaps_gtfs_sequence(
+    tmp_path: Path, feed: Path, partial_timepoints: Path, fourth_stop: str
+) -> None:
+    """CLEVER order 4 at 09:16 is GTFS sequence 8, even on a second visit to S2."""
+    for path in (feed / "stop_times.txt", partial_timepoints / "visits.csv"):
+        text = path.read_text().replace(",vendor,", ",S2,")
+        path.write_text(text.replace(",S4,", f",{fourth_stop},"))
+    day = "2026-01-06"
+    out, qa = tmp_path / "out", tmp_path / "qa"
+    args = [*SINGLE_CSV, "--folder", str(partial_timepoints), "--output", str(out)]
+    shared = ["--gtfs", str(feed), "--routes", "B", "--min-coverage", "80"]
+    assert conversion.main([*args, *shared, "--start", day, "--end", day]) == 0
+    audit = ["--data-folder", str(out), "--output-dir", str(qa), "--service-date", day]
+    assert tides_qaqc.main([*audit, *shared]) == 0
+
+    route = pd.read_csv(out / "timepoints_by_date.csv").iloc[0]
+    daily = pd.read_csv(out / "daily_coverage.csv").set_index("report").loc["visits"]
+    checklist = pd.read_csv(out / "data_collection_checklist.csv").iloc[0]
+    avl = pd.read_csv(qa / "avl_coverage.csv").set_index("level").loc["route"]
+    assert (route.input_events, route.scheduled) == (4, 5)
+    assert (route.observed, avl.observed) == (4, 4)
+    assert (
+        route.coverage_pct
+        == daily.coverage_pct
+        == checklist.visits_coverage_pct
+        == avl.coverage_pct
+        == 80
+    )
+    assert (
+        route.schedule_flag
+        == daily.schedule_flag
+        == checklist.visits_status
+        == avl.avl_flag
+        == "OK"
+    )
+    assert checklist.recommended_action == "Accept"
+
+
+@pytest.mark.parametrize(
+    ("stop", "order", "clock", "expected"),
+    [
+        ("loop", 4, 86400, 8),  # Unique scheduled time, including service after midnight.
+        ("loop", 4, None, 4),  # No clock, so the known sequence can still help.
+        ("loop", 6, 85800, 6),  # Two calls at that time, one matching sequence.
+        ("loop", 8, 85800, None),  # Sequence points outside the tied calls.
+        ("vendor", 4, 85800, None),  # Vendor order cannot break a clock tie.
+        ("vendor", 4, 86400, 8),
+        ("ordinary", 8, 86400, None),
+    ],
+)
+def test_converter_and_qa_use_the_same_loop_fallbacks(
+    stop: str, order: int, clock: int | None, expected: int | None
+) -> None:
+    points = tuple(
+        tides_qaqc.Point(seq, "loop", stamp) for seq, stamp in [(4, 85800), (6, 85800), (8, 86400)]
+    )
+    slot = tides_qaqc.Slot("B", "W", "c", "0", "23:50:00", points, frozenset({"loop", "ordinary"}))
+    observation = tides_qaqc.Point(order, stop, clock)
+    result = tides_qaqc.match_point(slot, observation, check_stop_ids=False)
+    assert (result.seq if result else None) == expected
+    assert (
+        conversion.match_timepoint(
+            points,
+            frozenset({"ordinary"}),
+            stop,
+            order,
+            clock if clock is not None else float("nan"),
+        )
+        == expected
+    )
 
 
 def test_timepoint_clock_does_not_credit_known_ordinary_stop(

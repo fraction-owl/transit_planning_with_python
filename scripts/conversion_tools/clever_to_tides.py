@@ -1502,13 +1502,18 @@ def match_timepoint(
     candidates = [p for p in points if p[1] == stop]
     if len(candidates) == 1:
         return candidates[0][0]
-    for seq, _, _ in candidates:
-        if seq == order:
-            return seq
-    if pd.isna(clock) or (not candidates and ordinary and stop in ordinary):
+    if not candidates and ordinary and stop in ordinary:
         return None
-    timed = [seq for seq, _, stamp in (candidates or points) if stamp == clock]
-    return timed[0] if len(timed) == 1 else None
+    # CLEVER numbers timepoints, while GTFS numbers all stops. On a loop the
+    # order can coincide with the sequence of a different visit to this stop.
+    if pd.notna(clock):
+        timed = [p for p in (candidates or points) if p[2] == clock]
+        if len(timed) == 1:
+            return timed[0][0]
+        if candidates and timed:
+            candidates = timed
+    # Sequence can break a tie for a known stop, never for an unknown vendor ID.
+    return next((seq for seq, _, _ in candidates if seq == order), None)
 
 
 class Audit:

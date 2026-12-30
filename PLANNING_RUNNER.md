@@ -720,7 +720,11 @@ Disable an intentionally omitted report with `--no-stop-visits` or
 - `timepoints_by_date.csv` checks stop events by route and date. For paired
   reports, `observed` counts distinct GTFS calls marked `timepoint=1` with
   an actual arrival or departure on a matched trip. A unique stop ID identifies
-  a call. For repeated stops the converter checks sequence and scheduled time.
+  a call. For repeated stops the converter and TIDES QA first look for a
+  unique scheduled time at that stop. CLEVER numbers timepoints and GTFS
+  numbers all stops, so the same number can refer to different calls. Sequence
+  breaks ties among calls at the matching time or serves as a fallback when
+  no scheduled time matches.
   A vendor stop ID can match a unique scheduled time. Two vehicles reporting
   the same call count once. `input_events` counts distinct CLEVER observations
   before linking to runtime records, so you can distinguish missing inputs from
