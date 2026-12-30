@@ -549,7 +549,8 @@ def audit(
             actual[(actual[links] == [getattr(trip, k) for k in links]).all(axis=1)]
             for trip in records
         ]
-        overlap = any(a.end > b.start for a, b in zip(records, records[1:]))
+        gaps = (expected["start"].shift(-1) - expected["end"]).dt.total_seconds() / 60
+        overlap = gaps.lt(0).any()
         for i, (a, b) in enumerate(zip(records, records[1:])):
             row = dict(
                 service_date=day,
@@ -562,7 +563,7 @@ def audit(
                 scheduled_start=a.start,
                 due_in=a.end,
                 due_out=b.start,
-                scheduled_gap_min=minutes(b.start, a.end),
+                scheduled_gap_min=gaps.iloc[i],
             )
             if overlap:
                 row["status"] = "overlapping_schedule"

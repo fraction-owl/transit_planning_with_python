@@ -92,6 +92,24 @@ def test_exclusions(data: tuple, change: str, status: str) -> None:
     assert result.status.tolist() == [status] and result.flagged.isna().all()
 
 
+@pytest.mark.parametrize("gap", [-1, 0])
+@pytest.mark.parametrize("covered", [True, False])
+def test_schedule_overlap_boundary(data: tuple, gap: int, covered: bool) -> None:
+    """A departure exactly at the previous arrival is a valid zero-minute gap."""
+    folder, trips, visits = data
+    end = pd.Timestamp("2026-01-02 17:02") - pd.Timedelta(minutes=gap)
+    trips.loc[0, "schedule_trip_end"] = end
+    visits.loc[0, ["schedule_arrival_time", "schedule_departure_time"]] = end
+    if covered:
+        times = folder / "stop_times.txt"
+        times.write_text(times.read_text().replace("16:49:00", end.strftime("%H:%M:%S")))
+    else:
+        (folder / "calendar_dates.txt").write_text("service_id,date,exception_type\nW,20260103,1\n")
+    row = audit.audit(folder, "001", trips, visits, 6).iloc[0]
+    assert row.scheduled_gap_min == gap
+    assert row.status == ("overlapping_schedule" if gap < 0 else "matched")
+
+
 def test_no_bridging_missing_trip(data: tuple) -> None:
     """Retain a scheduled intervening trip even if the export omits its route."""
     folder, t, v = data
