@@ -181,6 +181,8 @@ def test_run_keeps_routes_whose_scheduled_trip_ids_are_blank(tmp_path: Path) -> 
         output_dir=tmp_path / "out",
         window_months=0,
         min_obs_per_month=1,
+        # This minimal legacy fixture has no schedule timestamps.
+        require_complete_trips=False,
     )
     panel = target.run(cfg)["panel"].set_index("route_id")
     assert sorted(panel.index) == ["101", "202", "303"]
