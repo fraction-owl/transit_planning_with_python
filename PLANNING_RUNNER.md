@@ -509,7 +509,7 @@ To run just the combined converter, choose a new output directory outside the ra
 python scripts/conversion_tools/clever_to_tides.py --folder exports --gtfs current/gtfs.zip --output converted --start 2026-01-05 --end 2026-01-11
 ```
 
-The converter reads nested CSVs by header, warns about any Excel files it skips, checks service dates inside the files, and removes exact duplicates. Conflicting rows for a performed trip or timepoint stop conversion. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data.
+The converter reads nested CSVs by header, warns about any Excel files it skips, checks service dates inside the files, and removes exact duplicates. A vehicle ID is required for the paired join. Check `source_files.csv` for missing vehicles and out-of-period data. See [overlapping exports](#overlapping-clever-exports) for repeated trips and timepoints.
 
 For a standalone run, download just `clever_to_tides.py`. Set the paths and export
 switches at the top or pass flags. Install PyArrow with `python -m pip install pyarrow`
@@ -546,8 +546,8 @@ identifies the missing table and group. Valid groups remain available and the
 converter skips empty files. With no route filter, route mode expects all routes
 scheduled by the supplied GTFS plus those present in the data. Without GTFS,
 list expected routes with `--routes` to discover routes absent from every export.
-Malformed feeds, conflicting records and failed validation still prevent publication
-of the TIDES tables. Use a fresh destination when rerunning.
+Malformed feeds and failed validation prevent publication of the TIDES tables.
+Use a fresh destination when rerunning.
 
 By default the converter omits the driver IDs mapped by `COLUMN_MAP["operator"]`
 (default `Operator`) from every output file, including runner conversions. The
@@ -587,8 +587,37 @@ equivalent is `--gtfs feeds/winter.zip feeds/summer.zip`. In a notebook, check
 Diagnostics include `rejected_runtime.csv` and `rejected_visits.csv` when missing
 vehicles exclude rows. The converter counts these rows before deduplication, so
 overlapping exports can repeat them. The log shows how many duplicate normalized
-source rows were removed from each retained report. Conflicting records with the
-same performed trip or visit key still stop the conversion.
+source rows were removed from each retained report.
+
+### Overlapping CLEVER exports
+
+Route exports and systemwide samples can share an input folder. Repeated trips
+are compared by service date, CLEVER trip token and vehicle. Visits also use
+timepoint sequence. A repeated key can come from a single export. The converter
+keeps one equivalent record. If one version fills blanks in another, it must
+contain every supplied value and agree on all populated fields to be retained.
+
+When only the two actual timestamps differ, the converter checks for separate,
+positive, non-overlapping intervals against a common scheduled start and finish.
+It keeps one trip for coverage and visit matching. With diagnostics enabled,
+`runtime_intervals.csv` preserves the original timestamps and a source file for
+each distinct version.
+
+- `single_interval_in_schedule` keeps the only interval overlapping the scheduled
+  trip when every earlier interval ended by the scheduled departure.
+- `multiple_intervals_in_schedule` means every interval overlaps scheduled
+  service. Both raw timestamps stay blank because the gap's meaning is unknown.
+  With planning times enabled, matched terminal visits can still establish the
+  departure, arrival and runtime.
+
+Other disagreements stop conversion by default (`CONFLICT_POLICY = "error"`).
+For a test run, set `CONFLICT_POLICY = "quarantine"` or pass
+`--conflict-policy quarantine` with diagnostics enabled to continue without any
+version of a disputed key. Check `trips_conflicts.csv` and
+`visits_conflicts.csv` for the differing fields and a representative source
+filename for each version. Check `unmatched_visits.csv` for visits left without
+a runtime trip. The excluded records cannot count as matched GTFS service.
+An empty output group still returns an error.
 
 ### Check CLEVER coverage against scheduled service
 

@@ -944,3 +944,183 @@ def test_no_feed_warns_only_for_missing_input_dates(
     assert "Low coverage" not in caplog.text and "0% coverage" not in caplog.text
     assert not (out / "daily_coverage.csv").exists()
     assert not (out / "timepoints_by_date.csv").exists()
+
+
+@pytest.mark.parametrize("grouping", ["month", "single", "route"])
+def test_mixed_route_and_systemwide_overlaps(
+    tmp_path: Path, feed: Path, grouping: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A conflicting trip cannot contribute visits or a GTFS hit, even if both copies match."""
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    (raw / "route").mkdir(parents=True)
+    (raw / "all").mkdir()
+    runs = runtime().assign(Operator="REDACTED_DRIVER")
+    runs.to_csv(raw / "all" / "trips.csv", index=False)
+    runs.loc[1, "Actual Finish Time"] = "1/5/2026 09:22"
+    runs.to_csv(raw / "route" / "trips.csv", index=False)
+    header = (
+        "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,Scheduled Passing Time"
+    )
+    (raw / "all" / "events.csv").write_text(
+        header + "\n1/5/2026,100,A-1,01,1,X,1/6/2026 00:11,1/6/2026 00:10\n"
+        "1/5/2026,200,B,02,1,Y,1/5/2026 09:11,1/5/2026 09:10\n"
+    )
+    args = [*CSV, "--folder", str(raw), "--output", str(out), "--gtfs", str(feed)]
+    args += ["--conflict-policy", "quarantine", "--output-grouping", grouping]
+    # Route B now has no publishable rows. The other group remains valid.
+    assert conversion.main(args) == (1 if grouping == "route" else 0)
+    conflicts = pd.read_csv(out / "trips_conflicts.csv", dtype=str)
+    assert conflicts.differing_fields.tolist() == ["actual_trip_end"] * 2
+    assert conflicts.clever_trip_id.tolist() == ["200"] * 2
+    assert set(conflicts.source_file.map(Path)) == {Path("all/trips.csv"), Path("route/trips.csv")}
+    assert len(pd.read_csv(out / "unmatched_visits.csv")) == 1
+    assert "1 duplicate source row removed" in caplog.text
+    assert "Quarantined trips: 2 conflicting rows for 1" in caplog.text
+    assert "Quarantined conflicting keys trips 1" in (out / "conversion.json").read_text()
+    for table in ("trips_performed", "stop_visits"):
+        files = list(out.glob(f"{table}*.csv"))
+        assert len(files) == 1
+        data = pd.read_csv(files[0], dtype=str)
+        assert data.vehicle_id.tolist() == ["01"]
+        assert not any("source_file" in name for name in data)
+    assert pd.read_csv(out / "trip_match_audit.csv").route_id.tolist() == ["A-1"]
+    assert pd.read_csv(out / "schedule_by_date.csv").coverage_pct.tolist() == [100, 0]
+    assert pd.read_csv(out / "timepoints_by_date.csv").coverage_pct.tolist() == [100, 0]
+    assert all("REDACTED_DRIVER" not in path.read_text() for path in out.iterdir())
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_overlap_keeps_complete_record_without_splicing(tmp_path: Path, reverse: bool) -> None:
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    complete = runtime().iloc[[1]]
+    incomplete = complete.copy()
+    incomplete["Actual Finish Time"] = ""
+    parts = [complete, incomplete]
+    if reverse:
+        parts.reverse()
+    for i, part in enumerate(parts):
+        part.to_csv(raw / f"{i}.csv", index=False)
+    args = [*SINGLE_CSV, "--folder", str(raw), "--no-stop-visits", "--output"]
+    assert conversion.main([*args, str(out)]) == 0
+    trips_out = pd.read_csv(out / "trips_performed.csv")
+    assert trips_out.actual_trip_end.tolist() == ["2026-01-05T09:21:00"]
+    assert not (out / "trips_conflicts.csv").exists()
+
+    complete["Actual Start Time"] = ""
+    complete.to_csv(raw / f"{int(reverse)}.csv", index=False)
+    other = tmp_path / "other"
+    assert conversion.main([*args, str(other)]) == 1
+    assert not (other / "trips_performed.csv").exists()
+    assert len(pd.read_csv(other / "trips_conflicts.csv")) == 2
+
+
+def test_quarantine_visits_by_sequence_across_months(tmp_path: Path, feed: Path) -> None:
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    (feed / "calendar_dates.txt").write_text(
+        "service_id,date,exception_type\nW,20260105,1\nW,20260205,1\n"
+    )
+    for month in (1, 2):
+        day = f"{month}/5/2026"
+        header = (
+            "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,"
+            "Scheduled Passing Time"
+        )
+        rows = [
+            f"{day},200,B,02,{seq},X,{day} 09:{minute},{day} 09:10"
+            for seq, minute in [(1, 11), (1, 12), (2, 21)]
+        ]
+        (raw / f"{month}.csv").write_text("\n".join([header, *rows]))
+    args = [*CSV, "--folder", str(raw), "--output", str(out), "--gtfs", str(feed)]
+    args += ["--conflict-policy", "quarantine", "--no-trips-performed", "--routes", "B"]
+    assert conversion.main(args) == 0
+    conflicts = pd.read_csv(out / "visits_conflicts.csv")
+    assert conflicts.source_file.tolist() == ["1.csv", "1.csv", "2.csv", "2.csv"]
+    assert conflicts.trip_stop_sequence.tolist() == [1] * 4
+    assert conflicts.differing_fields.str.contains("actual_arrival_time").all()
+    for month in (1, 2):
+        visits = pd.read_csv(out / f"stop_visits_2026-0{month}.csv")
+        assert visits.trip_stop_sequence.tolist() == [2]
+    assert pd.read_csv(out / "timepoints_by_date.csv").input_events.tolist() == [1, 1]
+    assert "Quarantined conflicting keys visits 2" in (out / "conversion.json").read_text()
+
+
+def test_quarantine_requires_audit_and_rejects_empty_output(tmp_path: Path) -> None:
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    rows = runtime().iloc[[1, 1]].reset_index(drop=True)
+    rows.loc[1, "Block"] = "conflicting"
+    rows.to_csv(raw / "trips.csv", index=False)
+    args = [*CSV, "--folder", str(raw), "--output", str(out), "--conflict-policy", "quarantine"]
+    assert conversion.main([*args, "--no-diagnostics"]) == 2
+    assert not out.exists()
+    assert conversion.main(args) == 1
+    assert pd.read_csv(out / "trips_conflicts.csv").differing_fields.eq("block_id").all()
+    assert not list(out.glob("trips_performed*.csv"))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_separate_intervals_preserve_trips_and_verified_visits(
+    tmp_path: Path, feed: Path, reverse: bool
+) -> None:
+    """A pre-service interval and two periods within an overnight trip need different treatment."""
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    rows = runtime()
+    extra = rows.copy()
+    rows.loc[0, "Actual Finish Time"] = "1/6/2026 00:14"
+    extra.loc[0, "Actual Start Time"] = "1/6/2026 00:16"
+    extra.loc[1, ["Actual Start Time", "Actual Finish Time"]] = [
+        "1/5/2026 09:00",
+        "1/5/2026 09:01",
+    ]
+    for i, data in enumerate([extra, rows] if reverse else [rows, extra]):
+        data.to_csv(raw / f"trips{i}.csv", index=False)
+    (raw / "events.csv").write_text(
+        "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Scheduled Passing Time,"
+        "Arrival Time,Departure Time\n"
+        "1/5/2026,100,A-1,01,1,X,1/6/2026 00:10,,1/6/2026 00:12\n"
+        "1/5/2026,100,A-1,01,2,Y,1/6/2026 00:20,1/6/2026 00:23,\n"
+    )
+    args = [*CSV, "--folder", str(raw), "--output", str(out), "--gtfs", str(feed)]
+    assert conversion.main(args) == 0
+    got = pd.read_csv(out / "trips_performed_2026-01.csv").set_index("route_id")
+    assert len(got) == 2
+    assert got.loc["B", "raw_actual_trip_start"] == "2026-01-05T09:11:00"
+    assert got.loc["B", "raw_actual_trip_end"] == "2026-01-05T09:21:00"
+    assert pd.isna(got.loc["A-1", "raw_actual_trip_start"])
+    assert pd.isna(got.loc["A-1", "raw_actual_trip_end"])
+    assert got.loc["A-1", "planning_runtime_min"] == 11
+    intervals = pd.read_csv(out / "runtime_intervals.csv")
+    assert len(intervals) == 4 and intervals.actual_trip_start.notna().all()
+    assert set(intervals.source_file) == {"trips0.csv", "trips1.csv"}
+    assert intervals.groupby("route_id").resolution.first().to_dict() == {
+        "A-1": "multiple_intervals_in_schedule",
+        "B": "single_interval_in_schedule",
+    }
+    assert not (out / "trips_conflicts.csv").exists()
+    assert len(pd.read_csv(out / "trip_match_audit.csv")) == 2
+    assert pd.read_csv(out / "schedule_by_date.csv").coverage_pct.tolist() == [100, 100]
+    assert len(pd.read_csv(out / "stop_visits_2026-01.csv")) == 2
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "block"),
+    [("09:12", "09:23", "c"), ("09:01", "09:02", "other"), ("09:01", "09:00", "c")],
+)
+def test_overlapping_or_inconsistent_trip_intervals_still_fail(
+    tmp_path: Path, start: str, end: str, block: str
+) -> None:
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    rows = runtime().iloc[[1, 1]].reset_index(drop=True)
+    rows.loc[0, ["Actual Start Time", "Actual Finish Time", "Block"]] = [
+        f"1/5/2026 {start}",
+        f"1/5/2026 {end}",
+        block,
+    ]
+    rows.to_csv(raw / "trips.csv", index=False)
+    assert conversion.main([*CSV, "--folder", str(raw), "--output", str(out)]) == 1
+    assert len(pd.read_csv(out / "trips_conflicts.csv")) == 2
+    assert not (out / "runtime_intervals.csv").exists()

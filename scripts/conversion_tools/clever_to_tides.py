@@ -11,6 +11,9 @@ pyarrow. For data files only, select --no-diagnostics --no-run-log.
 The source export dates and folder labels do not determine service dates or routes.
 
 Use --split-folders to scan only runtime/ and stop_events/ below --folder.
+Keep overlapping exports together. Review runtime_intervals.csv for trips with
+separate actual periods. To set unresolved conflicts aside and continue with
+the remaining data, use --conflict-policy quarantine with diagnostics enabled.
 Use --same-day-clocks only when visit clocks always fall on the calendar date
 in Date. For overnight service supply complete timestamps. Runtime records
 always require dated timestamps. Inspect source_files.csv for per-field counts
@@ -75,6 +78,7 @@ EXPORT_TRIPS_PERFORMED = True
 EXPORT_CSV = False
 EXPORT_PARQUET = True  # Requires pyarrow
 OUTPUT_GROUPING = "month"  # month, single or route, per selected table
+CONFLICT_POLICY = "error"  # "quarantine" saves disputed records separately and continues.
 MIN_COVERAGE_PCT = 80.0  # Zero always warns. Set to 0 to flag only missing records.
 SERVICE_GROUPS: dict[str, str] = {}  # Exact service_id to label, e.g. {"4": "Weekday"}
 SAVE_DIAGNOSTICS = True
@@ -980,7 +984,7 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
     if n_repeat:
         logger.warning(
             "%d rows repeat a service_date, TripID, and vehicle, so they share a "
-            "trip_id_performed (likely duplicate export rows).",
+            "trip_id_performed. Checking for equivalent records or separate intervals.",
             n_repeat,
         )
 
@@ -1423,6 +1427,8 @@ class Audit:
         self.visit_counts: Counter[tuple] = Counter()
         self.visit_input: Counter[tuple] = Counter()
         self.actual_visit_dates: set[str] = set()
+        self.quarantined: Counter[str] = Counter()
+        self.intervals: Counter[str] = Counter()
 
     def plan_visits(self, day: str, signup: str, active: pd.DataFrame) -> None:
         """Use explicit GTFS calls, falling back to trips for routes without markers."""
@@ -1826,8 +1832,9 @@ class Reports:
         self.duplicates: Counter[str] = Counter()
         self.frames: dict[str, list[pd.DataFrame]] = defaultdict(list)
         self.files: dict[tuple[str, str], list[Path]] = defaultdict(list)
+        self.sources: dict[tuple[str, str], list[str]] = defaultdict(list)
 
-    def add(self, kind: str, frame: pd.DataFrame, dates: pd.Series) -> None:
+    def add(self, kind: str, frame: pd.DataFrame, dates: pd.Series, source: str) -> None:
         """Stage only dated, filtered rows. Keep optional columns specific to each source."""
         dates = dates.loc[frame.index]
         if dates.isna().any():
@@ -1839,12 +1846,14 @@ class Reports:
         self.dates[kind].update(dates.unique())
         if self.monthly_dir is None:
             self.frames[kind].append(frame)
+            self.sources[kind, ""].append(source)
             return
         for month, part in frame.groupby(dates.str[:7]):
             files = self.files[kind, str(month)]
             path = self.monthly_dir / f"{kind}_{month}_{len(files)}.csv"
             part.to_csv(path, index=False)
             files.append(path)
+            self.sources[kind, str(month)].append(source)
 
     def read(self, month: str = "") -> dict[str, pd.DataFrame]:
         """Deduplicate across overlapping exports before building performed keys."""
@@ -1854,8 +1863,13 @@ class Reports:
             for path in self.files.get((kind, month), []):
                 frames.append(pd.read_csv(path, dtype="string", keep_default_na=False))
             if frames:
+                # Keep the representative file for each variant without writing
+                # repeated path strings into every monthly staging file.
+                for frame, source in zip(frames, self.sources[kind, month]):
+                    frame["_source_file"] = source
                 union = pd.concat(frames, ignore_index=True)
-                result[kind] = union.drop_duplicates().reset_index(drop=True)
+                fields = [c for c in union if c != "_source_file"]
+                result[kind] = union.drop_duplicates(fields).reset_index(drop=True)
                 removed = len(union) - len(result[kind])
                 self.duplicates[kind] += removed
                 logger.log(
@@ -2026,7 +2040,7 @@ def load(
                 parsed = parse_times(values)
                 item[clean(col) + "_parsed"] = int(parsed.notna().sum())
                 df[col] = parsed.dt.strftime("%Y-%m-%d %H:%M:%S")
-            data.add(kind, df, dates)
+            data.add(kind, df, dates, str(item["file"]))
         except (OSError, ValueError, csv.Error, TypeError) as err:
             item["issue"] = str(err)
             errors.append(f"{item['file']} - {err}")
@@ -2060,17 +2074,115 @@ def load(
     return data
 
 
-def unique(df: pd.DataFrame, keys: list[str], dest: Path, label: str) -> pd.DataFrame:
-    """Collapse equivalent rows and reject conflicting observations."""
-    d = df.drop_duplicates()
-    conflict = d.duplicated(keys, keep=False)
-    if conflict.any():
-        d.loc[conflict].to_csv(dest / f"{label}_conflicts.csv", index=False)
-        raise ValueError(
-            f"Overlapping exports disagree. Conflicting {label} rows: {int(conflict.sum())}."
+def separate_intervals(variants: pd.DataFrame) -> str | None:
+    """Recognize disjoint actual periods for one otherwise identical scheduled trip."""
+    start = variants.schedule_trip_start.iloc[0]
+    end = variants.schedule_trip_end.iloc[0]
+    if pd.isna(start) or pd.isna(end) or start >= end:
+        return None
+    # All four timestamps are normalized ISO strings with the full calendar date.
+    starts = variants.actual_trip_start
+    ends = variants.actual_trip_end
+    if starts.isna().any() or ends.isna().any() or not starts.lt(ends).all():
+        return None
+    if any(finish > following for finish, following in zip(ends, starts.iloc[1:])):
+        return None
+    in_window = starts.lt(end) & ends.gt(start)
+    if in_window.sum() == 1 and ends.iloc[:-1].le(start).all():
+        return "single_interval_in_schedule"
+    if in_window.all():
+        return "multiple_intervals_in_schedule"
+    return None
+
+
+def resolve_overlaps(
+    frame: pd.DataFrame,
+    source: pd.DataFrame,
+    label: str,
+    dest: Path,
+    args: argparse.Namespace,
+    summary: Audit,
+) -> pd.DataFrame:
+    """Resolve repeated observations before matching trips or counting timepoints."""
+    keys = KEY if label == "trips" else [*KEY, "trip_stop_sequence"]
+    repeated = frame.duplicated(keys, keep=False)
+    if not repeated.any():
+        return frame
+
+    keep = ~repeated
+    conflicts = []
+    intervals = []
+    ambiguous = []
+    fields = set()
+    candidates = frame.loc[repeated].drop_duplicates()
+    collapsed = int(repeated.sum()) - len(candidates)
+    disputed = candidates.duplicated(keys, keep=False)
+    keep.loc[candidates.index[~disputed]] = True
+    for _, variants in candidates.loc[disputed].groupby(keys, sort=False, dropna=False):
+        # One row must contain every supplied value. Never splice together
+        # different observations or prefer a file based on name or scan order.
+        present = variants.notna()
+        complete = present.loc[:, present.any()].all(axis=1)
+        if complete.any() and variants.nunique().le(1).all():
+            keep.loc[complete[complete].index[0]] = True
+            collapsed += len(variants) - 1
+            continue
+        distinct = variants.nunique(dropna=False)
+        changed = distinct.index[distinct.gt(1)].tolist()
+        if label == "trips" and set(changed) == {"actual_trip_start", "actual_trip_end"}:
+            periods = variants.sort_values("actual_trip_start")
+            reason = separate_intervals(periods)
+            if reason:
+                # Keep one departure for GTFS matching and the visit join. If
+                # several periods overlap service, avoid manufacturing a duration.
+                idx = periods.index[-1]
+                keep.loc[idx] = True
+                intervals.append(periods.assign(resolution=reason))
+                summary.intervals[reason] += 1
+                if reason == "multiple_intervals_in_schedule":
+                    ambiguous.append(idx)
+                continue
+        fields.update(changed)
+        conflicts.append(variants.assign(differing_fields=", ".join(changed)))
+
+    if collapsed:
+        logger.info("Removed %d equivalent or less complete %s records.", collapsed, label)
+    if intervals:
+        audit = pd.concat(intervals).rename(columns={"trip_id_scheduled": "clever_trip_id"})
+        audit.insert(0, "source_file", source.loc[audit.index, "_source_file"])
+        append_csv(audit, dest / "runtime_intervals.csv")
+        logger.warning(
+            "Retained %d trips with separate actual intervals. Kept the only period "
+            "overlapping scheduled service for %d and left ambiguous raw times blank for %d. %s",
+            len(intervals),
+            len(intervals) - len(ambiguous),
+            len(ambiguous),
+            "See runtime_intervals.csv." if args.diagnostics else "Enable diagnostics for details.",
         )
-    logger.info("Removed %d equivalent %s records", len(df) - len(d), label)
-    return d.copy()
+    if conflicts:
+        rows = pd.concat(conflicts)
+        rows.insert(0, "source_file", source.loc[rows.index, "_source_file"])
+        if label == "trips":
+            # At this stage the column still holds the original CLEVER token.
+            rows = rows.rename(columns={"trip_id_scheduled": "clever_trip_id"})
+        else:
+            rows.insert(1, "clever_trip_id", split_trip_token(source.loc[rows.index, "Trip"]))
+        path = dest / f"{label}_conflicts.csv"
+        append_csv(rows, path)
+        detail = (
+            f"{label}: {len(rows)} conflicting rows for {len(conflicts)} keys. "
+            f"Differing fields: {', '.join(sorted(fields))}."
+        )
+        if args.diagnostics:
+            detail += f" See {path.name}."
+        if args.conflict_policy == "error":
+            raise ValueError(detail + " Use --conflict-policy quarantine to exclude disputed keys.")
+        logger.warning("Quarantined %s", detail)
+        summary.quarantined[label] += len(conflicts)
+    result = frame.loc[keep].copy()
+    if ambiguous:
+        result.loc[ambiguous, ["actual_trip_start", "actual_trip_end"]] = pd.NA
+    return result
 
 
 def apply_planning_times(trips: pd.DataFrame, visits: pd.DataFrame) -> pd.DataFrame:
@@ -2191,21 +2303,19 @@ def convert_batch(
     links: dict | None = {} if args.trips_performed and args.gtfs and args.stop_visits else None
     if args.trips_performed:
         if "runtime" in raw:
-            tr = convert_to_tides(raw["runtime"]).drop_duplicates().reset_index(drop=True)
+            tr = convert_to_tides(raw["runtime"])
+            tr = resolve_overlaps(tr, raw["runtime"], "trips", dest, args, summary)
         if args.gtfs:
             tr = reconcile(tr, schedules, dest, summary, links)
             tr["trip_id_scheduled"] = tr.trip_id_scheduled.replace("", pd.NA)
         else:
             # CLEVER TripID contributes to the performed key but is not a verified GTFS ID.
             tr["trip_id_scheduled"] = pd.Series(pd.NA, index=tr.index, dtype="string")
-        if not tr.empty:
-            tr = unique(tr, KEY, dest, "trips")
 
     if "visits" in raw:
         source = raw["visits"]
         planning = args.planning_times and args.trips_performed
         sv = visit_convert_to_tides(source, include_sources=planning)
-        visit_columns = list(sv.columns)
         sv["route_id"] = source.loc[sv.index, "Route"]
         tokens = split_trip_token(source.loc[sv.index, "Trip"])
         invalid = (
@@ -2216,26 +2326,27 @@ def convert_batch(
         if invalid.any():
             logger.warning("Excluded %d visits with missing keys.", invalid.sum())
             sv = sv.loc[~invalid].copy()
+        sv = resolve_overlaps(sv, source, "visits", dest, args, summary)
         actual = sv.actual_arrival_time.notna() | sv.actual_departure_time.notna()
         summary.actual_visit_dates.update(sv.loc[actual, "service_date"].unique())
         if args.gtfs and actual.any():
             summary.count_visits(sv.loc[actual], tokens, links)
         if args.trips_performed:
-            checked = sv.merge(
-                tr[MATCH], on=MATCH, how="left", validate="many_to_one", indicator=True
-            )
-            bad = checked["_merge"].ne("both")
-            if bad.any():
-                logger.warning("Excluded %d visits without matching runtime records.", bad.sum())
-                append_csv(checked.loc[bad], dest / "unmatched_visits.csv")
-            sv = checked.loc[~bad, [*visit_columns, "route_id"]].copy()
+            matched = pd.MultiIndex.from_frame(sv[MATCH]).isin(pd.MultiIndex.from_frame(tr[MATCH]))
+            if not matched.all():
+                rejected = sv.loc[~matched].copy()
+                logger.warning(
+                    "Excluded %d visits without matching runtime records.", len(rejected)
+                )
+                rejected.insert(0, "source_file", source.loc[rejected.index, "_source_file"])
+                append_csv(rejected, dest / "unmatched_visits.csv")
+                sv = sv.loc[matched].copy()
             patterns = sv[KEY + ["pattern_id"]].drop_duplicates()
             patterns = patterns.loc[~patterns.duplicated(KEY, keep=False)]
             tr = tr.drop(columns="pattern_id").merge(
                 patterns, on=KEY, how="left", validate="one_to_one"
             )[TIDES_COLS]
         if not sv.empty:
-            sv = unique(sv, KEY + ["trip_stop_sequence"], dest, "visits")
             tables["stop_visits"] = sv
             summary.visit_routes.update(sv.route_id)
     if not args.trips_performed and args.gtfs:
@@ -2402,6 +2513,14 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
     detail += ". Duplicate source rows removed " + ", ".join(
         f"{kind} {count:,}" for kind, count in sorted(reports.duplicates.items())
     )
+    if summary.intervals:
+        detail += ". Trips with separate intervals " + ", ".join(
+            f"{reason} {n:,}" for reason, n in sorted(summary.intervals.items())
+        )
+    if summary.quarantined:
+        detail += ". Quarantined conflicting keys " + ", ".join(
+            f"{label} {n:,}" for label, n in sorted(summary.quarantined.items())
+        )
     if summary.flags:
         detail += ". GTFS route-days " + ", ".join(
             f"{flag} {n:,}" for flag, n in sorted(summary.flags.items())
@@ -2739,6 +2858,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--routes", nargs="+", default=ROUTES, help="Limit to these route IDs")
     parser.add_argument("--start", default=START_DATE, help="First service date, YYYY-MM-DD")
     parser.add_argument("--end", default=END_DATE, help="Last service date, YYYY-MM-DD")
+    parser.add_argument(
+        "--conflict-policy",
+        choices=("error", "quarantine"),
+        default=CONFLICT_POLICY,
+        help="Stop on disputed records or save all versions separately and continue",
+    )
     grouping = parser.add_mutually_exclusive_group()
     grouping.add_argument(
         "--output-grouping",
@@ -2816,6 +2941,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("Select at least one TIDES table and one format.")
         if args.output_grouping not in ("month", "single", "route"):
             raise ValueError("Set OUTPUT_GROUPING to month, single or route.")
+        if args.conflict_policy not in ("error", "quarantine"):
+            raise ValueError("Set CONFLICT_POLICY to error or quarantine.")
+        if args.conflict_policy == "quarantine" and not args.diagnostics:
+            raise ValueError("Quarantine requires diagnostics to save all disputed versions.")
         if not 0 <= args.min_coverage <= 100:
             raise ValueError("Set --min-coverage between 0 and 100 percent.")
         args.service_groups = {}
