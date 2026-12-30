@@ -38,7 +38,11 @@ CANONICAL_PATH: str = "utils"  # e.g. "helpers.py" or "lib/helpers"
 SEARCH_ROOT: str = "."  # repo root to audit
 LOG_DIR: str = "./logs"  # where audit logs are written
 PY_EXTENSIONS: tuple[str, ...] = (".py",)  # recognised source suffixes
-IGNORE_PRIVATE: bool = True  # skip functions whose names start with "_"
+# By default the audit skips private helpers (names starting with "_") in both
+# the canonical files and the scripts. Copies of these helpers can drift undetected.
+# Set IGNORE_PRIVATE to False to check them. Review matches with AUTO_FIX off
+# first because unrelated private helpers can share a name.
+IGNORE_PRIVATE: bool = True
 
 # If True, mismatching definitions are *overwritten* with the canonical version.
 # A per‑file backup with suffix ".bak" is created on the first edit.
