@@ -346,6 +346,82 @@ feed directory paths relative to the CSV. Use the feed versions that produced
 the scheduled trip IDs. A replacement feed with different identifiers can
 create false gaps. A missing record alone cannot establish cancellation.
 
+### Investigate a timepoint by route pattern
+
+The runner's `otp` job writes the tables under `otp/otp/monthly/patterns/`.
+Start with `pattern_index.csv`. Find the route, direction and pattern, then
+use its `file_stem` to open the matching stop-order tables. A short turn can
+have different running times from the full trip even where the two serve the
+same stop. On a loop, compare the same occurrence of the stop.
+
+To draw charts for the sample data, run this command from the repository root.
+
+```shell
+python scripts/operations_tools/otp_runtime.py --gtfs sample_data/gtfs/current/dc_2026.zip --stop-visits sample_data/tides/stop_visits.csv --trips-performed sample_data/tides/trips_performed.csv --output-dir reports --measures otp --levels route_stop --time-cuts month --monthly-reports --timepoint-charts --charts
+```
+
+Standalone results are in `reports/otp/monthly/patterns/`. The runner skips
+charts. For a targeted investigation add `--rdt "DC_R10,0,70"` to the command.
+Use the **scheduled stop sequence** printed in `timepoints.csv`. A stop ID can
+occur twice and the sequence numbers can have gaps.
+
+| Historical report | Current output and use |
+| --- | --- |
+| `variation_index.csv` | `pattern_index.csv` lists route, direction, TIDES pattern ID, first and last candidate month, row count, evaluated visits, trip counts and coverage. File stems apply to this run only. |
+| `*_processed.csv` | `monthly.csv` has one row per pattern, service month, scheduled sequence and stop ID. Compare early, on-time and late counts and percentages with candidate and evaluated counts. |
+| `*_cnt.csv` and `*_pct.csv` | `pattern_NNNN_cnt.csv` and `pattern_NNNN_pct.csv` show evaluated visits and percent on time by month. Columns are in numeric sequence order and include stop IDs. Zero means a measured count or share of zero. A blank means no corresponding row or no denominator. |
+| `*_timepoints.csv` | `timepoints.csv` combines lookups for all selected patterns, including stop names when supplied and chart filenames when selected. |
+| `*_summary.csv` | `summary.csv` shows pooled `pct_on_time` alongside the historical `avg_*` fields. Pooled OTP gives each scored visit equal weight. The historical mean gives each month with scores equal weight. |
+| `*_otp_line.png` | `pattern_NNNN_otp_line.png` shows mean monthly shares along the pattern. Add `--timepoint-charts` for one monthly OTP and sample chart per selected stop occurrence. Missing months break the line. |
+
+**Read the denominators first.** The index separates three questions.
+
+- How many scheduled visits present in TIDES could be scored? `visit_coverage_pct`
+  divides evaluated visits by candidate visits in the selected stop rows.
+- How many trips are represented? `observed_trips` counts eligible, non-canceled
+  TIDES trip records, including those without a stop visit. `scored_trips` counts
+  the trips with at least one evaluated visit. These counts cover the entire
+  pattern, even with stop filters. Patterns without candidate rows have no file
+  stem in an unfiltered index.
+- How much of the schedule is represented? `trip_coverage_pct` divides
+  `matched_trips` by `scheduled_trips` across the included dates. A dated
+  scheduled departure counts once even if two vehicles covered it. Cancellations
+  remain in the scheduled denominator. The default warning threshold is 90%
+  (`--monthly-coverage-warn-pct`). In the sample, 40 of 40 candidate visits
+  on `DC_R10_shp_0` scored, but just 20 of 1,346 scheduled trips matched.
+
+GTFS has no standard pattern ID. The report links eligible trips using service
+date, route and `trip_id_scheduled`. Within the governing feed it assigns
+unobserved service to a unique pattern for that scheduled trip ID, then checks
+for a unique match on GTFS route, direction and the entire ordered stop list.
+Two variants can share the same stops. Check assignments against the agency's
+pattern definitions. The report leaves coverage blank when GTFS links are
+unavailable or the route still has unassigned scheduled trips.
+`unassigned_route_trips` repeats a route total on each pattern row. Use
+`tides_qaqc` to check whole routes absent from TIDES.
+
+The trip's `pattern_id` takes precedence. A unique label from its visits fills
+a blank. Review warnings about `(blank)` patterns before comparing short
+turns. A visit with a missing or invalid `scheduled_stop_sequence` stays in the
+standard OTP reports and is omitted from ordered detail. Check for changes to
+a pattern's stops between signups and split the date range if necessary.
+
+#### Move saved timepoint commands
+
+Use the original paired TIDES tables or convert the underlying events.
+Replace `--input` and `--outdir` with `--stop-visits`, `--trips-performed`
+and `--output-dir`. Set `--measures otp --monthly-reports --levels route_stop`.
+Use `--routes-include` with exact route IDs in place of `--routes`. Translate
+month bounds to inclusive `--start-date` and `--end-date` service dates.
+Use `--no-charts` to skip plots. The lookup is included automatically.
+
+`--timepoints 1 70` selects sequence numbers across patterns. With `--rdt`,
+quote semicolon-separated route, direction and sequence triples. Use exact
+IDs, including leading zeros. The filters intersect. `--top-patterns 3` (also `--top-variations 3`)
+keeps the three patterns with the most evaluated visits per route and direction
+after selection. These three options affect only the pattern reports. The
+reference OTP calculation, route totals and runtime reports stay unchanged.
+
 ### Update saved operations commands and notebooks
 
 The runner job is still `otp`. Existing runner settings, flags and standard
@@ -354,6 +430,7 @@ scheduled jobs and notebook imports.
 
 | Previous script | Current script |
 | --- | --- |
+| `scripts/operations_tools/otp_by_timepoint_from_avl.py` | [Pattern reports](#investigate-a-timepoint-by-route-pattern) in `scripts/operations_tools/otp_runtime.py` |
 | `scripts/operations_tools/otp_runtime_from_tides.py` | `scripts/operations_tools/otp_runtime.py` |
 | `scripts/conversion_tools/trip_runtime_diagnostics_from_avl.py` | `scripts/operations_tools/trip_runtime_diagnostics.py` |
 
@@ -409,9 +486,10 @@ measure different events.
 ### Reproduce a historical timepoint report
 
 Keep the original export, settings, service dates and script revision together.
-For a vendor summary CSV, run the original revision in a separate checkout
-with the original filters and a fresh output folder. For example, revision
-`f81d42b` supports the following command.
+The timepoint script has been retired. For a vendor summary CSV, use its
+original revision, filters and a fresh output folder. For example, create a
+separate checkout with `git worktree add --detach ../historical-otp 6c7e877`.
+From that checkout, with the historical input file available, run
 
 ```shell
 python scripts/operations_tools/otp_by_timepoint_from_avl.py --input historical.csv --outdir historical-reports --start-month 2025-01 --end-month 2025-03
@@ -427,11 +505,16 @@ individual visits or support rescoring with another window or terminal policy.
 For comparisons using TIDES events, use the same service dates, trips, routes,
 timepoints and terminal policy. Match the window with `--early-min` and
 `--late-min` in `otp_runtime.py` and `OTP_EARLY_MIN` and `OTP_LATE_MIN` in
-the timepoint script. Use 6 for the late limit only when the original run
+the historical script. Use 6 for the late limit only when the original run
 allowed six minutes. Check early, on-time, late and evaluated counts before
 comparing percentages. Keep repeated stops in scheduled sequence and compare
 short turns separately. Use the same joined visits after removing duplicates,
 canceled trips and non-revenue trips.
+
+The regression fixture `tests/fixtures/tides/timepoint_otp_reference.csv`
+captures the joined sample's processed output from `6c7e877` with the default
+window and both terminals included. It uses the new column names. Across 38
+monthly rows there are 184 evaluated visits, one early, 154 on time and 29 late.
 
 ### Verify whole-trip runtimes
 

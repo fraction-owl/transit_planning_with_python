@@ -671,6 +671,10 @@ def test_sample_tides_jobs(tmp_path: Path) -> None:
         scores = list(csv.DictReader(f))
     assert {r["level"] for r in scores} == {"system", "route"}
     assert {r["result"] for r in scores} <= {"MET", "BELOW", "NO DATA"}
+    patterns = next(tmp_path.glob("run_*/otp/otp/monthly/patterns"))
+    assert (patterns / "pattern_index.csv").exists()
+    assert (patterns / "monthly.csv").exists()
+    assert not list(patterns.glob("*.png"))
     assert any((next(tmp_path.glob("run_*")) / "ridership").rglob("*.csv"))
 
 

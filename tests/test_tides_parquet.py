@@ -9,7 +9,6 @@ import pandas as pd
 import pytest
 
 import run_planning_tools as runner
-from scripts.operations_tools import otp_by_timepoint_from_avl as points
 from scripts.operations_tools import otp_runtime as otp
 from scripts.operations_tools import runtime_by_route as runtime
 from scripts.operations_tools import tides_qaqc as qa
@@ -146,44 +145,70 @@ def test_preflight(tmp_path: Path) -> None:
         list(runner._inspect_rows(p, "missing", ""))
 
 
-def test_joined_timepoint_output(tmp_path: Path) -> None:
-    """Keep processed output as CSV even when the joined input is Parquet."""
-    tables = pair(
+def test_pattern_output(tmp_path: Path) -> None:
+    """CSV and Parquet TIDES pairs should produce identical ordered monthly CSVs."""
+    trips = pair(
         tmp_path,
-        "joined",
+        "trips_performed",
+        [
+            ["service_date", "trip_id_performed", "route_id", "direction_id", "pattern_id"],
+            ["2026-03-02", "001", "007", "0", ""],
+        ],
+    )
+    visits = pair(
+        tmp_path,
+        "stop_visits",
         [
             [
                 "service_date",
-                "route_id",
-                "direction_id",
+                "trip_id_performed",
                 "pattern_id",
                 "scheduled_stop_sequence",
                 "stop_id",
                 "timepoint",
-                "schedule_relationship",
                 "schedule_departure_time",
                 "actual_departure_time",
             ],
             [
                 "2026-03-02",
-                "007",
-                "0",
+                "001",
                 "X",
                 "1",
                 "04",
                 "True",
-                "Scheduled",
                 "2026-03-02T08:00:00",
                 "2026-03-02T08:00:00",
             ],
         ],
     )
     outputs = []
-    for table in tables:
-        dest = tmp_path / ("out" + table.suffix)
-        assert points.main(["-i", str(table), "-d", str(dest), "--no-line-plots"]) == 0
-        outputs.append((dest / "joined_processed.csv").read_bytes())
+    for trip, visit in zip(trips, visits):
+        dest = tmp_path / ("out" + trip.suffix)
+        assert (
+            otp.main(
+                [
+                    "--trips-performed",
+                    str(trip),
+                    "--stop-visits",
+                    str(visit),
+                    "--output-dir",
+                    str(dest),
+                    "--measures",
+                    "otp",
+                    "--levels",
+                    "route_stop",
+                    "--monthly-reports",
+                    "--no-charts",
+                    "--no-stop-flags",
+                    "--rdt",
+                    "007,0,1",
+                ]
+            )
+            == 0
+        )
+        outputs.append((dest / "otp/monthly/patterns/monthly.csv").read_bytes())
     assert outputs[0] == outputs[1]
+    assert b"007,0,X,2026-03,1,04," in outputs[0]
 
 
 def test_corrupt_file(tmp_path: Path) -> None:

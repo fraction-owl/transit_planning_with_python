@@ -36,8 +36,8 @@ Outputs
 - ``date_classification.csv``, ``trip_coverage.csv`` (with GTFS), ``charts/`` and a
   run log with the CONFIGURATION block.
 - Optional ``otp/monthly/``: pooled monthly counts, month-column OTP tables, corridor
-  summaries, line charts and scored-trip coverage. Enable ``EXPORT_MONTHLY_REPORTS``
-  or ``--monthly-reports``; uses the same scored visits and date/route filters.
+  summaries and coverage. Use ``--monthly-reports`` with route_stop for ordered pattern
+  tables. Add ``--timepoint-charts`` for monthly trends at individual stops.
 
 Limitations
 -----------
@@ -45,8 +45,8 @@ Limitations
   crosses a daylight-saving change is off by an hour.
 - Canceled and non-revenue trips are dropped. OTP scores Scheduled visits only, and
   running times leave out Skipped visits.
-- Monthly coverage measures scored trips among those listed in TIDES, not the full
-  schedule. Use the GTFS coverage outputs to check trips absent from TIDES entirely.
+- Monthly scored-trip coverage uses eligible TIDES trips. The pattern index also
+  compares them with scheduled service when GTFS matches are available.
 
 Typical usage
 -------------
@@ -331,6 +331,11 @@ MAX_TRIPS_PER_CHART: int = 120
 # of EXPORT_TIME_CUTS. Requires the otp measure. EXPORT_CHARTS also controls these
 # line charts (one per monthly group, including corridors).
 EXPORT_MONTHLY_REPORTS: bool = False
+# Optional filters for otp/monthly/patterns only (requires route_stop).
+TIMEPOINT_FILTER: Sequence[int] = ()  # scheduled stop sequences
+RDT_FILTER: Sequence[Tuple[str, str, int]] = ()  # e.g. (("007", "0", 3),)
+TOP_VARIATIONS_PER_ROUTE_DIR: Optional[int] = None
+TIMEPOINT_CHARTS: bool = False  # One monthly trend per pattern and stop occurrence
 # Named groups of route_ids, e.g. {"Richmond Highway": ("151", "159", "161") }.
 # A route may belong to several corridors; each is reported separately. These
 # groups do not change system totals. Empty = no corridor reports.
@@ -644,6 +649,10 @@ class RunSettings(NamedTuple):
     stop_visits_pattern: str = STOP_VISITS_PATTERN
     trips_performed_pattern: str = TRIPS_PERFORMED_PATTERN
     require_complete_trips: bool = REQUIRE_COMPLETE_TRIPS
+    timepoints: Sequence[int] = TIMEPOINT_FILTER
+    rdt: Sequence[Tuple[str, str, int]] = RDT_FILTER
+    top_variations: Optional[int] = TOP_VARIATIONS_PER_ROUTE_DIR
+    timepoint_charts: bool = TIMEPOINT_CHARTS
 
 
 class RunResult(NamedTuple):
@@ -1906,6 +1915,8 @@ def join_trips(
         )
 
     attr_cols = [c for c in TRIP_ATTRIBUTE_COLUMNS if c in trips.columns]
+    if "pattern_id" in visits and "pattern_id" in attr_cols:
+        visits = visits.rename(columns={"pattern_id": "_visit_pattern_id"})
     joined = visits.drop(columns=attr_cols, errors="ignore").merge(
         trips.loc[revenue, [*keys, *attr_cols]], on=keys, how="inner"
     )
@@ -3369,9 +3380,10 @@ def monthly_stop_reports(
     rows["arrival_dev"] = (
         rows["actual_arrival_time_ts"] - rows["schedule_arrival_time_ts"]
     ) / pd.Timedelta(minutes=1)
-    rows = rows.merge(
-        trips[[*TRIP_KEY, "_start_min"]], on=TRIP_KEY, how="left", validate="many_to_one"
-    )
+    attrs = ["_start_min"]
+    if "_report_pattern" in trips:
+        attrs.append("_report_pattern")
+    rows = rows.merge(trips[[*TRIP_KEY, *attrs]], on=TRIP_KEY, how="left", validate="many_to_one")
     rows["scheduled_start"] = rows["_start_min"].map(lambda x: minutes_to_hhmm(x, BLANK_LABEL))
 
     def summarize(group: List[str]) -> pd.DataFrame:
@@ -3395,10 +3407,408 @@ def monthly_stop_reports(
         summary["otp_pct"] = 100 * summary["on_time"] / summary["evaluated"].replace(0, np.nan)
         return summary
 
-    return {
+    reports = {
         "direction_stop": summarize(keys),
         "direction_stop_start": summarize([*keys, "scheduled_start"]),
     }
+    if "scheduled_stop_sequence" not in rows:
+        logging.warning("Skipping pattern reports. Supply scheduled_stop_sequence in stop_visits.")
+        return reports
+
+    # Some converters supply the pattern only on stop_visits. Keep the trip
+    # attribute used by stop flags separate from this reporting fallback.
+    pattern = _first_present(rows, ("_report_pattern", "pattern_id", "_visit_pattern_id"))
+    unknown = pattern.isna() | pattern.eq(BLANK_LABEL)
+    if unknown.any():
+        logging.warning(
+            "%d candidate(s) have no pattern_id. Their variants may be pooled under %s.",
+            int(unknown.sum()),
+            BLANK_LABEL,
+        )
+    rows["pattern_id"] = pattern.fillna(BLANK_LABEL)
+    seq = pd.to_numeric(rows["scheduled_stop_sequence"], errors="coerce")
+    valid = (seq.ge(0) & seq.mod(1).eq(0) & seq.lt(2**63)).fillna(False)
+    if not valid.all():
+        logging.warning(
+            "Omitting %d candidate(s) with missing or invalid scheduled_stop_sequence "
+            "from pattern reports only.",
+            int((~valid).sum()),
+        )
+    rows = rows.loc[valid].copy()
+    if not rows.empty:
+        rows["scheduled_stop_sequence"] = seq.loc[valid].astype(int)
+        ordered = summarize([*PATTERN_KEYS, "month", *POSITION_KEYS]).drop(columns="otp_pct")
+        for name in ("early", "on_time", "late"):
+            ordered[f"pct_{name}"] = (
+                100 * ordered[name] / ordered["evaluated"].replace(0, np.nan)
+            ).round(2)
+        if "stop_name" in rows:
+            names = rows.groupby([*PATTERN_KEYS, *POSITION_KEYS])["stop_name"].first()
+            ordered = ordered.join(names, on=[*PATTERN_KEYS, *POSITION_KEYS])
+        reports["pattern_stop"] = ordered
+    return reports
+
+
+PATTERN_KEYS = ["route_id", "direction_id", "pattern_id"]
+POSITION_KEYS = ["scheduled_stop_sequence", "stop_id"]
+
+
+def reporting_patterns(trips: pd.DataFrame, visits: pd.DataFrame) -> pd.DataFrame:
+    """Resolve one label per dated revenue trip, including trips without visits.
+
+    Use the trip attribute first. Some converters supply patterns only on visits.
+    A conflicting set of visit labels cannot identify a single pattern.
+    """
+    labels = _first_present(visits, ("pattern_id", "_visit_pattern_id"))
+    lookup = visits[TRIP_KEY].assign(_pattern=labels).dropna(subset=["_pattern"]).drop_duplicates()
+    conflict = lookup.duplicated(TRIP_KEY, keep=False)
+    if conflict.any():
+        logging.warning(
+            "Conflicting visit pattern IDs on %d trips. Check stop_visits.",
+            len(lookup.loc[conflict, TRIP_KEY].drop_duplicates()),
+        )
+    result = trips.merge(lookup.loc[~conflict], on=TRIP_KEY, how="left", validate="1:1")
+    result["pattern_id"] = _first_present(result, ("pattern_id", "_pattern")).fillna(BLANK_LABEL)
+    if "direction_id" not in result:
+        result["direction_id"] = BLANK_LABEL
+    return result.drop(columns="_pattern")
+
+
+def scheduled_stop_orders(path: str) -> Dict[str, Tuple[str, ...]]:
+    """Read ordered GTFS stops, preserving repeated IDs and excluding ambiguous sequences."""
+    try:
+        with open_gtfs_file(path, "stop_times.txt") as handle:
+            rows = pd.read_csv(
+                handle,
+                dtype=str,
+                keep_default_na=False,
+                usecols=["trip_id", "stop_sequence", "stop_id"],
+            )
+    except (OSError, ValueError) as exc:
+        logging.warning(
+            "Cannot match additional trip patterns in %s. Check stop_times.txt. %s", path, exc
+        )
+        return {}
+    rows["stop_sequence"] = pd.to_numeric(rows["stop_sequence"], errors="coerce")
+    invalid = (
+        rows["stop_sequence"].isna()
+        | rows["stop_sequence"].lt(0)
+        | rows["stop_sequence"].mod(1).ne(0)
+        | rows["stop_id"].eq("")
+        | rows.duplicated(["trip_id", "stop_sequence"], keep=False)
+    )
+    rows = rows.loc[~rows.trip_id.isin(rows.loc[invalid, "trip_id"])]
+    ordered = rows.sort_values("stop_sequence").groupby("trip_id", sort=False)["stop_id"]
+    return {str(trip): tuple(stops) for trip, stops in ordered}
+
+
+def pattern_trip_coverage(
+    trips: pd.DataFrame,
+    scored: pd.DataFrame,
+    schedule: pd.DataFrame,
+    feeds: Sequence[GtfsFeed],
+    paths: Sequence[str],
+) -> pd.DataFrame:
+    """Count eligible TIDES trips and matched GTFS slots independently of visit filters.
+
+    GTFS has no standard pattern_id. Learn the TIDES direction and pattern from
+    dated trip links within each feed. For trips without links use only a unique
+    match on GTFS route, direction and complete stop order. Withhold the rate
+    when missing trips cannot be assigned to a pattern.
+    """
+    scored_keys = pd.MultiIndex.from_frame(scored[TRIP_KEY])
+    trips = trips.assign(_scored=pd.MultiIndex.from_frame(trips[TRIP_KEY]).isin(scored_keys))
+    result = trips.groupby(PATTERN_KEYS, as_index=False).agg(
+        observed_trips=("trip_id_performed", "size"), scored_trips=("_scored", "sum")
+    )
+    if schedule.empty or "trip_id_scheduled" not in trips:
+        if not schedule.empty:
+            logging.warning("Pattern trip coverage requires trip_id_scheduled in trips_performed.")
+        return result.assign(
+            scheduled_trips=np.nan,
+            matched_trips=np.nan,
+            unassigned_route_trips=np.nan,
+            trip_coverage_pct=np.nan,
+        )
+
+    slots = schedule[["service_date", "route_id", "direction_id", "trip_id"]].rename(
+        columns={"direction_id": "_gtfs_direction", "trip_id": "trip_id_scheduled"}
+    )
+    # Feed names and trip IDs can recur across signups. Match the governing feed
+    # using the same last-active-feed rule as schedule_coverage.
+    feed_dates = {day: i for i, feed in enumerate(feeds) for day in feed.services_by_date}
+    slots["_feed"] = slots.service_date.dt.date.map(feed_dates)
+    dated = ["service_date", "route_id", "trip_id_scheduled"]
+    names = ["direction_id", "pattern_id"]
+    eligible = trips.pattern_id.ne(BLANK_LABEL)
+    if "schedule_relationship" in trips:
+        eligible &= _casefolded(trips.schedule_relationship, "scheduled").eq("scheduled")
+    links = trips.loc[eligible, dated + names].copy()
+    links["trip_id_scheduled"] = links.trip_id_scheduled.astype("string").str.strip()
+    links = links.dropna(subset=["trip_id_scheduled"]).drop_duplicates()
+    # Multiple vehicles can cover one departure. Count that departure at most once.
+    conflict = links.duplicated(dated, keep=False)
+    slots = slots.merge(links.loc[~conflict], on=dated, how="left", validate="1:1")
+    slots["_matched"] = slots.pattern_id.notna()
+    ambiguous = pd.MultiIndex.from_frame(slots[dated]).isin(
+        pd.MultiIndex.from_frame(links.loc[conflict, dated])
+    )
+
+    def fill_unique(keys: List[str]) -> None:
+        known = slots.loc[slots._matched, keys + names].dropna().drop_duplicates()
+        known = known.loc[~known.duplicated(keys, keep=False)]
+        inferred = slots[keys].merge(known, on=keys, how="left", validate="m:1")
+        missing = slots.pattern_id.isna() & ~ambiguous
+        slots.loc[missing, names] = inferred.loc[missing, names]
+
+    within_feed = ["_feed", "route_id", "_gtfs_direction"]
+    fill_unique([*within_feed, "trip_id_scheduled"])
+    if slots.pattern_id.isna().any():
+        # Assign small integer codes to full stop orders before joining to dated service.
+        slots["_order"] = np.nan
+        for i, path in enumerate(paths):
+            mask = slots._feed.eq(i)
+            if not slots.loc[mask, "pattern_id"].isna().any():
+                continue
+            orders = scheduled_stop_orders(path)
+            codes = {order: n for n, order in enumerate(set(orders.values()))}
+            by_trip = {trip: codes[order] for trip, order in orders.items()}
+            slots.loc[mask, "_order"] = slots.loc[mask, "trip_id_scheduled"].map(by_trip)
+        fill_unique([*within_feed, "_order"])
+
+    unassigned = slots.loc[slots.pattern_id.isna()].groupby("route_id").size()
+    if not unassigned.empty:
+        logging.warning(
+            "%d scheduled trips lack a unique pattern. Coverage is blank for affected routes. "
+            "Check trip IDs, pattern IDs and GTFS stop order.",
+            unassigned.sum(),
+        )
+    totals = slots.groupby(PATTERN_KEYS).agg(
+        scheduled_trips=("trip_id_scheduled", "size"), matched_trips=("_matched", "sum")
+    )
+    result = result.join(totals, on=PATTERN_KEYS)
+    result["unassigned_route_trips"] = result.route_id.map(unassigned).fillna(0).astype(int)
+    complete = result.unassigned_route_trips.eq(0) & result.scheduled_trips.gt(0)
+    result["trip_coverage_pct"] = (
+        100 * result.matched_trips / result.scheduled_trips.where(complete)
+    )
+    return result
+
+
+def select_patterns(
+    table: pd.DataFrame, settings: RunSettings
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Filter ordered detail only and rank patterns by evaluated visits per direction."""
+    if settings.timepoints:
+        table = table.loc[table["scheduled_stop_sequence"].isin(settings.timepoints)]
+    if settings.rdt:
+        keys = pd.MultiIndex.from_frame(
+            table[["route_id", "direction_id", "scheduled_stop_sequence"]]
+        )
+        table = table.loc[keys.isin(settings.rdt)]
+    index = (
+        table.groupby(PATTERN_KEYS, as_index=False)
+        .agg(
+            evaluated=("evaluated", "sum"),
+            candidates=("candidates", "sum"),
+            rows=("month", "size"),
+            first_month=("month", "min"),
+            last_month=("month", "max"),
+        )
+        .sort_values(
+            ["route_id", "direction_id", "evaluated", "pattern_id"],
+            ascending=[True, True, False, True],
+        )
+    )
+    index["visit_coverage_pct"] = (100 * index.evaluated / index.candidates).round(2)
+    if settings.top_variations is not None:
+        index = index.groupby(["route_id", "direction_id"]).head(settings.top_variations)
+        table = table.merge(index[PATTERN_KEYS], on=PATTERN_KEYS, validate="many_to_one")
+    return table, index
+
+
+def draw_timepoint_trend(
+    rows: pd.DataFrame,
+    months: Sequence[str],
+    title: str,
+    path: Path,
+    settings: RunSettings,
+    coverage_note: str,
+) -> None:
+    """Plot one stop occurrence, with gaps for missing months and separate sample counts."""
+    data = rows.set_index("month").reindex(list(months))
+    x = np.arange(len(months))
+    fig, (otp, counts) = plt.subplots(
+        2, 1, sharex=True, figsize=(9, 5.4), gridspec_kw={"height_ratios": [2, 1]}
+    )
+    try:
+        fig.suptitle(title, color=_INK_COLOR, weight="bold", fontsize=12)
+        otp.plot(x, data.pct_on_time, marker="o", color="#155b9a", label="On time")
+        otp.axhline(
+            settings.otp_standard,
+            color="#b35416",
+            linestyle="--",
+            label=f"Target {settings.otp_standard:g}%",
+        )
+        otp.set_ylim(-4, 105)
+        if not data.evaluated.gt(0).any():
+            otp.text(0.5, 0.5, "No scored visits", ha="center", transform=otp.transAxes)
+        _style_axes(otp, "Monthly on-time performance", "On time (%)")
+        counts.bar(x - 0.18, data.candidates, 0.36, color="#a6bed3", label="Candidate visits")
+        counts.bar(x + 0.18, data.evaluated, 0.36, color="#077870", label="Scored visits")
+        _style_axes(counts, "TIDES timepoint observations", "Visits")
+        for axis in (otp, counts):
+            axis.legend(loc="lower right", bbox_to_anchor=(1, 1), ncol=2, frameon=False, fontsize=8)
+        step = max(1, (len(months) + 15) // 16)
+        counts.set_xticks(x[::step], list(months)[::step], rotation=40, ha="right", fontsize=8)
+        counts.set_xlim(-0.5, len(x) - 0.5)
+        fig.text(0.08, 0.025, coverage_note, color=_INK_COLOR, fontsize=9)
+        fig.tight_layout(rect=(0, 0.055, 1, 1))
+        fig.savefig(path, dpi=150)
+    finally:
+        plt.close(fig)
+
+
+def write_pattern_reports(
+    table: Optional[pd.DataFrame],
+    coverage: pd.DataFrame,
+    months: Sequence[str],
+    settings: RunSettings,
+    folder: Path,
+    files: List[Path],
+) -> int:
+    """Write the ordered tables, lookup, equal-month averages and optional profile plots."""
+    for path in folder.glob("*"):
+        if not path.is_file():
+            continue
+        if re.fullmatch(
+            r"(monthly|pattern_index|summary|timepoints|pattern_\d+_(pct|cnt))(\.csv|_runlog\.txt)"
+            r"|pattern_\d+_(otp_line|stop_\d+)(\.png|_runlog\.txt)",
+            path.name,
+        ):
+            path.unlink()
+    if table is None:
+        return 0
+    table, index = select_patterns(table, settings)
+    if table.empty:
+        logging.warning("No pattern stops match the timepoint filters.")
+        return 0
+    if not coverage.empty:
+        # Keep trips with no timepoint events visible in unfiltered inventories.
+        how = "left" if settings.timepoints or settings.rdt or settings.top_variations else "outer"
+        index = index.merge(coverage, on=PATTERN_KEYS, how=how, validate="1:1")
+        for col in ("evaluated", "candidates", "rows"):
+            index[col] = index[col].fillna(0).astype(int)
+        index = index.sort_values(
+            [*PATTERN_KEYS[:2], "evaluated", "pattern_id"], ascending=[True, True, False, True]
+        )
+    else:
+        index["trip_coverage_pct"] = np.nan
+    index["trip_coverage_flag"] = np.select(
+        [
+            index.trip_coverage_pct.isna(),
+            index.trip_coverage_pct.lt(settings.monthly_coverage_warn_pct),
+        ],
+        ["UNAVAILABLE", "LOW_COVERAGE"],
+        default="OK",
+    )
+    index["trip_coverage_pct"] = index.trip_coverage_pct.round(2)
+    index["file_stem"] = [f"pattern_{n:04d}" for n in range(1, len(index) + 1)]
+    index.loc[index.rows.eq(0), "file_stem"] = ""
+    _write_csv(table, folder / "monthly.csv", files)
+    _write_csv(index, folder / "pattern_index.csv", files)
+    keys = [*PATTERN_KEYS, *POSITION_KEYS]
+    lookup = table[[*keys, *(["stop_name"] if "stop_name" in table else [])]].drop_duplicates()
+    lookup = lookup.sort_values(keys).merge(
+        index[[*PATTERN_KEYS, "file_stem"]], on=PATTERN_KEYS, how="left", validate="m:1"
+    )
+    if settings.export_charts and settings.timepoint_charts:
+        number = lookup.groupby(PATTERN_KEYS).cumcount() + 1
+        lookup["chart"] = lookup.file_stem + "_stop_" + number.map("{:04d}".format) + ".png"
+    _write_csv(lookup, folder / "timepoints.csv", files)
+    # Derive the pooled share from counts. Keep the historical equal-month
+    # percentages separate so a light month never silently changes the main OTP.
+    summary = table.groupby(keys, as_index=False).agg(
+        evaluated=("evaluated", "sum"),
+        on_time=("on_time", "sum"),
+        avg_on_time=("pct_on_time", "mean"),
+        avg_early=("pct_early", "mean"),
+        avg_late=("pct_late", "mean"),
+    )
+    summary["pct_on_time"] = 100 * summary.on_time / summary.evaluated.where(summary.evaluated > 0)
+    summary = lookup.merge(summary, on=keys, validate="1:1")
+    _write_csv(summary.round(2), folder / "summary.csv", files)
+
+    groups = table.groupby(PATTERN_KEYS)
+    profiles = summary.groupby(PATTERN_KEYS)
+    charts = 0
+    for item in index.loc[index.rows.gt(0)].itertuples(index=False):
+        key = (item.route_id, item.direction_id, item.pattern_id)
+        detail = groups.get_group(key)
+        profile = profiles.get_group(key)
+        # Include stop_id to distinguish different stops assigned the same
+        # sequence across signups, and the sequence for repeat visits to a stop.
+        labels = [f"{n} | {stop}" for n, stop in profile[POSITION_KEYS].itertuples(index=False)]
+        for value, suffix in (("pct_on_time", "pct"), ("evaluated", "cnt")):
+            wide = detail.pivot(  # noqa: PD010 - reject duplicates and keep unscored positions
+                index="month", columns=POSITION_KEYS, values=value
+            )
+            wide = wide.sort_index(axis=1).reindex(list(months))
+            wide.columns = labels
+            _write_csv(wide.reset_index(), folder / f"{item.file_stem}_{suffix}.csv", files)
+        if not settings.export_charts:
+            continue
+        title = " / ".join(map(str, key))
+        note = "Pattern trip coverage unavailable. Check GTFS matches in pattern_index.csv."
+        if pd.notna(item.trip_coverage_pct):
+            note = (
+                f"Full period for this pattern   /   {item.matched_trips:,.0f} of "
+                f"{item.scheduled_trips:,.0f} scheduled trips matched ({item.trip_coverage_pct:g}%)"
+            )
+            if item.trip_coverage_flag == "LOW_COVERAGE":
+                note += "   /   Low coverage"
+        path = folder / f"{item.file_stem}_otp_line.png"
+        fig, ax = plt.subplots(figsize=(max(10, min(22, len(labels) * 0.6)), 5))
+        try:
+            for col, name in (
+                ("avg_on_time", "On time"),
+                ("avg_early", "Early"),
+                ("avg_late", "Late"),
+            ):
+                ax.plot(labels, profile[col], marker="o", label=name)
+            ax.axhline(
+                settings.otp_standard,
+                linestyle="--",
+                color=_FLAG_COLOR,
+                label=f"Target {settings.otp_standard:g}%",
+            )
+            _style_axes(ax, title, "Mean monthly share (%)")
+            ax.set_ylim(-3, 104)
+            ax.tick_params(axis="x", labelrotation=90, labelsize=8)
+            ax.legend(loc="lower right", bbox_to_anchor=(1, 1), ncol=4, fontsize=8, frameon=False)
+            fig.text(0.08, 0.025, note, color=_INK_COLOR, fontsize=9)
+            fig.tight_layout(rect=(0, 0.055, 1, 1))
+            fig.savefig(path, dpi=150)
+        finally:
+            plt.close(fig)
+        files.append(path)
+        charts += 1
+        if settings.timepoint_charts:
+            stops = detail.groupby(POSITION_KEYS)
+            for row in profile.itertuples(index=False):
+                position = (row.scheduled_stop_sequence, row.stop_id)
+                path = folder / str(row.chart)
+                draw_timepoint_trend(
+                    stops.get_group(position),
+                    months,
+                    f"{title}   •   Sequence {position[0]}   /   Stop {position[1]}",
+                    path,
+                    settings,
+                    note,
+                )
+                files.append(path)
+                charts += 1
+    return charts
 
 
 def monthly_group_columns(level: str) -> List[str]:
@@ -5325,6 +5735,22 @@ def _resolve_run_settings(
         raise SettingsError(
             "Monthly OTP reports require the otp measure; include it in --measures."
         )
+    if settings.timepoint_charts and not settings.export_charts:
+        raise SettingsError("--timepoint-charts requires --charts.")
+    if any(seq < 0 for seq in settings.timepoints) or any(seq < 0 for _, _, seq in settings.rdt):
+        raise SettingsError("Scheduled stop sequences must be nonnegative.")
+    if (
+        settings.timepoints
+        or settings.rdt
+        or settings.top_variations is not None
+        or settings.timepoint_charts
+    ):
+        if not settings.export_monthly_reports or "route_stop" not in levels:
+            raise SettingsError(
+                "Pattern filters require --monthly-reports and --levels route_stop."
+            )
+        if settings.top_variations is not None and settings.top_variations < 1:
+            raise SettingsError("--top-variations must be a positive integer.")
     if not 0.0 <= settings.monthly_coverage_warn_pct <= 100.0:
         raise SettingsError("MONTHLY_COVERAGE_WARN_PCT must be between 0 and 100.")
     corridors = CORRIDORS if settings.corridors is None else settings.corridors
@@ -5519,6 +5945,7 @@ def run(settings: RunSettings) -> RunResult:
     monthly_tables: Dict[str, pd.DataFrame] = {}
     monthly_coverage = pd.DataFrame()
     monthly_months: List[str] = []
+    pattern_charts = 0
     corridors = CORRIDORS if settings.corridors is None else settings.corridors
     stop_flags = stop_detail = pd.DataFrame()
     otp_counts: Dict[str, int] = {}
@@ -5547,6 +5974,29 @@ def run(settings: RunSettings) -> RunResult:
                 trips_kept = trips_kept.iloc[0:0]
             trips_kept = label_blank_groups(trips_kept, GROUP_KEY_COLUMNS, warn=False)
         if settings.export_monthly_reports:
+            pattern_coverage = pd.DataFrame()
+            if (
+                "route_stop" in levels
+                and "scheduled_stop_sequence" in visits
+                and "route_id" in trips_kept
+                and "stop_id" in visits
+            ):
+                labeled = reporting_patterns(trips_kept, visits)
+                trip_frame = trip_frame.merge(
+                    labeled[[*TRIP_KEY, "pattern_id"]].rename(
+                        columns={"pattern_id": "_report_pattern"}
+                    ),
+                    on=TRIP_KEY,
+                    how="left",
+                    validate="1:1",
+                )
+                pattern_coverage = pattern_trip_coverage(
+                    labeled,
+                    scored,
+                    schedule.loc[schedule.service_date.isin(kept_dates)],
+                    feeds,
+                    settings.gtfs_paths,
+                )
             detail = (
                 monthly_stop_reports(visits, scored, trip_frame, settings.timepoints_only)
                 if "route_stop" in levels
@@ -5562,6 +6012,14 @@ def run(settings: RunSettings) -> RunResult:
             monthly_coverage = monthly_trip_coverage(trips_kept, scored)
             monthly_months = (
                 pd.period_range(min(kept_dates), max(kept_dates), freq="M").astype(str).tolist()
+            )
+            pattern_charts = write_pattern_reports(
+                detail.get("pattern_stop"),
+                pattern_coverage,
+                monthly_months,
+                settings,
+                out_dir / OTP_SUBDIR / MONTHLY_SUBDIR / "patterns",
+                files,
             )
             write_monthly_reports(
                 monthly_tables,
@@ -5691,7 +6149,7 @@ def run(settings: RunSettings) -> RunResult:
         )
 
     # --- charts ------------------------------------------------------------------
-    charts = 0
+    charts = pattern_charts
     if settings.export_charts:
         charts_dir = out_dir / CHARTS_SUBDIR
         charts += export_monthly_line_charts(
@@ -5776,6 +6234,9 @@ def run(settings: RunSettings) -> RunResult:
     )
     summary_lines = [
         f"OTP tables:         {len(otp_tables)}",
+        f"Pattern filters: sequences={settings.timepoints}, route/direction/sequence="
+        f"{settings.rdt}, top patterns={settings.top_variations}, "
+        f"trends={settings.timepoint_charts}",
         f"Monthly OTP levels: {len(monthly_tables)}; coverage rows: {len(monthly_coverage)}",
         f"Trip runtime tables: {len(trip_tables)}",
         f"Segment tables:     {len(segment_tables)}",
@@ -5822,6 +6283,17 @@ def run(settings: RunSettings) -> RunResult:
             "Run log could not be written. Set REQUIRE_RUN_LOG = False to suppress this "
             "error when a sidecar file is genuinely impossible."
         )
+    if logged and settings.export_monthly_reports:
+        pattern_dir = out_dir / OTP_SUBDIR / MONTHLY_SUBDIR / "patterns"
+        try:
+            text = (out_dir / RUN_LOG_FILENAME).read_bytes()
+            for report in files:
+                if report.parent == pattern_dir:
+                    report.with_name(report.stem + "_runlog.txt").write_bytes(text)
+        except OSError as exc:
+            if settings.require_run_log:
+                raise
+            logging.warning("Could not save pattern report logs. %s", exc)
     return RunResult(
         otp_tables,
         trip_tables,
@@ -5876,6 +6348,20 @@ def parse_corridors(specs: Optional[Sequence[str]]) -> Mapping[str, Sequence[str
             )
         corridors[name] = routes
     return corridors
+
+
+def parse_rdt(text: str) -> Sequence[Tuple[str, str, int]]:
+    """Parse exact route,direction,sequence triples separated by semicolons."""
+    triples = []
+    for item in text.split(";"):
+        try:
+            route, direction, order = (part.strip() for part in item.split(","))
+            if not route or not direction:
+                raise ValueError
+            triples.append((route, direction, int(order)))
+        except ValueError as exc:
+            raise SettingsError(f"Invalid --rdt {item!r}. Use '007,0,3;101,1,5'.") from exc
+    return triples
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -6013,6 +6499,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "requires the otp measure. Independent of --time-cuts; --no-charts skips plots.",
     )
     p.add_argument(
+        "--timepoint-charts",
+        action=argparse.BooleanOptionalAction,
+        default=TIMEPOINT_CHARTS,
+        help="Draw monthly trends for selected pattern stops.",
+    )
+    p.add_argument(
+        "--timepoints",
+        type=int,
+        nargs="+",
+        default=TIMEPOINT_FILTER,
+        help="Scheduled stop sequences for monthly route_stop pattern reports only.",
+    )
+    p.add_argument(
+        "--rdt",
+        help="Monthly pattern reports only. Use 'route,direction,sequence' "
+        "triples separated by semicolons.",
+    )
+    p.add_argument(
+        "--top-variations",
+        "--top-patterns",
+        type=int,
+        default=TOP_VARIATIONS_PER_ROUTE_DIR,
+        help="Keep the N most evaluated patterns per route and direction in pattern reports.",
+    )
+    p.add_argument(
         "--corridor",
         action="append",
         metavar="NAME=ROUTE_ID,ROUTE_ID",
@@ -6114,6 +6625,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             percentiles=tuple(args.percentiles),
             export_charts=args.charts,
             export_monthly_reports=args.monthly_reports,
+            timepoints=args.timepoints,
+            timepoint_charts=args.timepoint_charts,
+            rdt=parse_rdt(args.rdt) if args.rdt is not None else RDT_FILTER,
+            top_variations=args.top_variations,
             corridors=parse_corridors(args.corridor),
             monthly_coverage_warn_pct=args.monthly_coverage_warn_pct,
             stop_visits_pattern=args.stop_visits_pattern,

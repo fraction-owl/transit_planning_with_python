@@ -805,6 +805,10 @@ def test_selected_grains_limit_what_is_written(tmp_path: Path) -> None:
         ({"chart_levels": ("trip",)}, "cannot be charted"),
         ({"export_monthly_reports": True, "measures": ["trip_runtime"]}, "require the otp"),
         ({"monthly_coverage_warn_pct": 120.0}, "MONTHLY_COVERAGE_WARN_PCT"),
+        ({"top_variations": 0, "export_monthly_reports": True}, "--top-variations"),
+        ({"timepoints": [2]}, "--monthly-reports"),
+        ({"timepoints": [-1], "export_monthly_reports": True}, "nonnegative"),
+        ({"timepoint_charts": True}, "--charts"),
         ({"corridors": {"North": ()}}, "nonempty sequence"),
         ({"corridors": {"North": "DC_R10"}}, "nonempty sequence"),
         ({"corridors": {" ": ("DC_R10",)}}, "nonblank and unique"),
@@ -1394,3 +1398,291 @@ def test_monthly_stop_detail_export(tmp_path: Path) -> None:
     b = pd.read_csv(tmp_path / MONTHLY_DIR / "otp_monthly_direction_stop_start.csv")
     assert a.evaluated.sum() == b.evaluated.sum() > 0
     assert (a.evaluated == a.on_time + a.early + a.late).all()
+
+
+def test_pattern_reports_match_historical_event_totals(tmp_path: Path) -> None:
+    """Compare all stop months to the 6c7e877 joined TIDES export, [-1, 5], both terminals."""
+    target.run(
+        _settings(
+            tmp_path,
+            measures=["otp"],
+            levels=["route_stop"],
+            time_cuts=["month"],
+            export_monthly_reports=True,
+            export_stop_flags=False,
+        )
+    )
+    folder = tmp_path / MONTHLY_DIR / "patterns"
+    monthly = pd.read_csv(folder / "monthly.csv")
+    baseline = pd.read_csv(STOP_VISITS.with_name("timepoint_otp_reference.csv"))
+    keys = [*target.PATTERN_KEYS, "month", "scheduled_stop_sequence"]
+    pd.testing.assert_frame_equal(
+        baseline.set_index(keys).sort_index(),
+        monthly[baseline.columns].set_index(keys).sort_index(),
+        check_exact=True,
+    )
+    assert len(monthly) == 38
+    assert monthly[["early", "on_time", "late", "evaluated"]].sum().tolist() == [1, 154, 29, 184]
+    index = pd.read_csv(folder / "pattern_index.csv")
+    assert index.scheduled_trips.isna().all()
+    assert index.trip_coverage_pct.isna().all()
+    assert index.observed_trips.sum() == 92
+    assert index.trip_coverage_flag.eq("UNAVAILABLE").all()
+    assert index.set_index("pattern_id")["evaluated"].to_dict() == {
+        "DC_R10_shp_0": 40,
+        "DC_R10_shp_1": 20,
+        "DC_R20_shp_0": 6,
+        "DC_R20_shp_1": 12,
+        "DC_R30_shp_0": 42,
+        "DC_R30_shp_1": 40,
+        "DC_R50H_shp_0": 24,
+    }
+
+
+@pytest.mark.parametrize(("late", "on_time", "late_count"), [(5, 2, 1), (6, 3, 0)])
+def test_pattern_counts_reconcile_with_trip_terminals_and_gaps(
+    tmp_path: Path, late: int, on_time: int, late_count: int
+) -> None:
+    """A-B-A loop and A-B short turn. Keep both visits to A and score terminal arrival."""
+    day = "2026-03-02"
+    trips = [
+        {
+            "service_date": day,
+            "trip_id_performed": trip,
+            "route_id": "R-1",
+            "direction_id": "0",
+            "pattern_id": pattern,
+        }
+        for trip, pattern in (("a", "loop"), ("b", "short"))
+    ]
+    visits = []
+    for trip, seq, stop, actual in [
+        ("a", 10, "A", "08:06"),
+        ("a", 2, "B", "07:58"),
+        ("a", 1, "A", "07:59"),
+        ("b", 1, "A", "08:05"),
+        ("b", 2, "B", None),
+        ("b", 3, "C", "08:01"),
+        ("a", 4, "D", "08:01"),
+        ("a", 5, "E", "08:01"),
+    ]:
+        terminal = seq == 10
+        visits.append(
+            {
+                "service_date": day,
+                "trip_id_performed": trip,
+                "trip_stop_sequence": seq,
+                "scheduled_stop_sequence": seq,
+                "stop_id": stop,
+                "stop_name": f"Stop {stop}",
+                "timepoint": stop != "D",
+                "schedule_relationship": "Skipped" if stop == "E" else "Scheduled",
+                "schedule_departure_time": None if terminal or stop == "C" else _ts(day, "08:00"),
+                "schedule_arrival_time": _ts(day, "08:00") if terminal else None,
+                "actual_departure_time": None if terminal else _ts(day, actual),
+                "actual_arrival_time": _ts(day, actual) if terminal else None,
+            }
+        )
+    sv, tp = _write_tides(tmp_path, visits, trips)
+    settings = _settings(
+        tmp_path,
+        stop_visits_path=sv,
+        trips_performed_path=tp,
+        measures=["otp"],
+        levels=["route_stop", "route"],
+        time_cuts=["month"],
+        late_min=late,
+        timepoint_charts=True,
+        export_monthly_reports=True,
+        export_stop_flags=False,
+        export_charts=True,
+        chart_levels=(),
+    )
+    result = target.run(settings)
+    folder = tmp_path / MONTHLY_DIR / "patterns"
+    monthly = pd.read_csv(folder / "monthly.csv")
+    counts = ["early", "on_time", "late", "evaluated"]
+    assert monthly[counts].sum().tolist() == [1, on_time, late_count, 4]
+    assert monthly[counts].sum().equals(result.otp[("route", "month")][counts].sum())
+    assert monthly[["candidates", "missing_schedule", "missing_actual"]].sum().tolist() == [6, 1, 1]
+    assert monthly.loc[monthly.evaluated == 0, "pct_on_time"].isna().all()
+    loop = monthly.loc[monthly.pattern_id == "loop"]
+    assert loop.stop_id.tolist() == ["A", "B", "A"]
+    assert loop.scheduled_stop_sequence.tolist() == [1, 2, 10]
+    assert loop.pct_on_time.tolist() == [100, 0, 100 if late == 6 else 0]
+    assert pd.read_csv(folder / "timepoints.csv").stop_name.tolist()[:3] == [
+        "Stop A",
+        "Stop B",
+        "Stop A",
+    ]
+    assert pd.read_csv(folder / "pattern_0001_cnt.csv").columns.tolist() == [
+        "month",
+        "1 | A",
+        "2 | B",
+        "10 | A",
+    ]
+    assert pd.read_csv(folder / "pattern_0002_cnt.csv").iloc[0].tolist() == ["2026-03", 1, 0, 0]
+    assert len(list(folder.glob("*.png"))) == 8
+    for filename in pd.read_csv(folder / "timepoints.csv").chart:
+        assert (folder / filename).read_bytes().startswith(b"\x89PNG")
+        assert (folder / (Path(filename).stem + "_runlog.txt")).is_file()
+
+    # Report-specific filters must not affect route totals or leave stale pattern outputs.
+    rerun = target.run(
+        settings._replace(
+            timepoints=[1, 2],
+            rdt=target.parse_rdt("R-1,0,1;R-1,0,2"),
+            top_variations=1,
+            timepoint_charts=False,
+            export_charts=False,
+        )
+    )
+    assert rerun.otp[("route", "month")][counts].equals(result.otp[("route", "month")][counts])
+    assert pd.read_csv(folder / "monthly.csv").pattern_id.tolist() == ["loop", "loop"]
+    assert not (folder / "pattern_0002_cnt.csv").exists()
+    assert not list(folder.glob("pattern_0002_*"))
+    assert not list(folder.glob("*.png"))
+
+
+def test_missing_stop_order_does_not_change_other_reports(tmp_path: Path) -> None:
+    visits = _visits(
+        [
+            {
+                "schedule_departure_time": "08:00",
+                "actual_departure_time": "08:00",
+                "scheduled_stop_sequence": order,
+                "route_id": route,
+            }
+            for order, route in [("1", "R-1"), ("1", "R-2"), ("bad", "R-1")]
+        ]
+    )
+    scored, _ = target.score_otp(visits)
+    trips = visits[target.TRIP_KEY].drop_duplicates().assign(_start_min=480)
+    reports = target.monthly_stop_reports(visits, scored, trips, True)
+    assert reports["direction_stop"].evaluated.sum() == 3
+    table = reports["pattern_stop"]
+    assert table.route_id.tolist() == ["R-1", "R-2"]
+    selected, _ = target.select_patterns(
+        table, _settings(tmp_path, rdt=target.parse_rdt("R-2,0,1"))
+    )
+    assert selected.route_id.tolist() == ["R-2"]
+    with pytest.raises(target.SettingsError, match="--rdt"):
+        target.parse_rdt("R-2,0,foo")
+
+
+def test_pattern_coverage_uses_dated_gtfs_trips_and_full_stop_order(tmp_path: Path) -> None:
+    """A trip ID can recur, and the same stop can occur more than once on a pattern."""
+    day = pd.Timestamp("2026-01-05")
+    second = pd.Timestamp("2026-01-06")
+    gtfs = tmp_path / "gtfs"
+    gtfs.mkdir()
+    (gtfs / "stop_times.txt").write_text(
+        "trip_id,stop_id,stop_sequence\n"
+        "loop,01,10\nloop,01,1\nloop,02,2\n"
+        "missing,01,1\nmissing,02,5\nmissing,01,11\n"
+        "short,01,1\nshort,02,2\n"
+        "bad,01,1\nbad,02,1\n"
+    )
+    feed = target.load_gtfs_feed(str(MOCK_GTFS))
+    # Two vehicles recorded the same scheduled slot. Neither is a second scheduled trip.
+    trips = pd.DataFrame(
+        {
+            "service_date": [day, day, day, second],
+            "route_id": "007",
+            "direction_id": "out",
+            "pattern_id": ["L", "L", "S", "S"],
+            "trip_id_scheduled": ["loop", "loop", "short", "short"],
+            "trip_id_performed": ["one", "two", "three", "three"],
+        }
+    )
+    scored = trips.iloc[[0, 0, 2]]
+    slots = pd.DataFrame(
+        {
+            "service_date": [day, day, day, second, second],
+            "route_id": "007",
+            "direction_id": "0",
+            "trip_id": ["loop", "short", "missing", "loop", "short"],
+        }
+    )
+    coverage = target.pattern_trip_coverage(trips, scored, slots, [feed], [str(gtfs)]).set_index(
+        "pattern_id"
+    )
+    loop = coverage.loc["L"]
+    assert loop.observed_trips == 2
+    assert loop.scored_trips == 1
+    assert loop.scheduled_trips == 3
+    assert loop.matched_trips == 1
+    assert loop.trip_coverage_pct == pytest.approx(100 / 3)
+    assert coverage.loc["S", "trip_coverage_pct"] == 100
+    assert coverage.loc["S", "scored_trips"] == 1
+
+    # With no reliable label for one scheduled slot, suppress a misleading percentage.
+    slots.loc[2, "trip_id"] = "bad"
+    incomplete = target.pattern_trip_coverage(trips, scored, slots, [feed], [str(gtfs)])
+    assert incomplete.unassigned_route_trips.eq(1).all()
+    assert incomplete.trip_coverage_pct.isna().all()
+
+
+def test_pattern_coverage_never_crosses_feed_versions_or_conflicting_links(tmp_path: Path) -> None:
+    feed = target.load_gtfs_feed(str(MOCK_GTFS))
+    dates = pd.date_range("2026-01-05", periods=3)
+    first = feed._replace(services_by_date={dates[0].date(): frozenset({"A"})})
+    second = feed._replace(services_by_date={d.date(): frozenset({"B"}) for d in dates[1:]})
+    slots = pd.DataFrame(
+        {"service_date": dates, "route_id": "7", "direction_id": "0", "trip_id": "T"}
+    )
+    trips = (
+        slots.iloc[:2]
+        .rename(columns={"trip_id": "trip_id_scheduled"})
+        .assign(trip_id_performed="a", pattern_id=["old", "new"])
+    )
+    result = target.pattern_trip_coverage(trips, trips, slots, [first, second], [])
+    assert result.set_index("pattern_id").scheduled_trips.to_dict() == {"old": 1, "new": 2}
+    conflict = pd.concat([trips, trips.iloc[[1]].assign(trip_id_performed="b", pattern_id="other")])
+    result = target.pattern_trip_coverage(conflict, trips, slots, [first, second], [])
+    assert result.unassigned_route_trips.eq(2).all()
+    assert result.trip_coverage_pct.isna().all()
+
+
+def test_pattern_summary_distinguishes_month_mean_from_pooled_otp(tmp_path: Path) -> None:
+    """Preserve the legacy mean while keeping observed visits as the main denominator."""
+    visits = []
+    trips = []
+    for n, day in enumerate(["2026-01-05"] * 3 + ["2026-03-02"]):
+        trip = {"service_date": day, "trip_id_performed": str(n)}
+        trips.append({**trip, "route_id": "1", "direction_id": "0", "pattern_id": "loop"})
+        visits.append(
+            {
+                **trip,
+                "scheduled_stop_sequence": 1,
+                "trip_stop_sequence": 1,
+                "stop_id": "A",
+                "schedule_departure_time": _ts(day, "08:00"),
+                "actual_departure_time": _ts(day, "08:00" if n < 3 else "08:09"),
+            }
+        )
+    trips.append({**trips[0], "trip_id_performed": "absent", "pattern_id": "missing"})
+    sv, tp = _write_tides(tmp_path, visits, trips)
+    target.run(
+        _settings(
+            tmp_path,
+            stop_visits_path=sv,
+            trips_performed_path=tp,
+            measures=["otp"],
+            levels=["route_stop"],
+            time_cuts=["month"],
+            export_monthly_reports=True,
+            export_stop_flags=False,
+        )
+    )
+    folder = tmp_path / MONTHLY_DIR / "patterns"
+    row = pd.read_csv(folder / "summary.csv").iloc[0]
+    assert row.pct_on_time == 75
+    assert row.avg_on_time == 50
+    wide = pd.read_csv(folder / "pattern_0001_pct.csv")
+    assert wide.month.tolist() == ["2026-01", "2026-02", "2026-03"]
+    assert pd.isna(wide.loc[1, "1 | A"])
+    missing = pd.read_csv(folder / "pattern_index.csv").set_index("pattern_id").loc["missing"]
+    assert missing.observed_trips == 1
+    assert missing.scored_trips == missing.evaluated == 0
+    assert pd.isna(missing.file_stem)
