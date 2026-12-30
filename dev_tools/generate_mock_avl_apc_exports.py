@@ -539,7 +539,7 @@ def hhmm_minutes(text: str) -> int:
     return hours * 60 + minutes
 
 
-def period_lookup(periods: dict[str, tuple[str, str]] = TIME_PERIODS) -> list[str]:
+def build_mock_period_lookup(periods: dict[str, tuple[str, str]] = TIME_PERIODS) -> list[str]:
     """Return the name of the period each minute of the day falls in.
 
     Raises:
@@ -557,6 +557,10 @@ def period_lookup(periods: dict[str, tuple[str, str]] = TIME_PERIODS) -> list[st
     if "" in lookup:
         raise ValueError("TIME_PERIODS leave part of the day uncovered.")
     return lookup
+
+
+# Keep the original generator API for callers that pass a mapping of time ranges.
+period_lookup = build_mock_period_lookup
 
 
 def clock_minutes(visits: pd.DataFrame) -> pd.Series:
@@ -640,7 +644,7 @@ def build_ridership_rows(
         left_on="trip_id_scheduled",
         right_on="trip_id",
     )
-    lookup = period_lookup()
+    lookup = build_mock_period_lookup()
     visits["period"] = clock_minutes(visits).map(lambda minute: lookup[minute])
     visits["serviced"] = (visits["on"] + visits["off"]) > 0
 

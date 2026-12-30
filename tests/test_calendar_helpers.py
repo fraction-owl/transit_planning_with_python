@@ -311,3 +311,13 @@ def test_select_trips_by_service_warns_on_unchanged_default(
 def test_select_trips_by_service_missing_id_lists_the_feed() -> None:
     with pytest.raises(ServiceSelectionError, match="4 \\(2 trips\\), 5 \\(1 trips\\)"):
         select_trips_by_service(_trips(), ["4", "9"])
+
+
+def test_outside_window_keeps_exception_dates(caplog: pytest.LogCaptureFixture) -> None:
+    calendar = _simple_calendar().iloc[:1].copy()
+    calendar.loc[0, ["start_date", "end_date"]] = ["20100101", "20161231"]
+    additions = pd.DataFrame([{"service_id": "WK", "date": "20260601", "exception_type": "1"}])
+    with caplog.at_level(logging.WARNING):
+        active = expand_service_active_dates(calendar, additions, today=dt.date(2026, 6, 1))
+    assert active == {"WK": {dt.date(2026, 6, 1)}}
+    assert "entirely outside the expansion window" in caplog.text

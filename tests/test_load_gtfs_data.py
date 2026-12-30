@@ -8,7 +8,7 @@ from typing import Iterable
 import pandas as pd
 import pytest
 
-from utils.gtfs_helpers import load_gtfs_data
+from utils.gtfs_helpers import load_gtfs_data, load_gtfs_text
 
 
 def _write(path, text: str) -> None:
@@ -325,3 +325,30 @@ def test_load_gtfs_data_non_zip_file_raises(tmp_path) -> None:
     with pytest.raises(ValueError) as excinfo:
         load_gtfs_data(str(stray_file), files=("stops.txt",))
     assert "neither a directory nor a .zip file" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("zipped", [False, True])
+@pytest.mark.parametrize("empty_as_na", [False, True])
+def test_load_gtfs_text_preserves_identifiers(tmp_path, zipped, empty_as_na) -> None:
+    files = [
+        ("routes.txt", "route_id,route_short_name\nNA,001\nNULL,\n"),
+        ("trips.txt", "route_id,trip_id\nNA,0001\n"),
+    ]
+    feed = (
+        _mk_gtfs_zip(tmp_path, files, wrapper="feed") if zipped else _mk_gtfs_dir(tmp_path, files)
+    )
+    tables = load_gtfs_text(feed, ["routes.txt", "trips.txt"], empty_as_na=empty_as_na)
+    assert tables["routes"]["route_id"].tolist() == ["NA", "NULL"]
+    assert tables["trips"]["trip_id"].tolist() == ["0001"]
+    assert tables["routes"].loc[0, "route_short_name"] == "001"
+    blank = tables["routes"].loc[1, "route_short_name"]
+    if empty_as_na:
+        assert pd.isna(blank)
+    else:
+        assert blank == ""
+
+
+def test_load_gtfs_text_rejects_ambiguous_zip(tmp_path) -> None:
+    feed = _mk_gtfs_zip(tmp_path, [("a/stops.txt", "stop_id\n1"), ("b/stops.txt", "stop_id\n2")])
+    with pytest.raises(ValueError, match="Ambiguous.*stops.txt"):
+        load_gtfs_text(feed, ["stops.txt"])
