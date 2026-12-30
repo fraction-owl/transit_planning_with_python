@@ -409,6 +409,11 @@ def test_zip_directory_overlap(tmp_path: Path, feed: Path) -> None:
             z.writestr(f.name, f.read_text().replace("loop", "other"))
     with pytest.raises(ValueError, match="Conflicting GTFS schedules"):
         list(conversion.active_schedules(folder, days, {"B"}, None))
+    # Differences confined to excluded routes do not change passenger service.
+    exclusions = conversion.RouteExclusions(["B"])
+    first, second = conversion.active_schedules(folder, days, set(), None, exclusions)
+    assert first[2].trip_id.tolist() == ["001"]
+    assert second[2].empty
 
 
 @pytest.mark.parametrize("notebook", [True, False])
@@ -893,6 +898,91 @@ def test_daily_timepoints_separate_from_runtime(
     assert visits.input_events.tolist() == [3, 4, 0, 0, 5]
     assert visits.observed.tolist() == [3, 4, 0, 0, 0]
     assert visits.comparison.eq("linked").all()
+
+
+@pytest.mark.parametrize("source", ["manual", "path", "cli", "file"])
+def test_non_revenue_exclusions(
+    tmp_path: Path,
+    feed: Path,
+    partial_timepoints: Path,
+    source: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An internal route can exist in just one of the two systems."""
+    trips_file = feed / "trips.txt"
+    trips_file.write_text(trips_file.read_text().replace("A-1", "9999A"))
+    extra = runtime().iloc[[1]].assign(Route="STRGR - Test", TripID="300")
+    extra.to_csv(partial_timepoints / "internal.csv", index=False)
+    with (partial_timepoints / "visits.csv").open("a") as f:
+        f.write("1/5/2026,300,STRGR,02,1,S1,1/5/2026 09:11,1/5/2026 09:10\n")
+    args = [*CSV, "--by-route", "--folder", str(partial_timepoints), "--gtfs", str(feed)]
+    dest = tmp_path / "out"
+    rules = ["9999*", "STRG", "STRGR"]
+    path = tmp_path / "non_revenue_routes.txt"
+    path.write_text(
+        "\ufeff# Internal routes\n\n9999* # training\n STRG \nSTRGR\nSTRGR\n", encoding="utf-8"
+    )
+    if source == "manual":
+        failed = tmp_path / "failed"
+        assert (
+            conversion.main([*args, "--output", str(failed), "--non-revenue-routes", "STRG"]) == 1
+        )
+        assert (
+            "No GTFS links for timepoints on ['STRGR']" in (failed / "conversion.json").read_text()
+        )
+        assert not list(failed.glob("trips_performed*.csv"))
+        monkeypatch.setattr(conversion, "NON_REVENUE_ROUTES", rules)
+    elif source == "path":
+        monkeypatch.setattr(conversion, "NON_REVENUE_ROUTES", path)
+    elif source == "cli":
+        args += ["--non-revenue-routes", *rules, "--routes", "B", "STRGR", "9999A"]
+    else:
+        monkeypatch.setattr(conversion, "NON_REVENUE_ROUTES", ["B"])
+        args += ["--non-revenue-routes-file", str(path)]
+    assert conversion.main([*args, "--output", str(dest)]) == 0
+    audit = pd.read_csv(dest / "excluded_routes.csv", index_col="route_id")
+    assert audit.to_dict("index") == {
+        "9999A": {"runtime_rows": 0, "visit_rows": 0, "gtfs_trips": 1},
+        "STRGR": {"runtime_rows": 1, "visit_rows": 1, "gtfs_trips": 0},
+    }
+    assert pd.read_csv(dest / "source_files.csv").non_revenue_rows.sum() == 2
+    assert sorted(p.name for p in dest.glob("*_route_*.csv")) == [
+        "stop_visits_route_B.csv",
+        "trips_performed_route_B.csv",
+    ]
+    daily = pd.read_csv(dest / "daily_coverage.csv")
+    assert daily.groupby("report").scheduled.sum().to_dict() == {"runtime": 5, "visits": 25}
+    assert daily[daily.report.eq("visits")].coverage_pct.tolist() == [60, 80, 0, 0, 0]
+
+
+def test_exclude_before_date_range_without_gtfs(tmp_path: Path) -> None:
+    raw, dest = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    rows = runtime()
+    rows.loc[0, "Route"] = "9999C"
+    rows.loc[0, "Scheduled Start Time"] = "12/1/2026 15:00"
+    rows.loc[1, "Route"] = "09999C"
+    rows.to_csv(raw / "trips.csv", index=False)
+    args = [*CSV, "--folder", str(raw), "--non-revenue-routes", "9999*", "9999C"]
+    assert conversion.main([*args, "--output", str(dest)]) == 0
+    assert pd.read_csv(dest / "excluded_routes.csv").runtime_rows.tolist() == [1]
+    table = pd.read_csv(dest / "trips_performed_2026-01.csv", dtype=str)
+    assert table.route_id.tolist() == ["09999C"]
+    # An empty allowlist after exclusions must never expand to all routes.
+    out = tmp_path / "empty"
+    assert conversion.main([*args, "--output", str(out), "--routes", "9999C"]) == 1
+    assert not list(out.glob("trips_performed*.csv"))
+
+
+@pytest.mark.parametrize("bad", [None, "*", "9*9", "99**"])
+def test_invalid_non_revenue_lists(tmp_path: Path, bad: str | None) -> None:
+    path = tmp_path / "ids.txt"
+    if bad:
+        path.write_text(bad)
+    dest = tmp_path / "out"
+    args = ["--folder", str(tmp_path / "raw"), "--output", str(dest)]
+    assert conversion.main([*args, "--non-revenue-routes-file", str(path)]) == 2
+    assert not dest.exists()
 
 
 def test_visits_only_daily_volumes(

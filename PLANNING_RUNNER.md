@@ -501,6 +501,12 @@ clever_crosswalk =
 
 In `run_settings.txt`, set both period dates for a bounded run. Optionally set `clever_routes` to a comma-separated list of route IDs. This limits which records are converted. Set `tides_routes` to the same list to limit the analysis too. Otherwise QA checks every route the route lists keep and reports the others as missing. The GTFS reports still use the supplied feed and their normal exclusions. The converter expects the route label before the spaced dash in CLEVER to match GTFS `route_id` after removing whitespace. It preserves internal hyphens and leading zeros.
 
+The runner applies `non_revenue_routes.txt` to raw CLEVER conversion and passenger
+analysis. It resolves entries according to `route_key`. Use `route_id` or `auto`
+to include internal route IDs that appear only in CLEVER. A trailing `*` on this
+list selects all routes with the given prefix. Other route lists still use exact
+matches. Check the resolved IDs before using a broad prefix.
+
 The runner converts raw exports when diagnostics or OTP is selected. The automatic profile selects both for raw exports and skips it when only runtime records are available. Explicitly requesting OTP without timepoint visits blocks that job. A GTFS-only selection skips conversion. Timepoint reports do not contain APC counts. Use separate TIDES inputs with boarding and alighting fields for ridership.
 
 To run just the combined converter, choose a new output directory outside the raw tree.
@@ -527,6 +533,39 @@ python scripts/conversion_tools/clever_to_tides.py --folder exports --output arc
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output combined --output-grouping single --csv --no-parquet
 python scripts/conversion_tools/clever_to_tides.py --folder exports --output by_route --output-grouping route --routes 01 02
 ```
+
+### Exclude non-revenue routes
+
+The standalone converter defaults to `NON_REVENUE_ROUTES = []`. Set it to a list
+such as `["9999*", "TEST"]` or to `Path("non_revenue_routes.txt")`. Use a full
+path if the file is outside the working directory. The corresponding command-line
+options are `--non-revenue-routes "9999*" TEST` and
+`--non-revenue-routes-file non_revenue_routes.txt`. Either option replaces the
+configured list. A missing or unreadable file stops the run.
+
+Use one case-sensitive route ID per line in a UTF-8 file. Blank lines and text
+after `#` are ignored. Only a single trailing `*` after a nonempty prefix is
+allowed. For example, the following list excludes `9999`, `9999A` and `9999B`
+along with any other ID starting with `9999`. It keeps `09999` and `TEST2`.
+
+```text
+9999*  # Internal series
+TEST
+```
+
+Exclusions take precedence over `ROUTES` and apply to runtimes, timepoints and
+GTFS before date inference, duplicate checks, schedule matching and grouping.
+They also work without GTFS. An excluded route does not need an output file.
+If no requested routes remain, conversion fails. Routes still in scope with
+timepoint trips and no GTFS links still fail the paired conversion with GTFS.
+
+With diagnostics enabled, `excluded_routes.csv` lists matched IDs and raw
+runtime rows, visit rows and GTFS trip definitions removed. These counts
+precede date and inclusion filters and include repeated exports. GTFS counts
+come from the feeds read, before expansion by service date.
+`source_files.csv` shows the excluded row count for each CLEVER file.
+
+### Choose output grouping
 
 Set `OUTPUT_GROUPING` or `--output-grouping` for both tables.
 

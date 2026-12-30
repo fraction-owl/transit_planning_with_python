@@ -848,6 +848,46 @@ def partial_clever_exports(root: Path) -> tuple[Path, Path]:
     return gtfs, raw
 
 
+def test_clever_uses_non_revenue_route_list(tmp_path: Path) -> None:
+    gtfs, raw = partial_clever_exports(tmp_path)
+    routes = gtfs / "routes.txt"
+    routes.write_text(
+        routes.read_text().replace("B,T,B,", "B,T,9999A,").replace("C,T,C,", "C,T,9999C,")
+    )
+    with (raw / "runtime.csv").open("a") as f:
+        f.write("X,STRGR,N,X1,X,Revenue,1/5/2026 08:00,1/5/2026 08:20,,\n")
+    run = tmp_path / "run"
+    settings = run / "settings"
+    cfg = config(settings)
+    cfg.update(gtfs=str(gtfs), period_start="2026-01-05", period_end="2026-01-07")
+    path = settings / "non_revenue_routes.txt"
+    path.write_text("9999* # two short names\nSTRGR\n")
+    commands = {}
+    report = runner.prepare_clever(ROOT, raw, run, cfg, ["tides_qaqc"], False, commands)
+    assert report.status == "SUCCESS", report.detail
+    with (run / "clever" / "excluded_routes.csv").open() as f:
+        assert {row["route_id"] for row in csv.DictReader(f)} == {"B", "C", "STRGR"}
+    inv = runner.inventory(cfg, settings, ["tides_qaqc"])
+    assert inv.excluded == ["B", "C"]
+    assert "exclusions" not in inv.blocked
+    assert runner.clever_exclusions(dict(cfg, route_key="route_short_name"), settings) == ["B", "C"]
+    assert runner.clever_exclusions(dict(cfg, route_key="route_id"), settings) == ["9999*", "STRGR"]
+
+
+def test_clever_invalid_non_revenue_lists_block_conversion(tmp_path: Path) -> None:
+    gtfs, raw = partial_clever_exports(tmp_path)
+    routes = gtfs / "routes.txt"
+    routes.write_text(routes.read_text().replace("B,T,B,", "B,T,A,"))
+    settings = tmp_path / "settings"
+    cfg = config(settings)
+    cfg.update(gtfs=str(gtfs))
+    for entry in ("A", "*", "A*B"):
+        (settings / "non_revenue_routes.txt").write_text(entry)
+        report = runner.prepare_clever(ROOT, raw, tmp_path, cfg, ["tides_qaqc"], False, {})
+        assert report.status == "BLOCKED" and "non_revenue_routes.txt" in report.detail
+        assert "exclusions" in runner.inventory(cfg, settings, ["tides_qaqc"]).blocked
+
+
 @pytest.mark.parametrize(("scope", "checked"), [("A,B", {"A", "B"}), ("", {"A", "B", "C"})])
 def test_clever_and_prepared_tides_share_route_scope(
     tmp_path: Path, scope: str, checked: set[str]

@@ -9,6 +9,8 @@ Point GTFS_PATH or --gtfs to a folder of ZIPs with non-overlapping service dates
 If overlapping schedules disagree, specify dated signup windows in a CSV. Parquet requires
 pyarrow. For data files only, select --no-diagnostics --no-run-log.
 The source export dates and folder labels do not determine service dates or routes.
+Set NON_REVENUE_ROUTES to a list of IDs or a UTF-8 text file, one ID per line.
+Use a trailing * for a series. Exclusions apply to CLEVER and GTFS together.
 
 Use --split-folders to scan only runtime/ and stop_events/ below --folder.
 Keep overlapping exports together. Review runtime_intervals.csv for trips with
@@ -71,6 +73,8 @@ SAME_DAY_CLOCKS = False
 PLANNING_TIMES = True  # Paired exports use terminal times in both CSV and Parquet.
 DROP_OPERATOR = True  # False writes driver IDs to operator_id in trips_performed
 ROUTES: list[str] = []  # Optional source route IDs that agree with GTFS route_id
+# Use e.g. ["9999*", "TEST"] or Path("non_revenue_routes.txt").
+NON_REVENUE_ROUTES: list[str] | Path = []
 START_DATE = ""
 END_DATE = ""
 EXPORT_STOP_VISITS = True  # Also allow runtime-only folders when both are selected
@@ -1121,8 +1125,65 @@ def feed_tables(path: Path, names: tuple[str, ...]) -> dict[str, pd.DataFrame]:
             return get_tables(archive.namelist(), archive)
 
 
+def non_revenue_rules(source: Sequence[str] | Path | str | None) -> list[str]:
+    """Accept explicit textual IDs or a one-entry-per-line UTF-8 route list."""
+    if source is None:
+        return []
+    if isinstance(source, (str, Path)):
+        path = Path(source).expanduser()
+        try:
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Cannot read non-revenue route list {path}: {exc}") from exc
+        source = [line.partition("#")[0] for line in lines]
+    rules = []
+    for entry in source:
+        if not isinstance(entry, str):
+            raise ValueError("Use quoted text IDs for NON_REVENUE_ROUTES.")
+        rule = entry.strip()
+        if rule == "*" or "*" in rule[:-1]:
+            raise ValueError(f"Use an exact route ID or a prefix with one trailing *: {rule!r}")
+        if rule and rule not in rules:
+            rules.append(rule)
+    return rules
+
+
+class RouteExclusions:
+    """Apply the same route rules to both CLEVER reports and each GTFS feed."""
+
+    def __init__(self, rules: list[str]) -> None:
+        """Track excluded input rows separately from scheduled trip definitions."""
+        self.exact = {r for r in rules if not r.endswith("*")}
+        self.prefixes = tuple(r[:-1] for r in rules if r.endswith("*"))
+        self.counts: dict[str, Counter[str]] = defaultdict(Counter)
+
+    def matches(self, route: str) -> bool:
+        """Preserve leading zeros, hyphens and case in route IDs."""
+        return route in self.exact or route.startswith(self.prefixes)
+
+    def mask(self, routes: pd.Series, kind: str) -> pd.Series:
+        """Count each excluded row once even if several rules match."""
+        excluded = {r for r in routes.dropna().unique() if self.matches(r)}
+        mask = routes.isin(excluded)
+        for route, count in routes[mask].value_counts().items():
+            self.counts[str(route)][kind] += count
+        return mask
+
+    def report(self, dest: Path) -> str:
+        """Show the actual route IDs excluded from this run."""
+        if not self.counts:
+            logger.warning("No routes matched the configured non-revenue list.")
+            return ". No matching non-revenue routes"
+        fields = ["runtime_rows", "visit_rows", "gtfs_trips"]
+        rows = [[r, *(counts[k] for k in fields)] for r, counts in sorted(self.counts.items())]
+        pd.DataFrame(rows, columns=["route_id", *fields]).to_csv(
+            dest / "excluded_routes.csv", index=False
+        )
+        return ". Excluded non-revenue routes " + ", ".join(sorted(self.counts))
+
+
 def read_feed(
-    path: Path, crosswalk_path: Path | None = None
+    path: Path, crosswalk_path: Path | None = None, exclusions: RouteExclusions | None = None
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Read the schedule, retaining GTFS hours after midnight and exact identifiers."""
     tables = feed_tables(
@@ -1141,10 +1202,20 @@ def read_feed(
         "calendar_dates",
     }.intersection(tables):
         raise ValueError("GTFS needs trips, stop_times and at least one service calendar.")
-    if "frequencies" in tables and not tables["frequencies"].empty:
-        raise ValueError("Expand frequencies.txt to fixed trips before matching schedules.")
     schedule = tables["trips"]
     times = tables["stop_times"]
+    frequencies = tables.get("frequencies", pd.DataFrame())
+    if exclusions:
+        excluded = exclusions.mask(schedule.route_id, "gtfs_trips")
+        if excluded.any():
+            removed = schedule.loc[excluded, "trip_id"]
+            schedule = schedule.loc[~excluded].copy()
+            times = times.loc[~times.trip_id.isin(removed)].copy()
+            if not frequencies.empty:
+                frequencies = frequencies.loc[~frequencies.trip_id.isin(removed)]
+            logger.info("Excluded %d non-revenue GTFS trips from %s.", len(removed), path.name)
+    if not frequencies.empty:
+        raise ValueError("Expand frequencies.txt to fixed trips before matching schedules.")
     for field in ("block_id", "direction_id", "shape_id"):
         if field not in schedule:
             schedule[field] = ""
@@ -1195,6 +1266,8 @@ def read_feed(
     if version and crosswalk_path is not None:
         rows = pd.read_csv(crosswalk_path, dtype=str, keep_default_na=False)
         rows = rows[rows.feed_version.eq(version)]
+        if exclusions and not rows.empty:
+            rows = rows.loc[~rows.route.map(exclusions.matches)]
         if rows.empty:
             logger.warning("No crosswalk entries for feed version %s.", version)
         if rows.duplicated(["route", "tsde_trip_id"]).any():
@@ -1283,6 +1356,7 @@ def combined_schedules(
     crosswalk_path: Path | None,
     *,
     discovered: bool = False,
+    exclusions: RouteExclusions | None = None,
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
     """Use calendar dates and require agreement on overlapping active schedules."""
     fields = [
@@ -1336,7 +1410,7 @@ def combined_schedules(
             continue
         uncovered.difference_update(eligible)
         logger.info("Checking GTFS %s for %s through %s", path.name, eligible[0], eligible[-1])
-        schedule, _, _ = read_feed(path, crosswalk_path)
+        schedule, _, _ = read_feed(path, crosswalk_path, exclusions)
         if routes:
             schedule = schedule.loc[schedule.route_id.isin(routes)]
         cache = {}
@@ -1369,11 +1443,15 @@ def combined_schedules(
 
 
 def active_schedules(
-    gtfs: Path | list[Path], days: set[str], routes: set[str], crosswalk_path: Path | None
+    gtfs: Path | list[Path],
+    days: set[str],
+    routes: set[str],
+    crosswalk_path: Path | None,
+    exclusions: RouteExclusions | None = None,
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
     """Read each selected feed once and yield its active trips in service-date order."""
     if isinstance(gtfs, list):
-        yield from combined_schedules(gtfs, days, routes, crosswalk_path)
+        yield from combined_schedules(gtfs, days, routes, crosswalk_path, exclusions=exclusions)
         return
     if gtfs.is_dir() and not (gtfs / "trips.txt").is_file():
         archives = sorted(
@@ -1382,10 +1460,12 @@ def active_schedules(
             if p.is_file() and p.suffix.lower() == ".zip" and not p.name.startswith((".", "~$"))
         )
         if archives:
-            yield from combined_schedules(archives, days, routes, crosswalk_path, discovered=True)
+            yield from combined_schedules(
+                archives, days, routes, crosswalk_path, discovered=True, exclusions=exclusions
+            )
             return
     for path, signup, selected in signup_windows(gtfs, days):
-        schedule, cal, exceptions = read_feed(path, crosswalk_path)
+        schedule, cal, exceptions = read_feed(path, crosswalk_path, exclusions)
         if routes:
             schedule = schedule.loc[schedule.route_id.isin(routes)]
         for day in selected:
@@ -1897,6 +1977,7 @@ def load(
     same_day_clocks: bool = False,
     drop_operator: bool = DROP_OPERATOR,
     monthly_dir: Path | None = None,
+    exclusions: RouteExclusions | None = None,
 ) -> Reports:
     """Scan all input files once, optionally staging batches in a private directory."""
     data = Reports(monthly_dir)
@@ -1941,6 +2022,7 @@ def load(
             "file": str(path.relative_to(folder)),
             "report": "error",
             "rows": 0,
+            "non_revenue_rows": 0,
             "route_rows": 0,
             "issue": "",
         }
@@ -1962,6 +2044,11 @@ def load(
             # The label precedes the spaced dash in the CLEVER display name.
             route = parse_route_id_from_route_text(df["Route"])
             df["Route"] = route.str.replace(r"\s+", "", regex=True)
+            if exclusions:
+                field = "runtime_rows" if kind == "runtime" else "visit_rows"
+                excluded = exclusions.mask(df.Route, field)
+                item["non_revenue_rows"] = int(excluded.sum())
+                df = df.loc[~excluded].copy()
             if routes:
                 df = df[df.Route.isin(routes)].copy()
             item["route_rows"] = len(df)
@@ -2051,6 +2138,7 @@ def load(
             "report",
             "rows",
             "nonblank_route_rows",
+            "non_revenue_rows",
             "route_rows",
             "undated",
             "first_date",
@@ -2423,6 +2511,13 @@ def write_table(
 
 def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
     """Stage TIDES and diagnostics separately from the original CLEVER reports."""
+    exclusions = RouteExclusions(args.non_revenue_routes) if args.non_revenue_routes else None
+    if exclusions:
+        logger.info("Non-revenue route rules: %s", ", ".join(args.non_revenue_routes))
+        if args.routes:
+            args.routes = [r for r in args.routes if not exclusions.matches(r)]
+            if not args.routes:
+                raise ValueError("All requested routes were excluded by the non-revenue list.")
     if not args.gtfs:
         logger.warning(
             "No GTFS feed supplied. Skipping schedule checks. Scheduled trip IDs will be blank."
@@ -2446,6 +2541,7 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
             runtime=args.trips_performed,
             visits=args.stop_visits,
             monthly_dir=Path(temp) if monthly else None,
+            exclusions=exclusions,
         )
         observed = set().union(*reports.dates.values())
         first = args.start or min(observed)
@@ -2470,7 +2566,7 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
                     date_ranges(missing),
                 )
         schedules = (
-            active_schedules(args.gtfs, days, set(args.routes), args.crosswalk)
+            active_schedules(args.gtfs, days, set(args.routes), args.crosswalk, exclusions)
             if args.gtfs
             else ((day, "", pd.DataFrame()) for day in sorted(days))
         )
@@ -2486,6 +2582,7 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
                 del frame
             del tables
 
+    excluded_detail = exclusions.report(dest) if exclusions else ""
     untimed = reports.dates.get("visits", set()) - summary.actual_visit_dates
     if untimed:
         logger.warning(
@@ -2531,7 +2628,7 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
         )
     if not args.gtfs:
         detail += ". GTFS checks skipped"
-    return detail, empty
+    return detail + excluded_detail, empty
 
 
 def coverage(tr: pd.DataFrame, sv: pd.DataFrame, dest: Path) -> pd.DataFrame:
@@ -2751,7 +2848,8 @@ def finish_coverage(summary: Audit, args: argparse.Namespace, dest: Path) -> Non
         ]
         if not missing.empty:
             raise ValueError(
-                f"No GTFS links for timepoints on {list(missing.index)}. See trip_match_audit.csv."
+                f"No GTFS links for timepoints on {list(missing.index)}. See trip_match_audit.csv. "
+                "Check route IDs and schedules. Use NON_REVENUE_ROUTES for internal routes."
             )
 
 
@@ -2856,6 +2954,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--crosswalk", type=Path, default=CROSSWALK_PATH, help="Trip lookup CSV")
     parser.add_argument("--routes", nargs="+", default=ROUTES, help="Limit to these route IDs")
+    exclusion = parser.add_mutually_exclusive_group()
+    exclusion.add_argument(
+        "--non-revenue-routes",
+        nargs="+",
+        default=NON_REVENUE_ROUTES,
+        help="Exclude route IDs or prefixes ending in * from CLEVER and GTFS",
+    )
+    exclusion.add_argument(
+        "--non-revenue-routes-file",
+        type=Path,
+        help="UTF-8 text file with one non-revenue route ID or prefix per line",
+    )
     parser.add_argument("--start", default=START_DATE, help="First service date, YYYY-MM-DD")
     parser.add_argument("--end", default=END_DATE, help="Last service date, YYYY-MM-DD")
     parser.add_argument(
@@ -2954,6 +3064,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not sid.strip() or not label.strip() or sid.strip() in args.service_groups:
                 raise ValueError("Use a unique service_id=label for each --service-group.")
             args.service_groups[sid.strip()] = label.strip()
+        if args.non_revenue_routes_file is None and isinstance(
+            args.non_revenue_routes, (Path, str)
+        ):
+            args.non_revenue_routes_file = Path(args.non_revenue_routes)
+        args.non_revenue_routes = non_revenue_rules(
+            args.non_revenue_routes_file or args.non_revenue_routes
+        )
         args.gtfs = gtfs_input(args.gtfs)
         if args.crosswalk and not args.gtfs:
             raise ValueError("--crosswalk requires --gtfs.")
