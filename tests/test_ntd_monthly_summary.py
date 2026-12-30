@@ -999,7 +999,7 @@ def test_with_weekday_ex_holiday_columns_empty_input() -> None:
 
 
 # ---------------------------------------------------------------------------
-# detect_negative_trends_12m
+# Year-over-year trends and NegativeTrendFlags.txt
 # ---------------------------------------------------------------------------
 
 # 14 consecutive months: Jan-2024 .. Feb-2025.
@@ -1010,9 +1010,7 @@ def _trend_config(config: mod.AppConfig, *, confirm_prev: bool = True) -> mod.Ap
     return _with_periods(
         config,
         _TREND_PERIODS,
-        rolling_window=12,
         decline_thresh_pct=10.0,
-        min_coverage=0.75,
         require_two_months=confirm_prev,
         exclude_data={},
     )
@@ -1033,91 +1031,103 @@ def _trend_df(vals: list[float], route: str = "101") -> pd.DataFrame:
     )
 
 
-def test_detect_negative_trends_flags_large_decline(config: mod.AppConfig) -> None:
-    # Baseline months 1-12 = 100, month 13 (prev) = 80, month 14 (latest) = 70
-    vals = [100.0] * 12 + [80.0, 70.0]
-    df = _trend_df(vals)
-    result = mod.detect_negative_trends_12m(df, _trend_config(config))
-    flagged = result[result["route"] == "101"]
-    assert not flagged.empty
-    assert "weekday_avg" in flagged["metric"].to_numpy()
-
-
-def test_detect_negative_trends_no_flag_below_threshold(config: mod.AppConfig) -> None:
-    # Only 5% decline — below 10% threshold
-    vals = [100.0] * 13 + [95.0]
-    df = _trend_df(vals)
-    result = mod.detect_negative_trends_12m(df, _trend_config(config, confirm_prev=False))
-    assert result.empty or "101" not in result["route"].to_numpy()
-
-
-def test_detect_negative_trends_confirm_prev_blocks_single_month_drop(
-    config: mod.AppConfig,
+def test_seasonal_dip_repeats_without_year_over_year_decline(
+    config: mod.AppConfig, tmp_path: Path
 ) -> None:
-    # Latest is far below baseline, but previous month is NOT below baseline
-    vals = [100.0] * 13 + [70.0]
-    df = _trend_df(vals)
-    result = mod.detect_negative_trends_12m(df, _trend_config(config))
-    # confirm_prev=True: month 13 == 100 == baseline, so prev is not below — no flag
-    assert result.empty or "101" not in result["route"].to_numpy()
+    # January and February are well below the annual average in both years.
+    df = _trend_df([60.0, 70.0] + [100.0] * 10 + [60.0, 70.0])
+    cfg = replace(_trend_config(config), output_dir=tmp_path)
+    results = mod.evaluate_year_over_year_trends(df, cfg)
+    assert results["status"].tolist() == ["clear"] * 4
+    report = mod.write_trend_log(results, cfg).read_text(encoding="utf-8")
+    assert "No negative trends" in report
+    assert "Insufficient history" not in report
 
 
-def test_detect_negative_trends_returns_empty_dataframe_on_no_flags(
-    config: mod.AppConfig,
+@pytest.mark.parametrize(
+    ("january", "february", "expected"),
+    [
+        (90.0, 180.0, "flagged"),  # exactly 10% in both months
+        (95.0, 140.0, "clear"),  # January misses the threshold
+        (70.0, 190.0, "clear"),  # February misses the threshold
+    ],
+)
+def test_both_months_must_meet_threshold_against_their_own_prior_year(
+    config: mod.AppConfig, january: float, february: float, expected: str
 ) -> None:
-    vals = [100.0] * 14
-    df = _trend_df(vals)
-    result = mod.detect_negative_trends_12m(df, _trend_config(config))
-    assert isinstance(result, pd.DataFrame)
-    assert result.empty
+    df = _trend_df([100.0, 200.0] + [100.0] * 10 + [january, february])
+    results = mod.evaluate_year_over_year_trends(df, _trend_config(config))
+    assert results.set_index("metric").loc["weekday_avg", "status"] == expected
 
 
-def test_detect_negative_trends_counts_missing_catalogue_month_as_gap(
-    config: mod.AppConfig,
-) -> None:
-    # Without Jun-2024 in the catalogue, the 12-month baseline still spans that
-    # calendar month, so only 11 of its 12 months hold data and full coverage fails.
+def test_decimal_metric_at_threshold_counts_as_a_decline(config: mod.AppConfig) -> None:
+    df = _trend_df([100.0] * 14)
+    df["ppm"] = [3.0] * 12 + [2.7, 2.7]
+    results = mod.evaluate_year_over_year_trends(df, _trend_config(config))
+    assert results.set_index("metric").loc["ppm", "status"] == "flagged"
+
+
+def test_one_month_needs_only_latest_pair(config: mod.AppConfig, tmp_path: Path) -> None:
+    cfg = replace(_trend_config(config, confirm_prev=False), output_dir=tmp_path)
+    cfg = _with_periods(cfg, ["Feb-2024", "Feb-2025"])
+    df = _trend_df([100.0] * 13 + [75.0]).iloc[[1, -1]]
+    results = mod.evaluate_year_over_year_trends(df, cfg)
+    report = mod.write_trend_log(results, cfg).read_text(encoding="utf-8")
+    assert "Route 101:" in report
+    assert "weekday_avg ↓ 25.0%" in report
+    assert "last year = 100" in report
+    assert "previous month" not in report
+
+
+@pytest.mark.parametrize("missing", ["Feb-2024", "Jun-2024", "Jan-2025"])
+def test_only_gaps_in_required_months_prevent_a_flag(config: mod.AppConfig, missing: str) -> None:
+    cfg = _with_periods(_trend_config(config), [p for p in _TREND_PERIODS if p != missing])
     df = _trend_df([100.0] * 12 + [80.0, 70.0])
-    full = replace(_trend_config(config), min_coverage=1.0)
-    assert not mod.detect_negative_trends_12m(df, full).empty
-
-    gapped = replace(full, periods={p: s for p, s in full.periods.items() if p != "Jun-2024"})
-    assert gapped.timeline == _TREND_PERIODS
-    assert mod.detect_negative_trends_12m(df[df["period"] != "Jun-2024"], gapped).empty
+    results = mod.evaluate_year_over_year_trends(df[df["period"] != missing], cfg)
+    expected = "flagged" if missing == "Jun-2024" else "insufficient"
+    assert results.set_index("metric").loc["weekday_avg", "status"] == expected
 
 
-# ---------------------------------------------------------------------------
-# write_trend_log
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("period", ["Jan-2024", "Feb-2024", "Jan-2025", "Feb-2025"])
+@pytest.mark.parametrize("excluded", ["*", ["101"]])
+def test_exclusions_apply_to_either_side_of_both_pairs(
+    config: mod.AppConfig, period: str, excluded: str | list[str]
+) -> None:
+    cfg = replace(_trend_config(config), exclude_data={period: excluded})
+    values = [100.0] * 12 + [80.0, 70.0]
+    df = pd.concat([_trend_df(values), _trend_df(values, "202")])
+    results = mod.evaluate_year_over_year_trends(df, cfg)
+    statuses = results[results["metric"] == "weekday_avg"].set_index("route")["status"]
+    assert statuses["101"] == "insufficient"
+    assert statuses["202"] == ("insufficient" if excluded == "*" else "flagged")
 
 
-def test_write_trend_log_empty_flags_creates_file(tmp_path: Path) -> None:
-    out = mod.write_trend_log(pd.DataFrame(), tmp_path)
-    assert out.exists()
-    assert "No negative trends" in out.read_text()
+@pytest.mark.parametrize("invalid", [0.0, -1.0, float("nan"), float("inf")])
+def test_unusable_prior_value_skips_only_affected_metric(
+    config: mod.AppConfig, tmp_path: Path, invalid: float
+) -> None:
+    cfg = replace(_trend_config(config), output_dir=tmp_path)
+    df = _trend_df([100.0] * 12 + [80.0, 70.0])
+    df.loc[1, "pph"] = invalid
+    results = mod.evaluate_year_over_year_trends(df, cfg)
+    report = mod.write_trend_log(results, cfg).read_text(encoding="utf-8")
+    assert "weekday_avg ↓ 30.0%" in report
+    assert "previous month ↓ 20.0%" in report
+    assert "Insufficient history" in report
+    assert "101 — pph" in report
+    assert "pph ↓" not in report
 
 
-def test_write_trend_log_with_flags_mentions_route(tmp_path: Path) -> None:
-    flags = pd.DataFrame(
-        {
-            "route": ["101"],
-            "metric": ["weekday_avg"],
-            "latest_value": [75.0],
-            "baseline_mean": [100.0],
-            "pct_change": [-25.0],
-            "window_months": [12],
-        }
-    )
-    out = mod.write_trend_log(flags, tmp_path)
-    content = out.read_text()
-    assert "101" in content
-    assert "weekday_avg" in content
-    assert "25.0%" in content
-
-
-def test_write_trend_log_returns_path(tmp_path: Path) -> None:
-    out = mod.write_trend_log(pd.DataFrame(), tmp_path)
-    assert isinstance(out, Path)
+def test_short_history_does_not_claim_no_declines(config: mod.AppConfig, tmp_path: Path) -> None:
+    cfg = _with_periods(_trend_config(config), _TREND_PERIODS[1:], output_dir=tmp_path)
+    df = _trend_df([100.0] * 12 + [80.0, 70.0]).iloc[1:]
+    results = mod.evaluate_year_over_year_trends(df, cfg)
+    out = mod.write_trend_log(results, cfg)
+    assert out == tmp_path / "NegativeTrendFlags.txt"
+    report = out.read_text(encoding="utf-8")
+    assert "Insufficient history" in report
+    assert "No negative trends" not in report
+    assert "101 — weekday_avg, pph, ppt, ppm" in report
 
 
 # ---------------------------------------------------------------------------
@@ -1560,11 +1570,16 @@ def test_main_warns_about_legacy_plot_sections_and_makes_no_charts(
     assert not list((tmp_path / "out").rglob("*.png"))
 
 
-def test_main_replays_run_log_into_new_folder(tmp_path: Path, restore_root_log_level: None) -> None:
+def test_main_replays_run_log_into_new_folder(
+    tmp_path: Path, restore_root_log_level: None, caplog: pytest.LogCaptureFixture
+) -> None:
     config_path = _write_project(tmp_path)
     assert mod.main(config_path) == 0
     out = tmp_path / "out"
     original_log = _run_log_text(out)
+    assert "Trend method: year-over-year" in original_log
+    assert "Ignoring [trend] min_coverage, rolling_window" in caplog.text
+    caplog.clear()
 
     # Replay from a moved copy of the log with the original config file gone.
     moved = tmp_path / "archive" / "runlog.txt"
@@ -1572,6 +1587,7 @@ def test_main_replays_run_log_into_new_folder(tmp_path: Path, restore_root_log_l
     shutil.copy(out / "ntd_monthly_summary_runlog.txt", moved)
     config_path.unlink()
     assert mod.main(moved) == 0
+    assert "Ignoring [trend] min_coverage, rolling_window" in caplog.text
 
     reruns = list(tmp_path.glob("out_rerun_*"))
     assert len(reruns) == 1
@@ -1757,8 +1773,8 @@ def test_manual_settings_match_file_mode(
         pd.testing.assert_frame_equal(
             pd.read_excel(tmp_path / "manual" / name), pd.read_excel(tmp_path / "out" / name)
         )
-    monkeypatch.setattr(mod, "MIN_COVERAGE", 2)
-    with pytest.raises(mod.ConfigError, match="coverage"):
+    monkeypatch.setattr(mod, "DECLINE_THRESH_PCT", 101)
+    with pytest.raises(mod.ConfigError, match="decline_thresh_pct"):
         mod.load_config()
 
 
