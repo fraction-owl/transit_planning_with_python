@@ -1,5 +1,9 @@
 """Process OTP-by-timepoint exports into monthly route/direction/variation deliverables.
 
+Deprecated for new analyses. Use otp_runtime_from_tides.py with --monthly-reports
+and --levels route_stop on trips_performed and stop_visits. Keep this script
+for archived vendor totals and reproducing the legacy variation reports.
+
 This script reads an OTP-by-timepoint CSV or joined TIDES Parquet file. It treats
 each unique (Short Route, Direction, Variation) as its own pattern. It converts the source data to
 a monthly grain (YYYY-MM) to avoid relying on potentially meaningless day-level dates in the
@@ -979,6 +983,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.info("Completed (no data processed — update CSV_PATH to proceed).")
         return 1
 
+    logging.warning(
+        "Legacy timepoint report. For new analyses use otp_runtime_from_tides.py "
+        "with --monthly-reports --levels route_stop and the two TIDES tables."
+    )
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
