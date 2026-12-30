@@ -158,7 +158,6 @@ transit_planning_with_python/
 │   │   └── uscensus_tiger_join_gpd.py
 │   ├── operations_tools/
 │   │   ├── otp_by_route.py
-│   │   ├── otp_by_timepoint_from_avl.py
 │   │   ├── otp_runtime.py
 │   │   ├── runtime_by_route.py
 │   │   ├── runtime_workflow.py
@@ -327,6 +326,7 @@ transit_planning_with_python/
 │   │   │   └── stop_usage.csv
 │   │   ├── tides/
 │   │   │   ├── stop_visits.csv
+│   │   │   ├── timepoint_otp_reference.csv
 │   │   │   └── trips_performed.csv
 │   │   ├── tods/
 │   │   │   ├── tods_bus_example/
@@ -420,7 +420,6 @@ transit_planning_with_python/
 │   ├── test_ntd_monthly_trends_export.py
 │   ├── test_open_gtfs_file.py
 │   ├── test_otp_by_route.py
-│   ├── test_otp_by_timepoint_from_avl.py
 │   ├── test_otp_runtime.py
 │   ├── test_pattern_map_exporter_gpd.py
 │   ├── test_peak_vehicle_requirement.py

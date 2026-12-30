@@ -69,7 +69,7 @@ For scheduled service and observed operations/ridership, analysis scripts should
 - **One OTP calculation.** `otp_runtime.py` is the reference for on-time performance. Other scripts that score OTP should give the same result for the same TIDES input.
 - **Keep the vendor input until the TIDES path matches it.** When an analysis script moves from a vendor export to TIDES, keep the vendor input working until a test shows that the TIDES path produces the same outputs, for example by converting a sample export and comparing the two runs. Then retire the vendor input and remove vendor terms such as `_from_avl` from the script's name.
 
-Existing exceptions include prepared CLEVER inputs for historical runs of `runtime_workflow.py` and vendor summaries in `otp_by_timepoint_from_avl.py`. See the [operations migration guide](PLANNING_RUNNER.md#update-saved-operations-commands-and-notebooks) for TIDES workflows and historical comparisons.
+Use the [historical checkout instructions](PLANNING_RUNNER.md#reproduce-a-historical-timepoint-report) to reproduce an archived vendor summary. Keep ordered timepoint reports on the shared OTP scoring path. See the [operations migration guide](PLANNING_RUNNER.md#update-saved-operations-commands-and-notebooks) for TIDES workflows and historical comparisons.
 
 ### Handling agency exports
 

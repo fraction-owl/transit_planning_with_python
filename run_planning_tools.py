@@ -1845,6 +1845,8 @@ def arguments(
             "all_day",
             "time_period",
         ]
+        if name == "otp":
+            args.append("--monthly-reports")
         if cfg["period_start"]:
             args += ["--start-date", cfg["period_start"], "--end-date", cfg["period_end"]]
         for d in inv.holidays:
