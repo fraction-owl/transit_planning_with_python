@@ -158,6 +158,13 @@ def test_zero_gtfs_matches_fails_with_audit(tmp_path: Path, feed: Path) -> None:
     audit = pd.read_csv(dest / "trip_match_audit.csv")
     assert audit.gtfs_trip_id.isna().all()
     assert set(audit.method) == {"block_conflict"}
+    # Even a failed match check should explain why re-exporting can be unnecessary.
+    check = pd.read_csv(dest / "data_collection_checklist.csv").iloc[0]
+    assert check.runtime_status == "REVIEW"
+    assert check.runtime_unmatched_routes == "A-1 | B"
+    assert pd.isna(check.runtime_missing_routes)
+    assert check.visits_status == "MISSING"
+    assert check.recommended_action == "Obtain stop events. Review runtime"
 
 
 def test_reject_frequency_templates(tmp_path: Path, feed: Path) -> None:
@@ -455,6 +462,15 @@ def test_explicit_gtfs_folder(
     assert daily.schedule_flag.tolist() == ["OK", "NO_RECORDS"]
     assert "dates outside all GTFS feed ranges: 2026-01-07" in caplog.text
     assert "No GTFS feed supplied" not in caplog.text
+    check = pd.read_csv(dest / "data_collection_checklist.csv")
+    assert check.schedule.tolist() == ["SCHEDULED", "NOT_SCHEDULED", "OUTSIDE_GTFS", "SCHEDULED"]
+    assert check.recommended_action.tolist() == [
+        "Obtain stop events",
+        "No scheduled service",
+        "Check GTFS dates",
+        "Obtain both reports",
+    ]
+    assert check.scheduled_routes.isna().tolist() == [False, False, True, False]
 
 
 @pytest.mark.parametrize("override", [False, True])
@@ -557,6 +573,19 @@ def test_sparse_months_default_parquet(
     daily = pd.read_csv(dest / "schedule_by_date.csv")
     assert daily.schedule_flag.value_counts().to_dict() == {"NO_RECORDS": 6, "OK": 2}
     assert daily.loc[daily.route_id == "A-1", "coverage_pct"].eq(0).all()
+    check = pd.read_csv(dest / "data_collection_checklist.csv")
+    assert (
+        check.service_date.tolist()
+        == pd.date_range("2026-01-01", "2026-02-28").strftime("%Y-%m-%d").tolist()
+    )
+    active = check[check.schedule.eq("SCHEDULED")]
+    assert active.visits_basis.eq("trips_with_visits").all()
+    assert active.visits_coverage_pct.tolist() == [50, 0, 50, 0]
+    assert active.runtime_status.tolist() == ["PARTIAL", "MISSING"] * 2
+    assert active.visits_status.tolist() == ["PARTIAL", "MISSING"] * 2
+    assert active.runtime_missing_routes.tolist() == ["A-1", "A-1 | B"] * 2
+    assert active.visits_missing_routes.equals(active.runtime_missing_routes)
+    assert active.recommended_action.eq("Obtain both reports").all()
     for name in ("coverage_by_date", "runtime_by_date", "trip_match_audit"):
         assert len(pd.read_csv(dest / f"{name}.csv")) == 2
     assert pd.read_csv(dest / "trip_match_summary.csv").records.tolist() == [2]
@@ -614,6 +643,15 @@ def test_schedule_threshold_and_service_groups(
     assert daily.runtime_records.tolist() == [2, 0]
     assert daily.coverage_pct.tolist() == [50, 0]
     assert daily.schedule_flag.tolist() == [flag, "NO_RECORDS"]
+    check = pd.read_csv(dest / "data_collection_checklist.csv")
+    assert check.runtime_status.tolist() == [
+        "REVIEW" if threshold > 50 else "OK",
+        "NOT_SCHEDULED",
+        "MISSING",
+    ]
+    assert check.visits_status.eq("DISABLED").all()
+    assert check.visits_coverage_pct.isna().all()
+    assert check.recommended_action.iloc[-1] == "Obtain runtime"
     assert "2026-01-07 route B" in caplog.text
     assert ("positive coverage below" in caplog.text) == (flag == "LOW_COVERAGE")
     assert "CLEVER input gaps for visits" not in caplog.text
@@ -898,6 +936,75 @@ def test_daily_timepoints_separate_from_runtime(
     assert visits.input_events.tolist() == [3, 4, 0, 0, 5]
     assert visits.observed.tolist() == [3, 4, 0, 0, 0]
     assert visits.comparison.eq("linked").all()
+    check = pd.read_csv(out / "data_collection_checklist.csv")
+    assert check.visits_status.tolist() == [
+        "REVIEW" if threshold else "OK",
+        "OK",
+        "MISSING",
+        "MISSING",
+        "REVIEW",
+    ]
+    assert check.visits_routes_present.tolist() == [1, 1, 0, 0, 1]
+    assert check.runtime_routes_present.tolist() == [1, 1, 1, 0, 0]
+    assert check.visits_coverage_pct.tolist() == events.coverage_pct.tolist()
+    assert check.runtime_coverage_pct.tolist() == trips.coverage_pct.tolist()
+    assert check.visits_unmatched_routes.iloc[-1] == "B"
+    assert pd.isna(check.visits_missing_routes.iloc[-1])
+    assert check.recommended_action.tolist() == [
+        "Review stop events" if threshold else "Accept",
+        "Accept",
+        "Obtain stop events",
+        "Obtain both reports",
+        "Obtain runtime. Review stop events",
+    ]
+
+
+@pytest.mark.parametrize("grouping", ["month", "route", "single"])
+def test_collection_checklist_mixed_bases(tmp_path: Path, feed: Path, grouping: str) -> None:
+    """A trip count and a call count must never be added into a single percentage."""
+    raw, dest = tmp_path / "in", tmp_path / "out"
+    raw.mkdir()
+    runtime().to_csv(raw / "runs.csv", index=False)
+    (raw / "visits.csv").write_text(
+        "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,Scheduled Passing Time\n"
+        "1/5/2026,100,A-1,01,1,X,1/6/2026 00:11,1/6/2026 00:10\n"
+        "1/5/2026,200,B,02,1,Y,1/5/2026 09:11,1/5/2026 09:10\n"
+    )
+    path = feed / "stop_times.txt"
+    times = pd.read_csv(path, dtype=str)
+    times["timepoint"] = times.trip_id.eq("002").astype(int)
+    times.to_csv(path, index=False)
+    args = [*CSV, "--folder", str(raw), "--output", str(dest), "--gtfs", str(feed)]
+    assert conversion.main([*args, "--output-grouping", grouping]) == 0
+    check = pd.read_csv(dest / "data_collection_checklist.csv")
+    assert len(check) == 1
+    row = check.iloc[0]
+    assert row.scheduled_routes == row.visits_routes_present == row.runtime_routes_present == 2
+    assert row.visits_basis == "mixed" and pd.isna(row.visits_coverage_pct)
+    assert row.runtime_coverage_pct == 100
+    assert row.visits_status == "REVIEW" and row.recommended_action == "Review stop events"
+    detail = pd.read_csv(dest / "daily_coverage.csv").set_index("basis")
+    assert detail.loc["timepoint_calls", "coverage_pct"] == 50
+    assert detail.loc["trips_with_visits", "coverage_pct"] == 100
+
+
+def test_checklist_missing_route_even_when_daily_total_passes(
+    tmp_path: Path, feed: Path, partial_timepoints: Path
+) -> None:
+    """A missing route and an unmatched route require different follow-up."""
+    dest = tmp_path / "out"
+    args = [*SINGLE_CSV, "--folder", str(partial_timepoints), "--output", str(dest)]
+    assert conversion.main([*args, "--gtfs", str(feed), "--min-coverage", "40"]) == 0
+    check = pd.read_csv(dest / "data_collection_checklist.csv")
+    day = check.iloc[1]
+    assert day.runtime_coverage_pct == 50 and day.visits_coverage_pct == 57.14
+    assert day.runtime_status == day.visits_status == "PARTIAL"
+    assert day.runtime_missing_routes == day.visits_missing_routes == "A-1"
+    assert day.recommended_action == "Obtain both reports"
+    last = check.iloc[-1]
+    assert last.visits_missing_routes == "A-1"
+    assert last.visits_unmatched_routes == "B"
+    assert last.recommended_action == "Obtain both reports. Review stop events"
 
 
 @pytest.mark.parametrize("source", ["manual", "path", "cli", "file"])
@@ -946,6 +1053,10 @@ def test_non_revenue_exclusions(
         "STRGR": {"runtime_rows": 1, "visit_rows": 1, "gtfs_trips": 0},
     }
     assert pd.read_csv(dest / "source_files.csv").non_revenue_rows.sum() == 2
+    check = pd.read_csv(dest / "data_collection_checklist.csv")
+    assert check.scheduled_routes.eq(1).all()
+    assert set(check.runtime_missing_routes.dropna()) == {"B"}
+    assert set(check.visits_missing_routes.dropna()) == {"B"}
     assert sorted(p.name for p in dest.glob("*_route_*.csv")) == [
         "stop_visits_route_B.csv",
         "trips_performed_route_B.csv",
@@ -998,6 +1109,10 @@ def test_visits_only_daily_volumes(
     assert "visits: Low coverage" in caplog.text
     assert "CLEVER input gaps for runtime" not in caplog.text
     assert not (out / "schedule_by_date.csv").exists()
+    check = pd.read_csv(out / "data_collection_checklist.csv")
+    assert check.runtime_status.eq("DISABLED").all()
+    assert check.visits_comparison.eq("volume").all()
+    assert check.visits_status.tolist() == ["REVIEW", "OK", "MISSING", "MISSING", "OK"]
 
 
 def test_timepoint_clock_does_not_credit_known_ordinary_stop(
@@ -1034,6 +1149,19 @@ def test_no_feed_warns_only_for_missing_input_dates(
     assert "Low coverage" not in caplog.text and "0% coverage" not in caplog.text
     assert not (out / "daily_coverage.csv").exists()
     assert not (out / "timepoints_by_date.csv").exists()
+    check = pd.read_csv(out / "data_collection_checklist.csv").set_index("service_date")
+    assert len(check) == (7 if explicit else 5)
+    assert check.schedule.eq("NO_GTFS").all()
+    assert (
+        check[["scheduled_routes", "runtime_coverage_pct", "visits_coverage_pct"]]
+        .isna()
+        .all()
+        .all()
+    )
+    assert check.loc["2026-01-05", "recommended_action"] == "Input present"
+    assert check.loc["2026-01-07", "recommended_action"] == "Check for stop events"
+    assert check.loc["2026-01-08", "recommended_action"] == "Check for both reports"
+    assert check.loc["2026-01-09", "recommended_action"] == "Check for runtime"
 
 
 @pytest.mark.parametrize("grouping", ["month", "single", "route"])

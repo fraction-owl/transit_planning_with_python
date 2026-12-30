@@ -5,6 +5,8 @@ This file includes both converters. Select either table or both. Omitting GTFS
 leaves scheduled trip IDs blank and limits daily checks to missing data. With GTFS,
 runtime trips and timepoint observations have separate coverage warnings. Visits
 alone can be compared by volume but cannot establish individual trip matches.
+Start with data_collection_checklist.csv to find missing reports and route IDs
+by date. Check the routes with input but no GTFS matches before exporting again.
 Point GTFS_PATH or --gtfs to a folder of ZIPs with non-overlapping service dates.
 If overlapping schedules disagree, specify dated signup windows in a CSV. Parquet requires
 pyarrow. For data files only, select --no-diagnostics --no-run-log.
@@ -1184,7 +1186,7 @@ class RouteExclusions:
 
 def read_feed(
     path: Path, crosswalk_path: Path | None = None, exclusions: RouteExclusions | None = None
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Read the schedule, retaining GTFS hours after midnight and exact identifiers."""
     tables = feed_tables(
         path,
@@ -1279,7 +1281,7 @@ def read_feed(
             schedule[["route_id", "service_id", "trip_id", "block_id"]]
         )
         schedule["source_id"] = lookup.reindex(index).fillna("").to_numpy()
-    return schedule, cal, exceptions
+    return schedule, cal, exceptions, info
 
 
 def signup_windows(gtfs: Path, days: set[str]) -> list[tuple[Path, str, list[str]]]:
@@ -1349,6 +1351,19 @@ def gtfs_input(value: Path | str | Sequence[Path | str] | None) -> Path | list[P
     return paths[0] if len(paths) == 1 else paths
 
 
+def feed_span(cal: pd.DataFrame, exc: pd.DataFrame, info: pd.DataFrame) -> tuple[str, str]:
+    """Separate dates outside the feed from dates with no scheduled service."""
+    bounds = []
+    if not cal.empty:
+        bounds.append((cal.start_date.min(), cal.end_date.max()))
+    if not exc.empty:
+        bounds.append((exc.date.min(), exc.date.max()))
+    limits = info.iloc[0] if len(info) == 1 else {}
+    starts = limits.get("feed_start_date") or min((a for a, _ in bounds), default="")
+    ends = limits.get("feed_end_date") or max((b for _, b in bounds), default="")
+    return starts, ends
+
+
 def combined_schedules(
     feeds: list[Path],
     days: set[str],
@@ -1357,6 +1372,7 @@ def combined_schedules(
     *,
     discovered: bool = False,
     exclusions: RouteExclusions | None = None,
+    outside_feed: set[str] | None = None,
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
     """Use calendar dates and require agreement on overlapping active schedules."""
     fields = [
@@ -1394,23 +1410,15 @@ def combined_schedules(
             pd.DataFrame(columns=["date", "service_id", "exception_type"]),
         )
         info = meta.get("feed_info", pd.DataFrame())
-        limits = info.iloc[0] if len(info) == 1 else {}
-        bounds = []
-        if not cal.empty:
-            bounds.append((cal.start_date.min(), cal.end_date.max()))
-        if not exc.empty:
-            bounds.append((exc.date.min(), exc.date.max()))
-        if not bounds:
+        if cal.empty and exc.empty:
             raise ValueError(f"{path.name} has no GTFS calendar dates.")
-        # A feed can explicitly cover days without scheduled service.
-        starts = limits.get("feed_start_date") or min(first for first, _ in bounds)
-        ends = limits.get("feed_end_date") or max(last for _, last in bounds)
+        starts, ends = feed_span(cal, exc, info)
         eligible = [day for day, key in date_keys.items() if starts <= key <= ends]
         if not eligible:
             continue
         uncovered.difference_update(eligible)
         logger.info("Checking GTFS %s for %s through %s", path.name, eligible[0], eligible[-1])
-        schedule, _, _ = read_feed(path, crosswalk_path, exclusions)
+        schedule, _, _, _ = read_feed(path, crosswalk_path, exclusions)
         if routes:
             schedule = schedule.loc[schedule.route_id.isin(routes)]
         cache = {}
@@ -1431,6 +1439,8 @@ def combined_schedules(
             plans[day] = plan
             sources.setdefault(day, []).append(path.name)
     if uncovered:
+        if outside_feed is not None:
+            outside_feed.update(uncovered)
         logger.warning(
             "Cannot check scheduled coverage for dates outside all GTFS feed ranges: %s",
             date_ranges(uncovered),
@@ -1448,10 +1458,13 @@ def active_schedules(
     routes: set[str],
     crosswalk_path: Path | None,
     exclusions: RouteExclusions | None = None,
+    outside_feed: set[str] | None = None,
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
     """Read each selected feed once and yield its active trips in service-date order."""
     if isinstance(gtfs, list):
-        yield from combined_schedules(gtfs, days, routes, crosswalk_path, exclusions=exclusions)
+        yield from combined_schedules(
+            gtfs, days, routes, crosswalk_path, exclusions=exclusions, outside_feed=outside_feed
+        )
         return
     if gtfs.is_dir() and not (gtfs / "trips.txt").is_file():
         archives = sorted(
@@ -1461,15 +1474,24 @@ def active_schedules(
         )
         if archives:
             yield from combined_schedules(
-                archives, days, routes, crosswalk_path, discovered=True, exclusions=exclusions
+                archives,
+                days,
+                routes,
+                crosswalk_path,
+                discovered=True,
+                exclusions=exclusions,
+                outside_feed=outside_feed,
             )
             return
     for path, signup, selected in signup_windows(gtfs, days):
-        schedule, cal, exceptions = read_feed(path, crosswalk_path, exclusions)
+        schedule, cal, exceptions, info = read_feed(path, crosswalk_path, exclusions)
+        starts, ends = feed_span(cal, exceptions, info)
         if routes:
             schedule = schedule.loc[schedule.route_id.isin(routes)]
         for day in selected:
             ids = active_days(cal, exceptions, day)
+            if outside_feed is not None and not starts <= day.replace("-", "") <= ends:
+                outside_feed.add(day)
             yield day, signup, schedule[schedule.service_id.isin(ids)]
 
 
@@ -1507,6 +1529,9 @@ class Audit:
         self.visit_counts: Counter[tuple] = Counter()
         self.visit_input: Counter[tuple] = Counter()
         self.actual_visit_dates: set[str] = set()
+        self.runtime_dates: set[str] = set()
+        self.outside_feed: set[str] = set()
+        self.collection: dict[str, dict] = defaultdict(dict)
         self.quarantined: Counter[str] = Counter()
         self.intervals: Counter[str] = Counter()
 
@@ -2451,6 +2476,7 @@ def convert_batch(
         if pairs:
             logger.warning("Retained %d route/date pairs without GTFS service.", len(pairs))
     if not tr.empty:
+        summary.runtime_dates.update(tr.service_date.unique())
         if args.planning_times and paired:
             if sv.empty:
                 # Keep the paired schema and leave unverified planning clocks blank.
@@ -2566,7 +2592,9 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
                     date_ranges(missing),
                 )
         schedules = (
-            active_schedules(args.gtfs, days, set(args.routes), args.crosswalk, exclusions)
+            active_schedules(
+                args.gtfs, days, set(args.routes), args.crosswalk, exclusions, summary.outside_feed
+            )
             if args.gtfs
             else ((day, "", pd.DataFrame()) for day in sorted(days))
         )
@@ -2591,6 +2619,10 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
         )
     if summary.visit_plan:
         visit_reports(summary, args, dest)
+    if args.gtfs and args.trips_performed:
+        schedule_reports(summary, args, dest)
+    if args.diagnostics:
+        write_checklist(summary, days, args, dest)
     if args.trips_performed:
         if not summary.routes:
             raise ValueError("No usable runtime trips. Check dated start times and TripID.")
@@ -2660,7 +2692,12 @@ def flag_coverage(rows: pd.DataFrame, hits: pd.Series, threshold: float) -> None
 
 
 def coverage_warnings(
-    rows: pd.DataFrame, field: str, report: str, args: argparse.Namespace, dest: Path
+    rows: pd.DataFrame,
+    field: str,
+    report: str,
+    args: argparse.Namespace,
+    dest: Path,
+    summary: Audit,
 ) -> None:
     """Flag both aggregate days and individual routes without mixing trips and calls."""
     flag_coverage(rows, rows[field], args.min_coverage)
@@ -2670,6 +2707,8 @@ def coverage_warnings(
     by_date["comparison"] = "linked" if args.trips_performed else "volume"
     flag_coverage(by_date, by_date.observed, args.min_coverage)
     append_csv(by_date, dest / "daily_coverage.csv")
+    if args.diagnostics:
+        record_collection(summary, rows, by_date, report)
 
     labels = {
         "scheduled_trips": "matched trips",
@@ -2721,6 +2760,120 @@ def coverage_warnings(
         )
 
 
+def record_collection(
+    summary: Audit, rows: pd.DataFrame, by_date: pd.DataFrame, report: str
+) -> None:
+    """Use pre-match presence for collection and scheduled coverage for review."""
+    field = "runtime_records" if report == "runtime" else "input_events"
+    daily = {day: group for day, group in by_date.groupby("service_date")}
+    for day, routes in rows.loc[rows.scheduled.gt(0)].groupby("service_date"):
+        present = routes[field].gt(0)
+        missing = sorted(routes.loc[~present, "route_id"])
+        unmatched = sorted(routes.loc[present & routes.schedule_flag.eq("NO_RECORDS"), "route_id"])
+        totals = daily[day]
+        if not present.any():
+            status = "MISSING"
+        elif missing:
+            status = "PARTIAL"
+        elif unmatched or not totals.schedule_flag.eq("OK").all():
+            status = "REVIEW"
+        else:
+            status = "OK"
+        item = summary.collection[str(day)]
+        item["scheduled_routes"] = len(routes)
+        item[f"{report}_status"] = status
+        item[f"{report}_routes_present"] = int(present.sum())
+        item[f"{report}_missing_routes"] = " | ".join(missing)
+        item[f"{report}_unmatched_routes"] = " | ".join(unmatched)
+        # Trips with visits and individual calls have incompatible denominators.
+        if len(totals) == 1:
+            item[f"{report}_coverage_pct"] = totals.coverage_pct.iloc[0]
+        if report == "visits":
+            item["visits_basis"] = totals.basis.iloc[0] if len(totals) == 1 else "mixed"
+            item["visits_comparison"] = totals.comparison.iloc[0]
+
+
+def collection_action(item: dict) -> str:
+    """Prioritize obtaining missing inputs, then reviewing coverage or linkage."""
+    if item["schedule"] == "OUTSIDE_GTFS":
+        return "Check GTFS dates"
+    if item["schedule"] == "NOT_SCHEDULED":
+        return "No scheduled service"
+    obtain, review = [], []
+    for report, label in (("runtime", "runtime"), ("visits", "stop events")):
+        status = item[f"{report}_status"]
+        if status in ("MISSING", "PARTIAL"):
+            obtain.append(label)
+        if status == "REVIEW" or item.get(f"{report}_unmatched_routes"):
+            review.append(label)
+    actions = []
+    if obtain:
+        verb = "Check for" if item["schedule"] == "NO_GTFS" else "Obtain"
+        actions.append(f"{verb} " + ("both reports" if len(obtain) == 2 else obtain[0]))
+    if review:
+        actions.append("Review " + ("both reports" if len(review) == 2 else review[0]))
+    if actions:
+        return ". ".join(actions)
+    return "Input present" if item["schedule"] == "NO_GTFS" else "Accept"
+
+
+def write_checklist(summary: Audit, days: set[str], args: argparse.Namespace, dest: Path) -> None:
+    """Emit one collection decision for each date, even without a usable schedule."""
+    columns = [
+        "service_date",
+        "recommended_action",
+        "runtime_status",
+        "runtime_coverage_pct",
+        "visits_status",
+        "visits_coverage_pct",
+        "scheduled_routes",
+        "runtime_routes_present",
+        "visits_routes_present",
+        "runtime_missing_routes",
+        "visits_missing_routes",
+        "runtime_unmatched_routes",
+        "visits_unmatched_routes",
+        "schedule",
+        "visits_basis",
+        "visits_comparison",
+    ]
+    reports = [
+        ("runtime", args.trips_performed, summary.runtime_dates),
+        ("visits", args.stop_visits, summary.actual_visit_dates),
+    ]
+    checklist = []
+    for day in sorted(days):
+        item = summary.collection[day]
+        item["service_date"] = day
+        if not args.gtfs:
+            item["schedule"] = "NO_GTFS"
+        elif item.get("scheduled_routes"):
+            item["schedule"] = "SCHEDULED"
+        elif day in summary.outside_feed:
+            item["schedule"] = "OUTSIDE_GTFS"
+        else:
+            item["schedule"] = "NOT_SCHEDULED"
+            item["scheduled_routes"] = 0
+        for report, enabled, dates in reports:
+            key = f"{report}_status"
+            if not enabled:
+                item[key] = "DISABLED"
+            elif item["schedule"] == "NOT_SCHEDULED":
+                item[key] = "NOT_SCHEDULED"
+            elif item["schedule"] != "SCHEDULED":
+                item[key] = "PRESENT" if day in dates else "MISSING"
+        item["recommended_action"] = collection_action(item)
+        checklist.append(item)
+    with (dest / "data_collection_checklist.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(checklist)
+    logger.info(
+        "Collection actions by date in data_collection_checklist.csv: %s",
+        dict(Counter(row["recommended_action"] for row in checklist)),
+    )
+
+
 def visit_reports(summary: Audit, args: argparse.Namespace, dest: Path) -> None:
     """Report observed stops separately from runtime matches, including missing dates."""
     rows = pd.DataFrame(
@@ -2740,7 +2893,7 @@ def visit_reports(summary: Audit, args: argparse.Namespace, dest: Path) -> None:
             "For routes without explicit GTFS timepoints, comparing trips with at least "
             "one actual visit to scheduled trips."
         )
-    coverage_warnings(rows, "observed", "visits", args, dest)
+    coverage_warnings(rows, "observed", "visits", args, dest, summary)
     summary.visit_flags.update(rows.schedule_flag)
     rows.to_csv(dest / "timepoints_by_date.csv", index=False)
 
@@ -2760,7 +2913,7 @@ def schedule_reports(summary: Audit, args: argparse.Namespace, dest: Path) -> No
         ],
     )
     daily["basis"] = "scheduled_trips"
-    coverage_warnings(daily, "distinct_matched_slots", "runtime", args, dest)
+    coverage_warnings(daily, "distinct_matched_slots", "runtime", args, dest, summary)
     summary.flags.update(daily.schedule_flag)
     daily.drop(columns="basis").to_csv(dest / "schedule_by_date.csv", index=False)
 
@@ -2837,7 +2990,6 @@ def finish_coverage(summary: Audit, args: argparse.Namespace, dest: Path) -> Non
     ].to_csv(dest / "route_coverage.csv")
     checks = pd.concat(summary.checks).groupby(level=0).sum()
     checks.to_csv(dest / "trip_match_summary.csv")
-    schedule_reports(summary, args, dest)
     if counts.gtfs_matches.sum() == 0:
         raise ValueError(
             "Zero GTFS matches. Check trip_match_audit.csv and the feed dates before OTP."

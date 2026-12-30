@@ -658,6 +658,43 @@ filename for each version. Check `unmatched_visits.csv` for visits left without
 a runtime trip. The excluded records cannot count as matched GTFS service.
 An empty output group still returns an error.
 
+### Collect missing CLEVER reports
+
+Start with `data_collection_checklist.csv` in the output folder. With diagnostics
+enabled, the converter writes one row per calendar date in the requested or
+inferred window, regardless of output grouping. Filter to your intended sample
+dates and use `recommended_action` to decide which exports to check next.
+`runtime` means Event Runtime Analysis and `visits` means Stop Visit Events.
+The two reports have separate statuses, coverage percentages and route lists.
+
+| Status | What the collector should check |
+| --- | --- |
+| `MISSING` | No scheduled route has usable input for this report. Check the date and export filters. |
+| `PARTIAL` | Some scheduled routes have usable input. Check the remaining IDs in `runtime_missing_routes` or `visits_missing_routes`, even when the daily percentage passes. |
+| `REVIEW` | All routes have input, but daily coverage is below the configured threshold or a route has zero matches. Check the detailed audits before downloading again. |
+| `OK` | All scheduled routes have input and at least one observation counted toward coverage. Daily coverage passes for each measurement basis. Individual routes may still be below threshold. |
+
+`scheduled_routes` counts routes with active service after route filters.
+`runtime_routes_present` counts those with retained runtime records, and
+`visits_routes_present` counts those with actual timepoint observations before
+trip matching. The two `*_unmatched_routes` columns list supplied routes with
+zero linked observations. A date can need both collection and review. Route
+lists use ` | ` between IDs. Import these columns as text to keep leading zeros.
+Check `source_files.csv` for rejected inputs before concluding an export was
+omitted. An absent record does not prove a trip was canceled.
+
+For example, if runtime passes and just two of 88 scheduled routes have visits,
+obtain the missing stop events. If all 88 have visits and daily coverage is 79%
+at an 80% threshold, review the coverage and matching details first.
+
+Visits alone use `volume` comparison. If the date mixes timepoint calls and
+trips with visits, `visits_basis` is `mixed`. The combined percentage stays
+blank and `daily_coverage.csv` gives the separate rates. A disabled report is
+marked `DISABLED`. Without GTFS, the checklist shows only `PRESENT` or `MISSING`
+for each enabled report, with no expected route counts or percentages.
+`OUTSIDE_GTFS` means check feed dates first. `NOT_SCHEDULED` means no selected
+service is scheduled on a date within the feed.
+
 ### Check CLEVER coverage against scheduled service
 
 Supply `--gtfs`, `--start` and `--end` to audit the full period, including the
