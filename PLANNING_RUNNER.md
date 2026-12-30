@@ -555,11 +555,28 @@ remain, so anyone holding the driver roster could still link a trip to a driver.
 source exports and earlier outputs are not changed.
 
 Use `--no-stop-visits` for runtime alone. Parquet needs PyArrow and tries Zstandard,
-Snappy, gzip and finally uncompressed output. A folder of ZIPs uses the feeds'
-calendars and exceptions. Overlapping feeds must agree on service IDs and the trip
-matching fields for the selected routes. Resolve conflicts with a dated signup CSV.
+Snappy, gzip and finally uncompressed output.
+
+For multiple feeds, select the ZIPs or extracted feed folders in the notebook.
+
+```python
+GTFS_PATH = [Path("feeds/winter.zip"), Path("feeds/summer.zip")]
+START_DATE = "2026-01-01"
+END_DATE = "2026-12-31"
+```
+
+The command-line equivalent is `--gtfs feeds/winter.zip feeds/summer.zip`. You can
+also point to a folder of ZIPs. Calendars and exceptions determine service dates.
+The converter counts agreeing overlaps once. Overlapping feeds must agree on
+service IDs and trip matching fields for selected routes. Resolve conflicts with a
+single dated signup CSV using confirmed service dates. In a notebook, check
+`exit_code` after running the cell. Use a fresh output folder after a failed run.
+
 Diagnostics include `rejected_runtime.csv` and `rejected_visits.csv` when missing
-vehicles exclude rows. Check those files before interpreting a gap as missed service.
+vehicles exclude rows. The converter counts these rows before deduplication, so
+overlapping exports can repeat them. The log shows how many duplicate normalized
+source rows were removed from each retained report. Conflicting records with the
+same performed trip or visit key still stop the conversion.
 
 ### Check CLEVER coverage against scheduled service
 
@@ -568,6 +585,12 @@ first and last days of a sparse sample. Otherwise the date range runs from the
 first retained service date through the last. The GTFS calendar and exceptions
 determine which trips count. Restrict the comparison with `--routes` if you only
 exported selected routes. These comparisons require runtime records.
+
+Before matching, the log lists calendar dates with no retained CLEVER rows
+separately for runtime and visit inputs. These ranges can include days without
+scheduled service. After matching, a separate warning lists all GTFS service
+dates with zero matched trips across the selected routes. Check individual
+routes even on dates with some matches.
 
 - `schedule_by_date.csv` divides distinct matched GTFS trips by scheduled trips
   for each route and service date. Two vehicles reporting the same departure

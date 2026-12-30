@@ -616,3 +616,129 @@ def test_invalid_coverage_configuration(tmp_path: Path, bad: list[str]) -> None:
         == 2
     )
     assert not (tmp_path / "dest").exists()
+
+
+@pytest.mark.parametrize("notebook", [True, False])
+def test_feed_list_with_repeated_exports_and_date_gaps(
+    tmp_path: Path,
+    feed: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    notebook: bool,
+) -> None:
+    """Explicit feeds can agree on an overlap without duplicating any slot or observation."""
+    from zipfile import ZipFile
+
+    raw, dest = tmp_path / "raw", tmp_path / "out"
+    paths = [tmp_path / "old.zip", tmp_path / "new.zip"]
+    for path, dates in zip(paths, (["20260105", "20260106"], ["20260106", "20260108"])):
+        with ZipFile(path, "w") as archive:
+            for source in feed.iterdir():
+                if source.name == "calendar_dates.txt":
+                    archive.writestr(
+                        source.name,
+                        "service_id,date,exception_type\n"
+                        + "".join(f"W,{day},1\n" for day in dates),
+                    )
+                else:
+                    archive.write(source, source.name)
+    for sub in ("original", "repeat"):
+        folder = raw / sub
+        folder.mkdir(parents=True)
+        runtime().iloc[[1]].to_csv(folder / "runtime.csv", index=False)
+        (folder / "visits.csv").write_text(
+            "Date,Trip,Route,Vehicle,Timepoint Order,Timepoint ID,Actual Time,"
+            "Scheduled Passing Time\n"
+            "1/5/2026,200,B,02,1,005,1/5/2026 09:11,1/5/2026 09:10\n"
+        )
+    args = [
+        *CSV,
+        "--folder",
+        str(raw),
+        "--output",
+        str(dest),
+        "--routes",
+        "B",
+        "--start",
+        "2026-01-05",
+        "--end",
+        "2026-01-08",
+    ]
+    if notebook:
+        monkeypatch.setattr(conversion, "GTFS_PATH", paths)
+    else:
+        args.extend(["--gtfs", *map(str, paths)])
+    assert conversion.main(args) == 0
+    for table in ("trips_performed", "stop_visits"):
+        assert len(pd.read_csv(dest / f"{table}_2026-01.csv")) == 1
+    daily = pd.read_csv(dest / "schedule_by_date.csv")
+    assert daily.service_date.tolist() == ["2026-01-05", "2026-01-06", "2026-01-08"]
+    assert daily.scheduled.tolist() == [1, 1, 1]
+    assert daily.distinct_matched_slots.tolist() == [1, 0, 0]
+    assert "2026-01-06 through 2026-01-08" in caplog.text
+    assert (
+        "No matched trips on 2 GTFS service dates across all selected routes: "
+        "2026-01-06, 2026-01-08" in caplog.text
+    )
+    for kind in ["runtime", "visits"]:
+        assert f"{kind}: 2 files, 1 duplicate source row removed" in caplog.text
+    log = (dest / "trips_performed_2026-01_runlog.txt").read_text()
+    assert "Duplicate source rows removed runtime 1, visits 1" in log
+
+
+def test_missing_gtfs_path_fails_before_source_scan(
+    tmp_path: Path,
+    feed: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    dest = tmp_path / "out"
+    monkeypatch.setattr(conversion, "GTFS_PATH", [feed, tmp_path / "missing.zip"])
+    assert conversion.main(["--folder", str(tmp_path / "raw"), "--output", str(dest)]) == 2
+    assert "missing.zip" in caplog.text and not dest.exists()
+
+
+def test_input_gaps_visible_before_overlap_failure(
+    tmp_path: Path,
+    feed: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from shutil import copytree
+
+    other = copytree(feed, tmp_path / "other")
+    trips_path = other / "trips.txt"
+    trips_path.write_text(trips_path.read_text().replace("loop", "changed"))
+    monkeypatch.setattr(conversion, "GTFS_PATH", [str(feed), str(other)])
+    raw, dest = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    runtime().to_csv(raw / "runtime.csv", index=False)
+    assert (
+        conversion.main(
+            [
+                *CSV,
+                "--folder",
+                str(raw),
+                "--output",
+                str(dest),
+                "--start",
+                "2026-01-01",
+                "--end",
+                "2026-02-04",
+            ]
+        )
+        == 1
+    )
+    assert "2026-01-01 through 2026-01-04" in caplog.text
+    assert "2026-01-06 through 2026-01-31, 2026-02-01 through 2026-02-04" in caplog.text
+    assert "Conflicting GTFS schedules on 2026-01-05" in caplog.text
+    assert not list(dest.glob("trips_performed*.csv"))
+
+
+def test_one_item_feed_list_keeps_signup_manifest(tmp_path: Path, feed: Path) -> None:
+    manifest = tmp_path / "windows.csv"
+    manifest.write_text("signup,start_date,end_date,gtfs\njanuary,2026-01-01,2026-01-31,gtfs\n")
+    assert conversion.gtfs_input([str(manifest)]) == manifest
+    assert conversion.gtfs_input([feed]) == feed
+    with pytest.raises(ValueError, match="by itself"):
+        conversion.gtfs_input([manifest, feed])

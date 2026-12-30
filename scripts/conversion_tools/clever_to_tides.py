@@ -3,7 +3,7 @@
 Run from run_planning_tools.py or with --folder and a fresh --output directory.
 This file includes both converters. Select either table or both. Omitting GTFS
 leaves scheduled trip IDs blank. For visits alone GTFS checks route/date coverage.
-Use a directory of feed ZIPs for calendar-based matching. If overlapping
+Use a list of feeds or a directory of ZIPs for calendar-based matching. If overlapping
 schedules disagree, specify dated signup windows in a CSV. Parquet requires
 pyarrow. For data files only, select --no-diagnostics --no-run-log.
 The source export dates and folder labels do not determine service dates or routes.
@@ -48,7 +48,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import List, Optional, Sequence
 from urllib.parse import quote
-from zipfile import ZipFile
+from zipfile import ZipFile, is_zipfile
 
 import pandas as pd
 
@@ -57,7 +57,7 @@ import pandas as pd
 # =============================================================================
 # === BEGIN CONFIG ===
 INPUT_DIR: Path | None = None  # Nested Event Runtime Analysis and Stop Visit Events
-GTFS_PATH: Path | None = None  # Feed ZIP, directory or signup CSV
+GTFS_PATH: Path | list[Path] | None = None  # ZIP, folder, list of feeds or dated signup CSV
 OUTPUT_DIR: Path | None = None  # Empty destination outside the export tree
 CROSSWALK_PATH: Path | None = None
 SPLIT_FOLDERS = False
@@ -1224,10 +1224,42 @@ def signup_windows(gtfs: Path, days: set[str]) -> list[tuple[Path, str, list[str
     return windows
 
 
-def zip_schedules(
-    archives: list[Path], days: set[str], routes: set[str], crosswalk_path: Path | None
+def gtfs_input(value: Path | str | Sequence[Path | str] | None) -> Path | list[Path] | None:
+    """Validate notebook and CLI paths before scanning potentially large CLEVER exports."""
+    if value is None:
+        return None
+    entries = value if isinstance(value, (list, tuple)) else [value]
+    if not entries:
+        raise ValueError("GTFS_PATH is empty. Supply a feed or use None to skip GTFS.")
+    paths = []
+    for entry in entries:
+        if not isinstance(entry, (str, Path)) or not str(entry).strip():
+            raise ValueError("GTFS_PATH must contain paths to ZIPs or extracted feed folders.")
+        path = Path(entry).expanduser()
+        if not path.is_dir():
+            if not path.is_file():
+                raise ValueError(f"GTFS path not found: {path}. Check GTFS_PATH or --gtfs.")
+            if path.suffix.lower() == ".csv":
+                if len(entries) > 1:
+                    raise ValueError(
+                        "Supply a dated signup CSV by itself, separate from feed paths."
+                    )
+            elif not is_zipfile(path):
+                raise ValueError(f"Expected a GTFS ZIP, extracted folder or signup CSV: {path}")
+        if path not in paths:
+            paths.append(path)
+    return paths[0] if len(paths) == 1 else paths
+
+
+def combined_schedules(
+    feeds: list[Path],
+    days: set[str],
+    routes: set[str],
+    crosswalk_path: Path | None,
+    *,
+    discovered: bool = False,
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
-    """Compare only the fields consumed by reconcile, including exact trip IDs."""
+    """Use calendar dates and require agreement on overlapping active schedules."""
     fields = [
         "route_id",
         "trip_id",
@@ -1242,10 +1274,12 @@ def zip_schedules(
     empty = pd.DataFrame(columns=fields)
     plans: dict[str, pd.DataFrame] = {}
     sources: dict[str, list[str]] = {}
-    for path in archives:
+    for path in feeds:
         # Avoid loading potentially large stop_times files for historical signups.
         meta = feed_tables(path, ("calendar", "calendar_dates", "feed_info"))
         if not {"calendar", "calendar_dates"}.intersection(meta):
+            if not discovered:
+                raise ValueError(f"{path} has no GTFS calendar. Check the selected feed paths.")
             with ZipFile(path) as z:
                 if any(Path(n).name == "trips.txt" for n in z.namelist()):
                     raise ValueError(f"{path.name} has trips but no GTFS calendar.")
@@ -1291,8 +1325,7 @@ def zip_schedules(
             plan = cache[services]
             if day in plans and not plans[day].equals(plan):
                 raise ValueError(
-                    f"Conflicting GTFS schedules on {day} for selected routes "
-                    f"({', '.join(sorted(routes))}) in {sources[day][0]} and {path.name}. "
+                    f"Conflicting GTFS schedules on {day} in {sources[day][0]} and {path.name}. "
                     "Set GTFS_PATH to a signup CSV with signup,start_date,end_date,gtfs "
                     "using confirmed dates, or set GTFS_PATH = None to skip GTFS."
                 )
@@ -1300,15 +1333,18 @@ def zip_schedules(
             sources.setdefault(day, []).append(path.name)
     overlaps = sum(len(names) > 1 for names in sources.values())
     if overlaps:
-        logger.info("Overlapping ZIPs agreed on matching fields for %d dates.", overlaps)
+        logger.info("Overlapping GTFS feeds agreed on matching fields for %d dates.", overlaps)
     for day in sorted(days):
         yield day, " | ".join(sources.get(day, [])), plans.get(day, empty)
 
 
 def active_schedules(
-    gtfs: Path, days: set[str], routes: set[str], crosswalk_path: Path | None
+    gtfs: Path | list[Path], days: set[str], routes: set[str], crosswalk_path: Path | None
 ) -> Iterator[tuple[str, str, pd.DataFrame]]:
     """Read each selected feed once and yield its active trips in service-date order."""
+    if isinstance(gtfs, list):
+        yield from combined_schedules(gtfs, days, routes, crosswalk_path)
+        return
     if gtfs.is_dir() and not (gtfs / "trips.txt").is_file():
         archives = sorted(
             p
@@ -1316,7 +1352,7 @@ def active_schedules(
             if p.is_file() and p.suffix.lower() == ".zip" and not p.name.startswith((".", "~$"))
         )
         if archives:
-            yield from zip_schedules(archives, days, routes, crosswalk_path)
+            yield from combined_schedules(archives, days, routes, crosswalk_path, discovered=True)
             return
     for path, signup, selected in signup_windows(gtfs, days):
         schedule, cal, exceptions = read_feed(path, crosswalk_path)
@@ -1657,14 +1693,29 @@ def parse_times(col: pd.Series) -> pd.Series:
     return parsed
 
 
+def date_ranges(days: set[str]) -> str:
+    """List every missing date, compressing consecutive dates within each month."""
+    ranges = []
+    start = last = ""
+    for day in sorted(days):
+        if last and (day[:7] != last[:7] or int(day[-2:]) != int(last[-2:]) + 1):
+            ranges.append(start if start == last else f"{start} through {last}")
+            start = ""
+        start = start or day
+        last = day
+    if last:
+        ranges.append(start if start == last else f"{start} through {last}")
+    return ", ".join(ranges)
+
+
 class Reports:
     """Keep normalized rows together by service month, independent of source filenames."""
 
     def __init__(self, monthly_dir: Path | None) -> None:
         """Use temporary disk storage for monthly conversion."""
         self.monthly_dir = monthly_dir
-        self.days: set[str] = set()
-        self.kinds: set[str] = set()
+        self.dates: dict[str, set[str]] = defaultdict(set)
+        self.duplicates: Counter[str] = Counter()
         self.frames: dict[str, list[pd.DataFrame]] = defaultdict(list)
         self.files: dict[tuple[str, str], list[Path]] = defaultdict(list)
 
@@ -1677,8 +1728,7 @@ class Reports:
             dates = dates.dropna()
         if frame.empty:
             return
-        self.days.update(dates.unique())
-        self.kinds.add(kind)
+        self.dates[kind].update(dates.unique())
         if self.monthly_dir is None:
             self.frames[kind].append(frame)
             return
@@ -1691,18 +1741,23 @@ class Reports:
     def read(self, month: str = "") -> dict[str, pd.DataFrame]:
         """Deduplicate across overlapping exports before building performed keys."""
         result = {}
-        for kind in sorted(self.kinds):
+        for kind in sorted(self.dates):
             frames = self.frames.pop(kind, [])
             for path in self.files.get((kind, month), []):
                 frames.append(pd.read_csv(path, dtype="string", keep_default_na=False))
             if frames:
                 union = pd.concat(frames, ignore_index=True)
                 result[kind] = union.drop_duplicates().reset_index(drop=True)
-                logger.info(
-                    "%s: %s files, %s duplicate source rows removed.",
+                removed = len(union) - len(result[kind])
+                self.duplicates[kind] += removed
+                logger.log(
+                    logging.WARNING if removed else logging.INFO,
+                    "%s: %d file%s, %d duplicate source row%s removed.",
                     kind,
                     len(frames),
-                    len(union) - len(result[kind]),
+                    "" if len(frames) == 1 else "s",
+                    removed,
+                    "" if removed == 1 else "s",
                 )
         return result
 
@@ -1890,9 +1945,9 @@ def load(
     ).to_csv(dest / "source_files.csv", index=False)
     if errors:
         raise ValueError("\n".join(errors))
-    if runtime and "runtime" not in data.kinds:
+    if runtime and "runtime" not in data.dates:
         raise ValueError("No runtime trips in range. Check routes and dates.")
-    if not data.days:
+    if not data.dates:
         raise ValueError("No Stop Visit Events in range. Check headers, dates and routes.")
     return data
 
@@ -2162,8 +2217,9 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
             visits=args.stop_visits,
             monthly_dir=Path(temp) if monthly else None,
         )
-        first = args.start or min(reports.days)
-        last = args.end or max(reports.days)
+        observed = set().union(*reports.dates.values())
+        first = args.start or min(observed)
+        last = args.end or max(observed)
         if not args.start:
             logger.info(
                 "Inferred %s through %s. Use --start and --end to include missing outer dates.",
@@ -2171,12 +2227,22 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
                 last,
             )
         days = set(pd.date_range(first, last).strftime("%Y-%m-%d"))
+        for kind, seen in sorted(reports.dates.items()):
+            missing = days - seen
+            if missing:
+                logger.warning(
+                    "CLEVER input gaps for %s before schedule checks. No retained rows on "
+                    "%d calendar dates (may include days without service): %s",
+                    kind,
+                    len(missing),
+                    date_ranges(missing),
+                )
         schedules = (
             active_schedules(args.gtfs, days, set(args.routes), args.crosswalk)
             if args.gtfs
             else ((day, "", pd.DataFrame()) for day in sorted(days))
         )
-        paired = args.trips_performed and "visits" in reports.kinds
+        paired = args.trips_performed and "visits" in reports.dates
         for month, batch in groupby(schedules, key=lambda row: row[0][:7] if monthly else ""):
             if monthly:
                 expected.add(month)
@@ -2194,7 +2260,7 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
         finish_coverage(summary, args, dest)
     elif args.gtfs and not summary.active_pairs:
         raise ValueError("No visit route/date pairs have active GTFS service.")
-    if "visits" in reports.kinds and not totals["stop_visits"]:
+    if "visits" in reports.dates and not totals["stop_visits"]:
         raise ValueError("No usable visits. Check trip tokens, vehicles, routes and service dates.")
     if args.output_grouping == "route":
         expected = set(args.routes) | summary.scheduled_routes | set().union(*written.values())
@@ -2204,6 +2270,9 @@ def convert(args: argparse.Namespace, dest: Path) -> tuple[str, list[str]]:
         for key in sorted(expected - groups):
             empty.append(f"{table} for {args.output_grouping} {key}")
     detail = ", ".join(f"{name} {n:,} rows" for name, n in totals.items())
+    detail += ". Duplicate source rows removed " + ", ".join(
+        f"{kind} {count:,}" for kind, count in sorted(reports.duplicates.items())
+    )
     if summary.flags:
         detail += ". GTFS route-days " + ", ".join(
             f"{flag} {n:,}" for flag, n in sorted(summary.flags.items())
@@ -2252,6 +2321,14 @@ def schedule_reports(summary: Audit, args: argparse.Namespace, dest: Path) -> No
     daily.loc[scheduled == 0, "schedule_flag"] = "NOT_SCHEDULED"
     summary.flags.update(daily.schedule_flag)
     daily.to_csv(dest / "schedule_by_date.csv", index=False)
+    by_date = daily.groupby("service_date")[["scheduled", "distinct_matched_slots"]].sum()
+    missing = set(by_date.index[(by_date.scheduled > 0) & (by_date.distinct_matched_slots == 0)])
+    if missing:
+        logger.warning(
+            "No matched trips on %d GTFS service dates across all selected routes: %s",
+            len(missing),
+            date_ranges(missing),
+        )
     for flag, description in [
         ("NO_RECORDS", "0% coverage"),
         ("LOW_COVERAGE", f"positive coverage below {args.min_coverage:g}%"),
@@ -2445,7 +2522,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--folder", type=Path, default=INPUT_DIR, help="Raw CLEVER CSV folder")
     parser.add_argument("--output", type=Path, default=OUTPUT_DIR, help="New run directory")
     parser.add_argument(
-        "--gtfs", type=Path, default=GTFS_PATH, help="GTFS folder, ZIP or dated signup manifest CSV"
+        "--gtfs",
+        type=Path,
+        nargs="+",
+        default=GTFS_PATH,
+        help="One or more GTFS ZIPs or feed folders, or a single dated signup CSV",
     )
     parser.add_argument("--crosswalk", type=Path, default=CROSSWALK_PATH, help="Trip lookup CSV")
     parser.add_argument("--routes", nargs="+", default=ROUTES, help="Limit to these route IDs")
@@ -2537,6 +2618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not sid.strip() or not label.strip() or sid.strip() in args.service_groups:
                 raise ValueError("Use a unique service_id=label for each --service-group.")
             args.service_groups[sid.strip()] = label.strip()
+        args.gtfs = gtfs_input(args.gtfs)
         if args.crosswalk and not args.gtfs:
             raise ValueError("--crosswalk requires --gtfs.")
         if args.start or args.end:
@@ -2605,4 +2687,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if "ipykernel" in sys.modules:
+        exit_code = main()
+    else:
+        raise SystemExit(main())
