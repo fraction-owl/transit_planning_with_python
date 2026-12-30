@@ -274,14 +274,14 @@ def test_drop_operator_removes_driver_ids_everywhere(
     pd.concat([rows, rejected]).to_csv(raw / "runs.csv", index=False)
     base = ["--folder", str(raw), "--gtfs", str(feed), "--output"]
 
-    # Kept by default. The same trip under two drivers is a conflict.
+    # Kept only on request. The same trip under two drivers is then a conflict.
     kept = tmp_path / "kept"
-    assert conversion.main([*base, str(kept)]) == 1
+    assert conversion.main([*base, str(kept), "--no-drop-operator"]) == 1
     assert "DRIVER3" in (kept / "trips_conflicts.csv").read_text(encoding="utf-8")
     assert "DRIVER4" not in (kept / "rejected_runtime.csv").read_text(encoding="utf-8")
 
     dest = tmp_path / "dropped"
-    assert conversion.main([*base, str(dest), "--drop-operator"]) == 0
+    assert conversion.main([*base, str(dest)]) == 0
     trips_out = pd.read_csv(dest / "trips_performed.csv", dtype=str)
     assert len(trips_out) == 2
     assert trips_out["operator_id"].isna().all()
@@ -293,7 +293,7 @@ def test_drop_operator_removes_driver_ids_everywhere(
     rows.loc[2, "Actual Finish Time"] = "1/5/2026 09:30"
     rows.to_csv(raw / "runs.csv", index=False)
     clash = tmp_path / "clash"
-    assert conversion.main([*base, str(clash), "--drop-operator"]) == 1
+    assert conversion.main([*base, str(clash)]) == 1
     assert "DRIVER" not in (clash / "trips_conflicts.csv").read_text(encoding="utf-8")
 
 

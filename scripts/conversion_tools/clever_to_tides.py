@@ -19,9 +19,10 @@ at the scheduled first timepoint and arrival at the scheduled last timepoint.
 Original runtime stamps remain in raw_actual_trip_start and raw_actual_trip_end.
 Unverified endpoints stay blank. Use --no-planning-times for the legacy schema.
 
-Use --drop-operator to discard driver IDs as each file is read. operator_id stays
-in trips_performed as a blank column. Vehicle, block and trip times remain, so
-records can still be linked to a driver by anyone holding the roster.
+Driver IDs are discarded by default as each file is read. operator_id stays in
+trips_performed as a blank column. Use --no-drop-operator to keep them. Vehicle,
+block and trip times remain, so records can still be linked to a driver by anyone
+holding the roster.
 
 Use --by-month for one file per table and service month, such as
 stop_visits_2026-01.parquet. All exports are still read together first, so
@@ -57,7 +58,7 @@ CROSSWALK_PATH: Path | None = None
 SPLIT_FOLDERS = False
 SAME_DAY_CLOCKS = False
 PLANNING_TIMES = True  # Paired exports use terminal times in both CSV and Parquet.
-DROP_OPERATOR = False  # True leaves operator_id blank and driver IDs out of every output
+DROP_OPERATOR = True  # False writes driver IDs to operator_id in trips_performed
 ROUTES: list[str] = []  # Optional source route IDs that agree with GTFS route_id
 START_DATE = ""
 END_DATE = ""
@@ -1644,7 +1645,7 @@ def load(
     runtime: bool = True,
     visits: bool = True,
     same_day_clocks: bool = False,
-    drop_operator: bool = False,
+    drop_operator: bool = DROP_OPERATOR,
 ) -> dict[str, pd.DataFrame]:
     """Read both file families across all folders before resolving trip IDs."""
     data: dict[str, list[pd.DataFrame]] = {"runtime": [], "visits": []}
