@@ -334,8 +334,8 @@ JOBS = {
     ),
     "title_vi": Job(
         "title_vi",
-        "service_coverage/title_vi_minority_classifier_gpd",
-        "pandas geopandas pyproj shapely",
+        "service_coverage/title_vi_minority_classifier_{gis}",
+        "pandas",
         "exclusions period shapes fixed",
     ),
     "route_diff": Job("changes", "stop_analysis/gtfs_route_diff", needs="proposed"),
@@ -392,6 +392,9 @@ OPTIONAL_PROFILE_SETTINGS = {
         "title_vi_service_area": "",
         "title_vi_geography": "block_group",
         "title_vi_acs_end_year": "2023",
+        "title_vi_census_vintage": "",
+        "title_vi_area_minority_pct": "",
+        "title_vi_express_by_stops": "false",
         **dict.fromkeys(TITLE_VI_THRESHOLDS, ""),
     },
     "service_standards": {
@@ -414,6 +417,12 @@ OPTIONAL_PROFILE_GUIDE = {
 # title_vi_geography = block_group
 # Five-year B03002 folder only. 2023 selects ACS 2019-2023.
 # title_vi_acs_end_year = 2023
+# Optional monthly monitoring settings. Label prepared layers only.
+# title_vi_census_vintage =
+# Inclusive percentage instead of strictly above the polygon share.
+# title_vi_area_minority_pct =
+# Use a majority of distinct passenger stops, including ties, on express_routes.txt.
+# title_vi_express_by_stops = false
 # Optional Title VI review thresholds. Blank or omitted disables each rule.
 # Enter percent change for service and percentage points for equity gaps.
 # major_service_change_pct =
@@ -2190,13 +2199,17 @@ def command(
     """Check environment and registered script before building an argument vector."""
     job = JOBS[name]
     spatial = "{gis}" in job.script
-    python = (
-        (cfg["gis_python_exe"] if spatial or name == "title_vi" else "")
-        or cfg["python_exe"]
-        or child_python()
-    )
+    python = (cfg["gis_python_exe"] if spatial else "") or cfg["python_exe"] or child_python()
     available = packages(python)
     gis = gis_backend(cfg, available)
+    if (
+        name == "title_vi"
+        and cfg["gis_backend"] == "auto"
+        and "geopandas" in available
+        and Path(cfg.get("title_vi_census", "")).suffix.lower() not in {".shp", ".gpkg"}
+    ):
+        # Keep native ACS folders and zipped inputs on their supported reader.
+        gis = "gpd"
     required = set(job.modules.split())
     if name in {"otp", "ridership", "tides_qaqc"} and any(
         file.suffix.casefold() == ".parquet"
@@ -2257,7 +2270,32 @@ def command(
                 raise ValueError("Check projected_epsg for monitoring.")
             if cfg["title_vi_geography"] not in {"block", "block_group", "tract"}:
                 raise ValueError("Check title_vi_geography.")
+            if gis == "arcpy":
+                for key, path in (
+                    ("title_vi_census", Path(census)),
+                    ("title_vi_service_area", folder / area),
+                ):
+                    if not path.is_file() or path.suffix.lower() not in {".shp", ".gpkg"}:
+                        raise ValueError(
+                            f"ArcPy needs a prepared polygon .shp or .gpkg for {key}: {path}"
+                        )
+            pct = cfg.get("title_vi_area_minority_pct", "")
+            try:
+                threshold = float(pct) / 100 if pct else None
+            except ValueError as exc:
+                raise ValueError("Set title_vi_area_minority_pct to a number or blank.") from exc
+            if threshold is not None and not 0 < threshold <= 1:
+                raise ValueError("title_vi_area_minority_pct must be in (0, 100] or blank.")
+            vote = cfg.get("title_vi_express_by_stops", "false").lower()
+            if vote not in {"true", "false"}:
+                raise ValueError("Set title_vi_express_by_stops to true or false.")
+            if vote == "true" and "express" in inv.blocked:
+                raise ValueError(inv.blocked["express"])
             settings.update(
+                backend=gis,
+                area_threshold=threshold,
+                stop_routes=inv.routes["express_routes"] if vote == "true" else [],
+                vintage=cfg.get("title_vi_census_vintage", ""),
                 census=census,
                 area=str((folder / area).resolve()),
                 year=int(year),
