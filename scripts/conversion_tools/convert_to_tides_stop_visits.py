@@ -24,8 +24,7 @@ Key behaviors:
   and non-negative; invalid dwell values are left blank and logged.
 - Derives `service_date` from the Date field and sets `trip_id_performed` by
   `TRIP_ID_MODE`, the same rule `convert_to_tides_trips_performed.py` applies:
-  the Trip token, except that a token run by more than one vehicle on a date
-  gets a stable hash of (service_date, trip token, vehicle_id) per vehicle.
+  by default, a stable hash of (service_date, trip token, vehicle_id).
 - Shifts a trip whose Timepoint Order starts at 0 up by one as a whole, and
   warns when a trip repeats a sequence value.
 - Reads every input column as text, so identifiers keep leading zeros.
@@ -91,14 +90,12 @@ OUTPUT_DIR: Path = Path(r"Path\To\Your\Output_Folder")
 OUTPUT_FILENAME: str = "stop_visits.csv"
 OUTPUT_CSV: Path = OUTPUT_DIR / OUTPUT_FILENAME
 
-# Trip ID strategy. Set the same value as TRIP_ID_MODE in
-# convert_to_tides_trips_performed.py so the two outputs join:
-# - "token": trip_id_performed = second token in Trip field, except that a token
-#   run by more than one vehicle on a service_date gets a stable hash of
-#   (service_date, trip_token, vehicle_id) for each vehicle (default)
-# - "hashed": trip_id_performed = stable hash of (service_date, trip_token, vehicle_id)
-#   for every trip
-TRIP_ID_MODE: str = "token"  # "token" | "hashed"
+# Use the same mode in both standalone converters. Rebuild both tables together
+# when switching modes. "hashed" matches clever_to_tides.py and stays stable
+# across partial extracts given the same service date, trip token and vehicle.
+# Legacy "token" keeps the raw trip token unless this extract sees multiple
+# vehicles for it that day. Different vehicle coverage can break or misjoin trips.
+TRIP_ID_MODE: str = "hashed"  # "hashed" | "token"
 
 # Map generic field roles to actual column names in your input file.
 # Defaults are set for CLEVER "Stop Visit Events" exports.
@@ -534,8 +531,7 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
     # trip_id_performed
     trip_id_mode = str(TRIP_ID_MODE).strip().lower()
     if trip_id_mode not in {"token", "hashed"}:
-        logging.warning("TRIP_ID_MODE=%r is invalid; defaulting to 'token'.", TRIP_ID_MODE)
-        trip_id_mode = "token"
+        raise ValueError(f"Invalid TRIP_ID_MODE={TRIP_ID_MODE!r}. Use 'hashed' or 'token'.")
 
     # Hash inputs match convert_to_tides_trips_performed.choose_trip_id_performed
     # exactly; change both together or the two outputs stop joining.
@@ -588,7 +584,11 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
     # vehicle_id
     out["vehicle_id"] = vehicle_id
     if out["vehicle_id"].isna().any():
-        logging.warning("vehicle_id is missing on %d rows.", int(out["vehicle_id"].isna().sum()))
+        logging.warning(
+            "vehicle_id is missing on %d rows. Restore Vehicle in the source export "
+            "before joining these visits to trips_performed.",
+            int(vehicle_id.isna().sum()),
+        )
 
     # pattern_id (synthetic)
     route_short = (
@@ -919,13 +919,21 @@ def main() -> int:
         summary.append(f"Input file: {INPUT_PATH}")
     logging.info("Read %d rows, %d columns", len(df), df.shape[1])
 
-    out = convert_to_tides(df)
+    try:
+        out = convert_to_tides(df)
+    except ValueError as exc:
+        logging.error("Cannot convert input: %s", exc)
+        return 1
 
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(OUTPUT_CSV, index=False)
     logging.info("Wrote %d rows -> %s", len(out), OUTPUT_CSV)
 
-    summary += [f"Input rows:  {len(df)}", f"Output rows: {len(out)}"]
+    summary += [
+        f"Input rows:  {len(df)}",
+        f"Output rows: {len(out)}",
+        f"TRIP_ID_MODE: {TRIP_ID_MODE}",
+    ]
     # Sidecar run log — required by default so outputs are always traceable.
     if not write_run_log(OUTPUT_CSV, summary) and REQUIRE_RUN_LOG:
         logging.error(

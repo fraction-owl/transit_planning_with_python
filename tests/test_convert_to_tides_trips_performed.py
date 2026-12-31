@@ -145,7 +145,7 @@ def test_choose_trip_id_performed_unique_ids_pass_through() -> None:
     service_date = pd.Series(["2025-01-15", "2025-01-15"], dtype="string")
     scheduled = pd.Series(["A", "B"], dtype="string")
     vehicle = pd.Series(["V1", "V2"], dtype="string")
-    perf, n_dupes = target.choose_trip_id_performed(service_date, scheduled, vehicle)
+    perf, n_dupes = target.choose_trip_id_performed(service_date, scheduled, vehicle, mode="token")
     assert list(perf) == ["A", "B"]
     assert n_dupes == 0
 
@@ -154,7 +154,7 @@ def test_choose_trip_id_performed_hashes_duplicates() -> None:
     service_date = pd.Series(["2025-01-15", "2025-01-15"], dtype="string")
     scheduled = pd.Series(["A", "A"], dtype="string")
     vehicle = pd.Series(["V1", "V2"], dtype="string")
-    perf, n_dupes = target.choose_trip_id_performed(service_date, scheduled, vehicle)
+    perf, n_dupes = target.choose_trip_id_performed(service_date, scheduled, vehicle, mode="token")
     assert n_dupes == 2
     assert perf.iloc[0].startswith("perf_")
     assert perf.iloc[1].startswith("perf_")
@@ -166,7 +166,7 @@ def test_choose_trip_id_performed_same_id_on_other_dates_passes_through() -> Non
     service_date = pd.Series(["2025-01-15", "2025-01-16"], dtype="string")
     scheduled = pd.Series(["A", "A"], dtype="string")
     vehicle = pd.Series(["V1", "V2"], dtype="string")
-    perf, n_dupes = target.choose_trip_id_performed(service_date, scheduled, vehicle)
+    perf, n_dupes = target.choose_trip_id_performed(service_date, scheduled, vehicle, mode="token")
     assert list(perf) == ["A", "A"]
     assert n_dupes == 0
 
@@ -278,7 +278,8 @@ def test_convert_to_tides_warns_on_repeated_trip_and_vehicle(caplog) -> None:
     df = pd.concat([_input_df().iloc[[0]]] * 2, ignore_index=True)
     with caplog.at_level("WARNING"):
         out = target.convert_to_tides(df)
-    assert list(out["trip_id_performed"]) == ["1550064", "1550064"]
+    assert len(out) == 2
+    assert out["trip_id_performed"].iloc[0] == out["trip_id_performed"].iloc[1]
     assert "likely duplicate export rows" in caplog.text
 
 
@@ -300,5 +301,8 @@ def test_main_reads_identifiers_as_text(tmp_path, monkeypatch) -> None:
 
     assert target.main() == 0
     out = pd.read_csv(tmp_path / "trips_performed.csv", dtype=str)
-    assert list(out["trip_id_performed"]) == ["00123", "0456"]
+    assert list(out["trip_id_scheduled"]) == ["00123", "0456"]
+    assert out["trip_id_performed"].str.startswith("perf_").all()
+    log = (tmp_path / "trips_performed_runlog.txt").read_text(encoding="utf-8")
+    assert "TRIP_ID_MODE: hashed" in log
     assert list(out["block_id"]) == ["007", "008"]
