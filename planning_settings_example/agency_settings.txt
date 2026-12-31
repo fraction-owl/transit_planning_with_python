@@ -16,6 +16,12 @@ bus_seats = 39
 # title_vi_geography = block_group
 # Five-year B03002 folder only. 2023 selects ACS 2019-2023.
 # title_vi_acs_end_year = 2023
+# Optional monthly monitoring settings. Label prepared layers only.
+# title_vi_census_vintage =
+# Inclusive percentage instead of strictly above the polygon share.
+# title_vi_area_minority_pct =
+# Use a majority of distinct passenger stops, including ties, on express_routes.txt.
+# title_vi_express_by_stops = false
 # Optional Title VI review thresholds. Blank or omitted disables each rule.
 # Enter percent change for service and percentage points for equity gaps.
 # major_service_change_pct =

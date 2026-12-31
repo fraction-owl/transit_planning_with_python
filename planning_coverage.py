@@ -388,9 +388,24 @@ def arcpy_coverage(config: dict, stops: pd.DataFrame, options: dict) -> None:
 
 def monitoring(feed: Path, config: dict) -> None:
     """Run the separate classifier against its own reference area and Census source."""
+    active, trips, _ = passenger_calls(feed, config)
+    if config.get("backend") == "arcpy":
+        from scripts.service_coverage import title_vi_minority_classifier_arcpy as native
+
+        native.run(config, active, trips, runner.rows)
+        return
+
     from scripts.service_coverage import title_vi_minority_classifier_gpd as title
 
-    active, trips, _ = passenger_calls(feed, config)
+    fields = {}
+    census = Path(config["census"])
+    if census.suffix.lower() in {".shp", ".gpkg"} and census.is_file():
+        import geopandas as gpd
+
+        from scripts.service_coverage.title_vi_minority_classifier_arcpy import census_fields
+
+        fields = census_fields(gpd.read_file(census, rows=1).columns)
+
     with TemporaryDirectory() as tmp:
         filtered = Path(tmp) / "passenger.zip"
         inv = runner.Inventory(
@@ -414,6 +429,12 @@ def monitoring(feed: Path, config: dict) -> None:
             service_ids=sorted(active),
             routes_to_exclude=[],
             projected_crs=config["crs"],
+            census_vintage=config.get("vintage", ""),
+            area_threshold=config.get("area_threshold"),
+            stop_routes=config.get("stop_routes", []),
+            block_id_field=fields.get("block_id_field"),
+            population_field=fields.get("population_field"),
+            minority_field=fields.get("minority_field"),
         )
 
 
