@@ -8,7 +8,11 @@ census/
 └── census_shp/   TIGER/Line shapefiles of 2020 blocks, extracted (tl_*_*_tabblock20.shp and sidecars)
 ```
 
-## What to download
+## Title VI monitoring
+
+For native block groups, use a separate folder with **ACS 2019–2023 five-year B03002** and **2023 TIGER/Line block groups**. The classifier and pre-service review can read these files directly. See [downloads and commands](../../PLANNING_RUNNER.md#native-block-groups-for-title-vi-monitoring).
+
+## What to download for general coverage
 
 The scripts find each table by the code in its file name, so keep the original names.
 

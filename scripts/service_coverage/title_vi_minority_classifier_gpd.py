@@ -1,6 +1,6 @@
 """Tag GTFS routes as minority or non-minority, and stops by area, for Title VI monitoring.
 
-Reads the Census block layer built by ``uscensus_tiger_join_gpd.py`` and a GTFS feed. It
+Reads native ACS block groups (2019–2023 by default) or a prepared layer and GTFS. It
 first finds the minority share of the transit service area: the residents within
 ``BUFFER_MILES`` of a stop, every block in the layer, or a polygon you supply. Each Census
 area at ``GEOGRAPHY_LEVEL`` (block group by default) whose minority share exceeds that figure
@@ -27,8 +27,8 @@ Inputs
 ------
 - GTFS feed folder or ``.zip``: routes, trips, stop_times and stops (shapes optional;
   trips without one are traced stop to stop).
-- Block layer from ``uscensus_tiger_join_gpd.py`` (``.shp``, zipped shapefile or
-  ``.gpkg``) with the block GEOID, total population and minority count (P9 table).
+- Folder of five-year ACS B03002 downloads and matching TIGER/Line block groups,
+  or a prepared polygon layer (.shp, zipped shapefile or .gpkg) with counts.
 
 Outputs
 -------
@@ -42,8 +42,8 @@ Outputs
 
 Limitations
 -----------
-- The pipeline splits each tract's minority count across its blocks by population, so
-  every block and block group in a tract carries the tract's minority share.
+- Prepared layers that allocate tract totals to blocks lose within-tract variation.
+  Direct ACS inputs preserve the published differences between block groups.
 - Route ridership surveys, which the circular lets agencies use alongside Census data,
   are not read. frequencies.txt is not expanded; each trips.txt row counts once.
 - Trips are picked by service_id, not date; left empty, every service_id counts once.
@@ -72,7 +72,7 @@ import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, NamedTuple, Optional
 
 import geopandas as gpd
 import numpy as np
@@ -95,27 +95,29 @@ CONFIG_END_MARKER: str = "# === END CONFIG ==="
 # GTFS feed: a folder of .txt files or the published .zip.
 GTFS_PATH: Path = Path(r"Path\To\Your\GTFS_Folder")  # ←–– change me
 
-# Census block layer written by uscensus_tiger_join_gpd.py (FINAL_JOINED_FEATURES_NAME,
-# e.g. va_md_dc_blocks_plus_data.shp): a .shp, a zipped shapefile or a .gpkg. Run that
-# script with the P9 (Hispanic or Latino by race) table so the layer has a minority count,
-# and with every county the feed serves, so no route runs off the edge of the layer.
-CENSUS_BLOCKS_PATH: Path = Path(r"Path\To\Your\blocks_plus_data.shp")  # ←–– change me
+# Default: one folder with ACSDT5Y2023.B03002-Data.csv and tl_2023_SS_bg.zip
+# for each state. Original Census ZIPs work too. Select all block groups served.
+# Alternatively point to a prepared .shp, zipped shapefile or .gpkg with counts.
+CENSUS_BLOCKS_PATH: Path = Path(r"Path\To\Your\ACS_Block_Groups")  # ←–– change me
+
+# Fairfax Connector 2026–2029 Title VI Program, section 3.3, footnote 22.
+# Applies only to the five-year ACS folder. Other agencies can change the end year.
+ACS_END_YEAR: int = 2023
 
 OUTPUT_DIR: Path = Path(r"Path\To\Your\Output_Folder")  # ←–– change me
 
 # When CENSUS_BLOCKS_PATH is a .zip holding several shapefiles, the one to use.
 CENSUS_ZIP_MEMBER: Optional[str] = None
 
-# Field names in the Census layer. The defaults match uscensus_tiger_join_gpd.py; the
+# Prepared layers only. The defaults match uscensus_tiger_join_gpd.py; the
 # ArcPy version (uscensus_tiger_join_arcpy.py) writes POP_TOT and MINOR_CNT instead.
 # "minority" there is everyone except non-Hispanic white alone residents.
 BLOCK_ID_FIELD: str = "GEOID20"  # 15-digit block GEOID (TIGER/Line)
 POPULATION_FIELD: str = "total_pop"
 MINORITY_FIELD: str = "minority"
 
-# Label for the Census data behind the layer, written to every output row with the
-# layer's file name and fingerprint, e.g. "2020 Census DHC P9". The layer does not
-# record it, so blank leaves the column blank.
+# Optional label for prepared layers (e.g. "2020 Census DHC P9"). The folder
+# workflow records the ACS period from the selected release automatically.
 CENSUS_VINTAGE: str = ""
 
 # Census areas that are tested against the service area: "block_group", "tract", or
@@ -232,6 +234,7 @@ SOURCE_STOPS: str = "stop-to-stop"
 PLACEHOLDER_PATHS: frozenset[Path] = frozenset(
     {
         Path(r"Path\To\Your\GTFS_Folder"),
+        Path(r"Path\To\Your\ACS_Block_Groups"),
         Path(r"Path\To\Your\blocks_plus_data.shp"),
         Path(r"Path\To\Your\Output_Folder"),
     }
@@ -777,6 +780,119 @@ def assign_area_ids(geoids: pd.Series, level: str) -> pd.Series:
     return geoids.str[:digits]
 
 
+class AcsBlockGroups(NamedTuple):
+    """One native block-group layer and its source information for both GTFS scenarios."""
+
+    layer: gpd.GeoDataFrame
+    vintage: str
+    source: str
+    fingerprint: str
+
+
+def _read_b03002(path: Path, year: int) -> pd.DataFrame:
+    """Read the estimate columns from a data.census.gov CSV or its original ZIP."""
+    if not path.name.upper().startswith(f"ACSDT5Y{year}.B03002"):
+        raise ConfigurationError(f"Expected ACSDT5Y{year}.B03002, found {path.name}.")
+    pattern = rf"ACSDT5Y{year}\.B03002-Data(?: \(\d+\))?\.csv"
+    columns = ["GEO_ID", "B03002_001E", "B03002_003E"]
+    if path.suffix.lower() == ".zip":
+        try:
+            with zipfile.ZipFile(path) as archive:
+                files = [
+                    name
+                    for name in archive.namelist()
+                    if re.fullmatch(pattern, Path(name).name, re.I)
+                ]
+                if len(files) != 1:
+                    raise ConfigurationError(
+                        f"{path.name} must contain one ACSDT5Y{year}.B03002-Data.csv."
+                    )
+                with archive.open(files[0]) as stream:
+                    data = pd.read_csv(stream, dtype=str, usecols=columns, encoding="utf-8-sig")
+        except zipfile.BadZipFile as exc:
+            raise ConfigurationError(f"Invalid Census ZIP: {path}") from exc
+    else:
+        if not re.fullmatch(pattern, path.name, re.I):
+            raise ConfigurationError(f"Expected ACSDT5Y{year}.B03002-Data.csv, found {path.name}.")
+        data = pd.read_csv(path, dtype=str, usecols=columns, encoding="utf-8-sig")
+
+    # Census downloads may include a descriptive row below the machine-readable names.
+    if not data.empty and str(data.iloc[0]["GEO_ID"]).strip() == "Geography":
+        data = data.iloc[1:]
+    ids = data["GEO_ID"].str.strip()
+    if data.empty or not ids.str.fullmatch(r"1500000US[0-9]{12}", na=False).all():
+        raise ConfigurationError(
+            f"{path.name}: select Census block groups (1500000US + 12 digits)."
+        )
+    total = pd.to_numeric(data["B03002_001E"], errors="coerce")
+    white = pd.to_numeric(data["B03002_003E"], errors="coerce")
+    valid = np.isfinite(total) & np.isfinite(white) & (white >= 0) & (white <= total)
+    if not valid.all():
+        raise ConfigurationError(
+            f"{path.name}: invalid B03002 total or non-Hispanic White alone estimate "
+            f"for {ids[~valid].iloc[0]}. Check missing or suppressed values."
+        )
+    return pd.DataFrame({"GEOID": ids.str[-12:], "total_pop": total, "minority": total - white})
+
+
+def read_acs_block_groups(folder: Path, year: int) -> AcsBlockGroups:
+    """Join native five-year B03002 estimates directly to matching TIGER block groups.
+
+    The table selection defines the study area, so a county download can use a
+    statewide shapefile. Refuse duplicate records and missing geometries.
+    """
+    files = sorted(p for p in folder.iterdir() if p.is_file() and not p.name.startswith("."))
+    tables = [
+        p for p in files if re.fullmatch(r"ACS.*\.B03002(?:-Data.*\.csv|.*\.zip)", p.name, re.I)
+    ]
+    shapes = [p for p in files if re.fullmatch(r"tl_\d{4}_\d{2}_bg\.(zip|shp)", p.name, re.I)]
+    if not tables or not shapes:
+        raise ConfigurationError(
+            f"{folder}: supply ACSDT5Y{year}.B03002-Data.csv (or its ZIP) and "
+            f"tl_{year}_SS_bg.zip (or extracted shapefile) for each state."
+        )
+    counts = pd.concat([_read_b03002(p, year) for p in tables], ignore_index=True)
+    if counts["GEOID"].duplicated().any():
+        raise ConfigurationError("Duplicate B03002 block groups. Keep one copy per GEOID.")
+    polygons = []
+    for path in shapes:
+        if not path.name.lower().startswith(f"tl_{year}_"):
+            raise ConfigurationError(
+                f"{path.name}: use {year} TIGER block groups with this ACS release."
+            )
+        layer = read_polygon_layer(path, "TIGER block groups")
+        if "GEOID" not in layer:
+            raise ConfigurationError(f"{path.name}: missing TIGER block-group GEOID.")
+        layer["GEOID"] = layer["GEOID"].astype(str).str.strip()
+        if not layer["GEOID"].str.fullmatch(r"[0-9]{12}").all():
+            raise ConfigurationError(f"{path.name}: expected a 12-digit block-group GEOID.")
+        polygons.append(layer[["GEOID", "geometry"]].to_crs(4326))
+    boundaries = pd.concat(polygons, ignore_index=True)
+    if boundaries["GEOID"].duplicated().any():
+        raise ConfigurationError("Duplicate TIGER block groups. Keep one boundary file per state.")
+    missing = counts.loc[~counts["GEOID"].isin(boundaries["GEOID"]), "GEOID"]
+    if not missing.empty:
+        raise ConfigurationError(
+            f"No TIGER polygon for {len(missing)} ACS block groups, e.g. {missing.iloc[0]}."
+        )
+    selected = boundaries["GEOID"].str[:5].isin(counts["GEOID"].str[:5])
+    omitted = selected & ~boundaries["GEOID"].isin(counts["GEOID"])
+    if omitted.any():
+        logging.warning(
+            "B03002 omits %d block groups in selected counties. They are outside coverage.",
+            int(omitted.sum()),
+        )
+    joined = boundaries.merge(counts, on="GEOID", how="inner", validate="one_to_one")
+    sources = tables + shapes
+    fingerprints = "|".join(file_fingerprint(p) for p in sources)
+    return AcsBlockGroups(
+        joined,
+        f"ACS {year - 4}-{year} 5-year B03002",
+        ", ".join(p.name for p in sources),
+        hashlib.sha256(fingerprints.encode()).hexdigest()[:FINGERPRINT_DIGITS],
+    )
+
+
 def load_census_blocks(
     path: Path,
     crs: CRS,
@@ -786,6 +902,7 @@ def load_census_blocks(
     minority_field: str,
     geography_level: str,
     zip_member: Optional[str] = None,
+    layer: gpd.GeoDataFrame | None = None,
 ) -> gpd.GeoDataFrame:
     """Read the Census block layer and project it to *crs*.
 
@@ -797,6 +914,7 @@ def load_census_blocks(
         minority_field: Minority population field.
         geography_level: Area level the blocks are grouped into (``GEOID_DIGITS`` key).
         zip_member: Shapefile to use when *path* is a zip holding several.
+        layer: Optional already joined Census polygons, reused for both feeds.
 
     Returns:
         GeoDataFrame with ``geoid``, ``area_id``, ``pop``, ``minority`` and geometry.
@@ -807,7 +925,8 @@ def load_census_blocks(
             requested area level.
         ValueError: If the layer cannot be read or has no polygons.
     """
-    layer = read_polygon_layer(path, "Census layer", zip_member)
+    if layer is None:
+        layer = read_polygon_layer(path, "Census layer", zip_member)
     missing = [f for f in (id_field, population_field, minority_field) if f not in layer.columns]
     if missing:
         fields = ", ".join(str(c) for c in layer.columns if c != layer.geometry.name)
@@ -859,7 +978,7 @@ def load_census_blocks(
         crs=crs,
     )
     logging.info(
-        "Loaded %d Census block(s): %s residents, %s minority (%.1f%%).",
+        "Loaded %d Census polygon(s): %s residents, %s minority (%.1f%%).",
         len(blocks),
         f"{blocks['pop'].sum():,.0f}",
         f"{blocks['minority'].sum():,.0f}",
@@ -1696,6 +1815,8 @@ def run(
     service_ids: Optional[Sequence[str]] = None,
     routes_to_exclude: Optional[Sequence[str]] = None,
     projected_crs: Optional[str] = None,
+    acs_end_year: int | None = None,
+    acs_data: AcsBlockGroups | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Classify the feed's routes and stops and write the outputs.
 
@@ -1792,6 +1913,25 @@ def run(
     stop_points = _as_geometry_array(stop_points_ll.to_crs(crs))
 
     # ---- Census ------------------------------------------------------------------
+    if acs_data is None and census_blocks_path.is_dir():
+        year = ACS_END_YEAR if acs_end_year is None else acs_end_year
+        acs_data = read_acs_block_groups(census_blocks_path, year)
+    if acs_data is not None:
+        if geography_level == "block":
+            raise ConfigurationError("ACS block groups cannot support block-level classification.")
+        if census_vintage and census_vintage != acs_data.vintage:
+            raise ConfigurationError(
+                f"ACS folder supplies {acs_data.vintage}. Leave CENSUS_VINTAGE blank."
+            )
+        block_id_field, population_field, minority_field = "GEOID", "total_pop", "minority"
+        census_vintage = acs_data.vintage
+        census_source = acs_data.source
+        census_fingerprint = acs_data.fingerprint
+    else:
+        census_source = census_blocks_path.name
+        if census_zip_member:
+            census_source += f" ({census_zip_member})"
+        census_fingerprint = file_fingerprint(census_blocks_path)
     blocks = load_census_blocks(
         census_blocks_path,
         crs,
@@ -1800,8 +1940,8 @@ def run(
         minority_field=minority_field,
         geography_level=geography_level,
         zip_member=census_zip_member,
+        layer=acs_data.layer if acs_data is not None else None,
     )
-    census_fingerprint = file_fingerprint(Path(census_blocks_path))
     if geography_level != "tract" and minority_share_varies_within_tracts(blocks) is False:
         logging.info(
             "Every block in a tract has the same minority share in this layer "
@@ -1854,8 +1994,7 @@ def run(
         "service_area_share_minority": sa_share,
         "service_ids": "; ".join(service_ids) or "all",
         "census_vintage": census_vintage,
-        "census_source": Path(census_blocks_path).name
-        + (f" ({census_zip_member})" if census_zip_member else ""),
+        "census_source": census_source,
         "census_fingerprint": census_fingerprint,
     }
     logging.info(
@@ -2081,12 +2220,12 @@ def run(
     n_stop_paths = sum(1 for p in used_paths if sources.get(p) == SOURCE_STOPS)
     summary_lines = [
         f"GTFS feed:              {gtfs_path}",
-        f"Census layer:           {census_blocks_path}"
-        + (f" ({census_zip_member})" if census_zip_member else ""),
+        f"Census layer:           {census_blocks_path}",
+        f"Census inputs:          {census_source}",
         f"Fields:                 id={block_id_field}, population={population_field}, "
         f"minority={minority_field}",
         f"Census vintage:         {census_vintage or '(not set)'}",
-        f"Census fingerprint:     {census_fingerprint} (SHA-256 of the layer file(s))",
+        f"Census fingerprint:     {census_fingerprint} (SHA-256, truncated)",
         f"Projected CRS:          {crs.to_string()} ({crs.name})",
         f"Service filter:         {', '.join(service_ids) or 'all service_ids'}",
         f"Routes excluded:        {', '.join(routes_to_exclude) or 'none'}",
@@ -2151,7 +2290,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--census-blocks-path",
         type=Path,
         default=CENSUS_BLOCKS_PATH,
-        help="Block layer from uscensus_tiger_join_gpd.py (.shp, .zip or .gpkg).",
+        help="ACS B03002 and TIGER block-group folder or prepared layer (.shp, .zip, .gpkg).",
+    )
+    parser.add_argument(
+        "--acs-end-year",
+        type=int,
+        default=ACS_END_YEAR,
+        help="End year for five-year ACS B03002 and matching TIGER block groups.",
     )
     parser.add_argument(
         "--output-dir", type=Path, default=OUTPUT_DIR, help="Folder for outputs and run log."
@@ -2171,7 +2316,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--census-vintage",
         default=CENSUS_VINTAGE,
-        help='Label for the Census data, written to every output row (e.g. "2020 Census DHC P9").',
+        help='Prepared-layer label (e.g. "2020 Census DHC P9"). Leave blank for ACS folders.',
     )
     parser.add_argument(
         "--geography-level",
@@ -2269,6 +2414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             population_field=args.population_field,
             minority_field=args.minority_field,
             census_vintage=args.census_vintage,
+            acs_end_year=args.acs_end_year,
             geography_level=args.geography_level,
             service_area_method=args.service_area_method,
             service_area_path=args.service_area_path,
