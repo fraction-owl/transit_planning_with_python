@@ -5,6 +5,7 @@ starts outside the extracted package. Run the cell once for all configured
 reports. Keep scripts, planning_settings and the individual feed ZIPs on disk.
 Set clever_folder in input_paths.txt to convert nested CLEVER exports before OTP.
 Stop Visit Events enables OTP. Ridership requires separate APC-equipped TIDES.
+Set ntd_workbook for route productivity from one full month of NTD detail.
 Set max_load_workbook for an independent trip load check using express_routes.txt.
 
 Each run has a new output folder. In a notebook, run_folder, run_summary
@@ -15,6 +16,7 @@ and exit_code remain available in later cells. The terminal also supports
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 import datetime as dt
 import io
@@ -92,6 +94,7 @@ DEFAULTS = {
         "trips_performed": "",
         "clever_folder": "",
         "clever_crosswalk": "",
+        "ntd_workbook": "",
         "max_load_workbook": "",
         "demographics": "",
         "census_csv": "",
@@ -195,7 +198,8 @@ GUIDE = {
 # A group marked "prepared OR raw" takes either option. Fill in one and leave the other blank.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, crowding, spatial, coverage, changes, history, facilities
+# qa, scheduled, operations, ridership, ntd, crowding, spatial, coverage,
+# changes, history, facilities
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
@@ -242,6 +246,10 @@ INPUT_GROUPS = {
     "clever_folder": """\
 # Raw: for CLEVER exports use clever_folder and leave both TIDES paths blank.
 # clever_crosswalk optionally maps source trip IDs to a specific GTFS feed version.
+""",
+    "ntd_workbook": """
+# --- Monthly NTD route productivity (optional, independent of TIDES) ---
+# One route detail workbook. Set the reporting dates to one full calendar month.
 """,
     "max_load_workbook": """
 # --- Crowding (optional, independent of TIDES) ---
@@ -313,6 +321,9 @@ JOBS = {
         "ridership_tools/ridership_from_tides",
         "pandas matplotlib",
         "tides apc holidays exclusions period tides_routes",
+    ),
+    "ntd": Job(
+        "ntd", "ridership_tools/ntd_route_productivity", "pandas openpyxl", "period exclusions"
     ),
     "max_load": Job(
         "crowding",
@@ -422,6 +433,7 @@ OPTIONAL_SETTINGS = {
     "bus_seats",
     "express_load_factor_limit",
     "local_load_factor_limit",
+    "ntd_workbook",
     "max_load_workbook",
     "census_csv",
     "census_shp",
@@ -467,7 +479,7 @@ def templates(folder: Path, sample: bool = False) -> None:
             notes.get(k, "")
             + (
                 f'{k} = ""\n'
-                if k.startswith(("clever_", "census_", "max_load_")) and not v
+                if k.startswith(("clever_", "census_", "ntd_", "max_load_")) and not v
                 else f"{k} = {v}\n"
             )
             for k, v in settings.items()
@@ -819,6 +831,8 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("operations")
         elif cfg["stop_visits"] or cfg["trips_performed"]:
             profiles.update(("operations", "ridership"))
+        if cfg.get("ntd_workbook"):
+            profiles.add("ntd")
         if cfg.get("max_load_workbook"):
             profiles.add("crowding")
         if cfg["demographics"] or raw_census(cfg):
@@ -1921,6 +1935,25 @@ def arguments(
             args += ["--routes-include", *tides_routes(cfg, inv)]
         if inv.excluded:
             args += ["--routes-exclude", *inv.excluded]
+    elif name == "ntd":
+        source = Path(cfg.get("ntd_workbook", ""))
+        if not source.is_file() or source.suffix.lower() not in {".xlsx", ".xlsm"}:
+            raise ValueError(
+                f"Set ntd_workbook in input_paths.txt to a monthly .xlsx or .xlsm. Got {source}."
+            )
+        if not cfg["period_start"]:
+            raise ValueError("NTD needs period_start and period_end for one full calendar month.")
+        first = dt.date.fromisoformat(cfg["period_start"])
+        last = first.replace(day=calendar.monthrange(first.year, first.month)[1])
+        if first.day != 1 or cfg["period_end"] != last.isoformat():
+            raise ValueError("NTD needs one full calendar month in run_settings.txt.")
+        opts = dict(
+            WORKBOOK=str(source),
+            REPORT_MONTH=first.strftime("%Y-%m"),
+            OUTPUT_DIR=out,
+            ROUTES=inv.feed.routes,
+            EXCLUDED=inv.excluded,
+        )
     elif name == "max_load":
         source = Path(cfg["max_load_workbook"])
         if not source.is_file() or source.suffix.lower() != ".xlsx":
@@ -2261,6 +2294,21 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
                 "with --current, --feeds-dir and --output-dir or repeat --validate-only."
             )
             return
+        if report.job == "ntd" and result.returncode in {0, 2}:
+            detail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            report.detail = detail[-1].split(" | ", 1)[-1] if detail else "See ntd/console.log."
+            report.detail = report.detail.replace("ntd_flags.csv", "ntd/ntd_flags.csv").replace(
+                "ntd_by_day.csv", "ntd/ntd_by_day.csv"
+            )
+            if result.returncode == 2:
+                report.status = "BLOCKED"
+                return
+            required = ["ntd_flags.csv"]
+            if cmd[-1] != "--check-only":
+                required.extend(["ntd_by_day.csv", "ntd_detail.csv"])
+            for filename in required:
+                if not (dest / filename).is_file():
+                    raise RuntimeError(f"Missing ntd/{filename}. See ntd/console.log.")
         if report.job == "max_load" and result.returncode == 2:
             report.status = "BLOCKED"
             report.detail = (
@@ -2570,7 +2618,7 @@ def run_batch(
                         commands[name] = cmd
                     else:
                         commands[name] = command(name, cfg, inv, root, snapshot, run / name)
-                    if name in {"archive", "max_load"} and validate:
+                    if name in {"archive", "max_load", "ntd"} and validate:
                         commands[name].append("--check-only")
                 except (*ERRORS, subprocess.SubprocessError) as exc:
                     issues.append(str(exc))
@@ -2614,7 +2662,7 @@ def run_batch(
         LOG.warning("Unable to write %s", sidecar)
     if validate:
         for report in reports:
-            if report.job in {"archive", "max_load"} and report.status == "READY":
+            if report.job in {"archive", "max_load", "ntd"} and report.status == "READY":
                 execute(report, commands[report.job], run / report.job, cfg)
                 if report.status == "SUCCESS":
                     report.status = "READY"
@@ -2665,9 +2713,17 @@ def run_batch(
                     report.warnings,
                     report.seconds,
                 )
-                if report.job == "max_load" and not _PASTED:
-                    LOG.info("max_load | %s", report.detail)
+                if report.job in {"max_load", "ntd"} and not _PASTED:
+                    LOG.info("%s | %s", report.job, report.detail)
                 save_summary(summary, reports)
+    for report in reports:
+        problem = report.status in {"BLOCKED", "FAILED"}
+        if problem or report.warnings:
+            log = run / report.folder / "console.log"
+            # Preflight can block a job before there is a job folder or console log.
+            target = log if report.folder and log.is_file() else summary
+            detail = report.detail if problem else f"{report.warnings} warnings"
+            LOG.info("%s | %s | %s", report.job, detail, target)
     LOG.info("Summary: %s", summary)
     states = {r.status for r in reports}
     return 1 if "FAILED" in states else 2 if "BLOCKED" in states else 0
@@ -2875,8 +2931,8 @@ def show_notebook_results(folder: Path) -> Any:
     for row in rows:
         if row["status"] in ("FAILED", "BLOCKED"):
             sys.stdout.write(f"{row['job']} {row['status']}. {row['detail']}\n")
-        if row["job"] == "max_load" and row["status"] == "SUCCESS":
-            sys.stdout.write(f"max_load | {row['detail']}\n")
+        if row["job"] in {"max_load", "ntd"} and row["status"] in {"SUCCESS", "READY"}:
+            sys.stdout.write(f"{row['job']} | {row['detail']}\n")
             continue
         if row["job"] in {"coverage", "census"} and row["folder"]:
             log = folder / row["folder"] / "console.log"
