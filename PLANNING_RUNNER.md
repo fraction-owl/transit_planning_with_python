@@ -1076,8 +1076,44 @@ Set `title_vi_census` in `input_paths.txt` to the monitoring Census folder
 or prepared classifier layer. Set `title_vi_service_area` in
 `agency_settings.txt` to the adopted reference polygon. Both paths may be
 relative to the settings folder. Check `title_vi_acs_end_year`,
-`title_vi_geography` and `projected_epsg`. The classifier needs GeoPandas
-in the GIS interpreter and scheduled trips with shapes.
+`title_vi_geography` and `projected_epsg`. Use scheduled trips with shapes.
+The monthly job follows `gis_backend` and `gis_python_exe`. Both backends
+write the three classification CSVs under `title_vi/`. The standalone
+classifier and pre-service change workflow still use GeoPandas.
+
+- **ArcPy** requires a prepared shapefile with its sidecars or a single-layer
+  polygon GeoPackage for each input. Use a known CRS and unique text
+  `GEOID20`, `GEOID` or `FIPS` values of sufficient detail. Pair `POP_TOT` and
+  `MINOR_CNT`, or `total_pop` and `minority`, with actual counts. Null,
+  negative or inconsistent counts block this job. The worker reads features
+  without editing them. Review its settings and counts in `title_vi/console.log`.
+- **GeoPandas** also reads native ACS folders and zipped shapefiles and
+  produces catchment statistics and map layers. Auto mode prefers ArcPy
+  for prepared layers and uses GeoPandas for folder or ZIP inputs when
+  installed. An explicit selection never switches engines.
+
+For prepared inputs, optionally label the source with
+`title_vi_census_vintage` in `agency_settings.txt`. The default area rule is
+strictly above the population-weighted minority share of the reference
+polygon. Set `title_vi_area_minority_pct` only for a published inclusive
+cutoff in percent. For example, `52.5` means at least 52.5 percent.
+The polygon is still required and the calculated reference share is recorded.
+
+The default route test is at least one third of scheduled revenue miles.
+The screen allocates lengths by the overlap of 100-foot strips on each
+side of pieces up to 500 feet long. Stops qualify when at least half the
+covered portion of a 100-foot circle is in minority areas after rounding
+to three decimals. Inspect areas close to a threshold. Projection, curve
+and buffer differences can change results across GIS engines.
+
+If the agency uses a separate stop rule, verify `express_routes.txt` and set
+`title_vi_express_by_stops = true`. Each distinct passenger stop on an
+identified route counts once. Ties qualify. An unknown stop withholds the
+vote. See `route_method`, `note`, and the outside-Census shares in the CSVs.
+Running `python run_planning_tools.py --only title_vi --validate-only` checks
+the selected interpreter and paths. Omit `--validate-only` to read features
+and measure routes. Include `route_profile` in the same run to populate its
+minority-route column.
 
 The monitoring job uses all active passenger service in the period, independent
 of the planning service ID filter. It runs the existing classifier on each
