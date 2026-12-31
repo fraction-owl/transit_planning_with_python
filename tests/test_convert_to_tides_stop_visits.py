@@ -204,7 +204,7 @@ def test_convert_to_tides_core_fields() -> None:
     out = target.convert_to_tides(_input_df())
     row = out.iloc[0]
     assert row["service_date"] == "2025-01-15"
-    assert row["trip_id_performed"] == "1550064"
+    assert row["trip_id_performed"] == "perf_" + target.stable_id("2025-01-15", "1550064", "7906")
     assert row["vehicle_id"] == "7906"
     assert row["stop_id"] == "TP1"
     assert row["trip_stop_sequence"] == 1
@@ -317,11 +317,50 @@ def test_owl_trip_gets_same_service_date_and_id_in_both_converters(monkeypatch, 
     assert trip_keys["service_date"].tolist() == ["2025-01-15"]
 
 
-def test_single_vehicle_trip_keeps_token_in_both_converters() -> None:
+@pytest.mark.parametrize("incomplete", ["visits", "trips", "different_vehicles"])
+def test_default_ids_match_only_shared_vehicles(incomplete: str) -> None:
+    """A missing vehicle in either export must not change another vehicle's key."""
+    trips_raw, visits_raw = _split_trip_exports()
+    if incomplete == "visits":
+        visits_raw = _input_df()
+    elif incomplete == "trips":
+        trips_raw = trips_raw.iloc[[0]]
+    else:
+        trips_raw = trips_raw.iloc[[1]]
+        visits_raw = _input_df()
+
+    trips = trips_target.convert_to_tides(trips_raw)
+    visits = target.convert_to_tides(visits_raw)
+    joined = visits.merge(trips, on=["service_date", "trip_id_performed"], validate="many_to_one")
+    expected = {"visits": 2, "trips": 1, "different_vehicles": 0}
+    assert len(joined) == expected[incomplete]
+    assert joined["vehicle_id_x"].tolist() == joined["vehicle_id_y"].tolist()
+
+
+def test_single_vehicle_trip_keeps_token_in_both_converters(monkeypatch) -> None:
+    monkeypatch.setattr(target, "TRIP_ID_MODE", "token")
+    monkeypatch.setattr(trips_target, "TRIP_ID_MODE", "token")
     trips_raw, visits_raw = _split_trip_exports()
     trip_ids = trips_target.convert_to_tides(trips_raw.iloc[[0]])["trip_id_performed"]
     visit_ids = target.convert_to_tides(visits_raw.assign(Vehicle="7906"))["trip_id_performed"]
     assert set(trip_ids) == set(visit_ids) == {"1550064"}
+
+
+def test_invalid_mode_cannot_silently_change_ids(monkeypatch) -> None:
+    trips, visits = _split_trip_exports()
+    for converter, frame in ((target, visits), (trips_target, trips)):
+        monkeypatch.setattr(converter, "TRIP_ID_MODE", "typo")
+        with pytest.raises(ValueError, match="TRIP_ID_MODE"):
+            converter.convert_to_tides(frame)
+
+
+def test_missing_vehicle_does_not_match_known_vehicle(caplog) -> None:
+    trips_raw, visits_raw = _split_trip_exports()
+    visits = target.convert_to_tides(visits_raw.drop(columns="Vehicle"))
+    trips = trips_target.convert_to_tides(trips_raw.iloc[[0]])
+    assert len(visits) == 2
+    assert visits.merge(trips, on=["service_date", "trip_id_performed"]).empty
+    assert "Restore Vehicle" in caplog.text
 
 
 def test_convert_to_tides_zero_based_order_stays_unique() -> None:
@@ -349,7 +388,8 @@ def test_main_reads_identifiers_as_text(tmp_path, monkeypatch) -> None:
 
     assert target.main() == 0
     out = pd.read_csv(tmp_path / "stop_visits.csv", dtype=str)
-    assert list(out["trip_id_performed"]) == ["00123", "00123"]
+    expected = "perf_" + target.stable_id("2025-01-15", "00123", "7906")
+    assert list(out["trip_id_performed"]) == [expected, expected]
     assert list(out["stop_id"]) == ["0042", "0043"]
 
 
@@ -384,8 +424,11 @@ def test_folder_input_matches_converting_the_concatenation(tmp_path, monkeypatch
     assert out.fillna("").to_numpy().tolist() == expected.to_numpy().tolist()
 
 
-def test_folder_input_hashes_trip_split_between_vehicles_across_files(tmp_path) -> None:
-    """Multi-vehicle detection sees both files, so both halves get hashed IDs."""
+def test_folder_input_hashes_trip_split_between_vehicles_across_files(
+    tmp_path, monkeypatch
+) -> None:
+    """Legacy multi-vehicle detection sees both files."""
+    monkeypatch.setattr(target, "TRIP_ID_MODE", "token")
     df = _input_df()
     df["Vehicle"] = ["7906", "7907"]
     df.iloc[[0]].to_csv(tmp_path / "a.csv", index=False)
