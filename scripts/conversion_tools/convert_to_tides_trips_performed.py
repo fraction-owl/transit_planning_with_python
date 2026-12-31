@@ -21,9 +21,8 @@ Key behaviors:
   the left of "-" and trimming whitespace (e.g., "301 - Telegraph Rd" -> "301").
 - Preserves the source TripID as `trip_id_scheduled` when it matches the GTFS
   `trip_id`. `trip_id_performed` follows `TRIP_ID_MODE`, the same rule
-  `convert_to_tides_stop_visits.py` applies, so the two outputs join: the TripID
-  itself, except that a TripID run by more than one vehicle on a `service_date`
-  gets a stable hash of (service_date, TripID, vehicle_id) per vehicle.
+  `convert_to_tides_stop_visits.py` applies. The default hashes the service
+  date, TripID and vehicle_id for every trip, even in partial exports.
 - Reads every input column as text, so identifiers keep leading zeros
   (e.g. "00123") and never pick up a float suffix (e.g. "123.0").
 - Optionally filters to a single Trip Type (e.g., "Revenue"). When enabled, the
@@ -43,6 +42,7 @@ Outputs
 - `trips_performed.csv` (`OUTPUT_FILENAME`, written to `OUTPUT_DIR`) - one TIDES
   `trips_performed` record per retained AVL trip row, with columns in the
   schema-defined order (`TIDES_COLS`).
+- `trips_performed_runlog.txt` records the trip ID strategy and configuration.
 
 Typical usage
 -------------
@@ -55,7 +55,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Iterator
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -75,14 +75,12 @@ OUTPUT_CSV: Path = OUTPUT_DIR / OUTPUT_FILENAME
 # If None/blank, keeps everything and logs nothing about filtering.
 KEEP_TRIP_TYPE: str | None = "Revenue"
 
-# Trip ID strategy. Set the same value as TRIP_ID_MODE in
-# convert_to_tides_stop_visits.py so the two outputs join:
-# - "token": trip_id_performed = TripID, except that a TripID run by more than one
-#   vehicle on a service_date gets a stable hash of (service_date, TripID,
-#   vehicle_id) for each vehicle (default)
-# - "hashed": trip_id_performed = stable hash of (service_date, TripID, vehicle_id)
-#   for every trip
-TRIP_ID_MODE: str = "token"  # "token" | "hashed"
+# Use the same mode in both standalone converters. Rebuild both tables together
+# when switching modes. "hashed" matches clever_to_tides.py and stays stable
+# across partial extracts given the same service date, trip token and vehicle.
+# Legacy "token" keeps the raw trip token unless this extract sees multiple
+# vehicles for it that day. Different vehicle coverage can break or misjoin trips.
+TRIP_ID_MODE: str = "hashed"  # "hashed" | "token"
 
 # Hour (0-23) at which your agency's service day starts. TIDES service_date is
 # the operating day, as in GTFS, so a trip that starts before this hour belongs
@@ -179,6 +177,7 @@ REQ_COLS: list[str] = [
 
 LOG_LEVEL: int = logging.INFO  # DEBUG / INFO / WARNING / ERROR
 
+REQUIRE_RUN_LOG: bool = True
 # === END CONFIG ===
 
 # =============================================================================
@@ -305,16 +304,15 @@ def choose_trip_id_performed(
     trip_id_scheduled: pd.Series,
     vehicle_id: pd.Series,
     *,
-    mode: str = "token",
+    mode: str = "hashed",
 ) -> tuple[pd.Series, int]:
     """Assign trip_id_performed using the rule shared with the stop visit converter.
 
     A (service_date, trip ID) pair run by more than one vehicle is a split or
     doubled trip; each vehicle's instance gets ``perf_`` + a stable hash of
     (service_date, trip ID, vehicle_id). Those three fields exist in both AVL
-    exports, so ``convert_to_tides_stop_visits.py`` derives identical IDs. In
-    ``"token"`` mode every other trip keeps its trip ID; ``"hashed"`` mode hashes
-    every trip.
+    exports. Default ``"hashed"`` mode hashes every trip. Legacy ``"token"``
+    mode keeps other trip IDs and requires both extracts to see the same vehicles.
 
     Returns:
         (trip_id_performed_series, n_rows_in_multi_vehicle_trips)
@@ -441,8 +439,7 @@ def convert_to_tides(df: pd.DataFrame) -> pd.DataFrame:
     # Per schema: trip_id_performed must be unique within service_date
     trip_id_mode = str(TRIP_ID_MODE).strip().lower()
     if trip_id_mode not in {"token", "hashed"}:
-        logging.warning("TRIP_ID_MODE=%r is invalid; defaulting to 'token'.", TRIP_ID_MODE)
-        trip_id_mode = "token"
+        raise ValueError(f"Invalid TRIP_ID_MODE={TRIP_ID_MODE!r}. Use 'hashed' or 'token'.")
     out["trip_id_performed"], n_multi_rows = choose_trip_id_performed(
         out["service_date"],
         out["trip_id_scheduled"],
@@ -916,6 +913,81 @@ def reconcile(
 # =============================================================================
 
 
+def resolve_source_file() -> Path | None:
+    """Best-effort path to this script's source (``None`` in notebooks)."""
+    try:
+        return Path(__file__).resolve()
+    except NameError:
+        return None
+
+
+# Canonical version lives in utils/run_log.py — keep this copy in sync.
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def run_log_path(output_file: Path) -> Path:
+    """Return the run-log sidecar path for *output_file* (same folder and stem)."""
+    return output_file.with_name(f"{output_file.stem}_runlog.txt")
+
+
+def write_run_log(output_file: Path, rows: int) -> bool:
+    """Record the ID strategy alongside the trips so paired extracts can be checked."""
+    source = resolve_source_file()
+    try:
+        config = extract_config_block(source) if source else "(interactive session)"
+        run_log_path(output_file).write_text(
+            f"Run timestamp: {datetime.now().isoformat(timespec='seconds')}\n"
+            f"Source script: {source or '<interactive>'}\n"
+            f"Input file: {INPUT_CSV}\nOutput rows: {rows}\nTRIP_ID_MODE: {TRIP_ID_MODE}\n"
+            f"CONFIGURATION (verbatim from source)\n{config}\n",
+            encoding="utf-8",
+        )
+    except (OSError, ValueError) as exc:
+        logging.error("Could not write trips_performed run log: %s", exc)
+        return False
+    return True
+
+
 def main() -> int:
     """Run the AVL -> TIDES trips_performed conversion pipeline.
 
@@ -952,11 +1024,17 @@ def main() -> int:
     df = pd.read_csv(INPUT_CSV, dtype=str, low_memory=False)
     logging.info("Read %d rows, %d columns", len(df), df.shape[1])
 
-    out = convert_to_tides(df)
+    try:
+        out = convert_to_tides(df)
+    except ValueError as exc:
+        logging.error("Cannot convert input: %s", exc)
+        return 1
 
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(OUTPUT_CSV, index=False)
     logging.info("Wrote %d rows -> %s", len(out), OUTPUT_CSV)
+    if not write_run_log(OUTPUT_CSV, len(out)) and REQUIRE_RUN_LOG:
+        return 1
     logging.info("Script completed successfully.")
     return 0
 

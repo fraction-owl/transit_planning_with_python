@@ -99,7 +99,8 @@ Install the GeoPandas stack in the Python environment running the pre-check.
 
 #### Native block groups for Title VI monitoring
 
-The default Census input for the [standalone classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) is **2019–2023 ACS five-year block groups**. This matches the geography and period used for transit service monitoring in the Fairfax County Title VI Program 2026–2029 (§3.3, pp. 64–65, footnote 22). The pre-service runner reads the same folder once for both feeds. Monthly coverage can also use [this folder](#prepare-census-data-for-coverage).
+The default Census input for the [standalone classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) is **2019–2023 ACS five-year block groups**. This matches the geography and period used for transit service monitoring in the Fairfax County Title VI Program 2026–2029 (§3.3, pp. 64–65, footnote 22). The pre-service runner accepts the same folder and reads it once for both feeds.
+Monthly coverage can also use [this folder](#prepare-census-data-for-coverage).
 
 Put these downloads together in a dedicated folder such as `data/title_vi`. Keep their original names and use one copy of each file, either zipped or extracted.
 
