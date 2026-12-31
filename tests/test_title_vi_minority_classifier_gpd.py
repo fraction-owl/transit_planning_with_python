@@ -18,6 +18,7 @@ groups are predominantly minority and tract 200 BG1 is not.
 from __future__ import annotations
 
 import logging
+import zipfile
 from pathlib import Path
 
 import geopandas as gpd
@@ -660,3 +661,97 @@ def test_run_polygon_service_area(tmp_path: Path) -> None:
     assert areas.loc["110010001001", "classification"] == mod.CLASS_MINORITY
     assert areas.loc["110010001002", "classification"] == mod.CLASS_NON_MINORITY
     assert areas.loc["110010002001", "pop_in_service_area"] == 0
+
+
+def _acs_folder(folder: Path, year: int = 2023) -> Path:
+    """Two equally populated block groups in one tract plus an unselected county."""
+    folder.mkdir()
+    groups = _blocks_frame()[["GEOID20", "geometry"]].copy()
+    groups["GEOID"] = groups["GEOID20"].str[:12]
+    groups = groups[["GEOID", "geometry"]].dissolve(by="GEOID", as_index=False)
+    groups["GEOID"] = ["010010001001", "010010001002", "010030001001", "010030001002"]
+    groups.to_file(folder / f"tl_{year}_01_bg.shp", index=False)
+    table = folder / f"ACSDT5Y{year}.B03002-Data.csv"
+    table.write_text(
+        "GEO_ID,NAME,B03002_001E,B03002_003E,B03002_003M\n"
+        "Geography,Geographic Area Name,Estimate!!Total:,Estimate!!White alone,MOE\n"
+        "1500000US010010001002,Second,100,80,3\n"
+        "1500000US010010001001,First,100,20,4\n",
+        encoding="utf-8-sig",
+    )
+    return table
+
+
+@pytest.mark.parametrize("zipped", [True, False])
+def test_default_acs_preserves_block_groups(tmp_path: Path, zipped: bool) -> None:
+    """Use Census ZIPs or extracted files without the general-purpose tract join."""
+    folder = tmp_path / "acs"
+    table = _acs_folder(folder)
+    if zipped:
+        with zipfile.ZipFile(folder / "ACSDT5Y2023.B03002_20261231.zip", "w") as z:
+            z.write(table, table.name)
+            z.writestr("ACSDT5Y2023.B03002-Column-Metadata.csv", "Ignore this")
+        table.unlink()
+        parts = list(folder.glob("tl_2023_01_bg.*"))
+        with zipfile.ZipFile(folder / "tl_2023_01_bg.zip", "w") as z:
+            for part in parts:
+                z.write(part, part.name)
+                part.unlink()
+    out = tmp_path / "result"
+    assert (
+        mod.main(
+            [
+                "--gtfs-path",
+                str(_write_gtfs(tmp_path / "gtfs")),
+                "--census-blocks-path",
+                str(folder),
+                "--output-dir",
+                str(out),
+            ]
+        )
+        == 0
+    )
+    areas = pd.read_csv(out / mod.AREAS_FILENAME, dtype={"area_id": str}).set_index("area_id")
+    assert areas["share_minority"].to_dict() == {"010010001001": 0.8, "010010001002": 0.2}
+    for filename in (mod.AREAS_FILENAME, mod.ROUTES_FILENAME, mod.STOPS_FILENAME):
+        rows = pd.read_csv(out / filename)
+        assert rows["geography_level"].eq("block_group").all()
+        assert rows["census_vintage"].eq("ACS 2019-2023 5-year B03002").all()
+        assert rows["census_source"].str.contains("tl_2023_01_bg").all()
+        assert rows["census_fingerprint"].eq(areas["census_fingerprint"].iloc[0]).all()
+    assert "ACS 2019-2023" in (out / mod.RUN_LOG_FILENAME).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("1500000US010010001002", "1400000US01001000100", "block groups"),
+        ("010010001002", "010010001001", "Duplicate"),
+        ("010010001002", "010010001003", "No TIGER polygon"),
+        (",80,", ",101,", "invalid B03002"),
+        (",80,", ",-666666666,", "invalid B03002"),
+        (",80,", ",,", "invalid B03002"),
+    ],
+)
+def test_invalid_acs_inputs(tmp_path: Path, old: str, new: str, message: str) -> None:
+    table = _acs_folder(tmp_path / "acs")
+    table.write_text(table.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+    with pytest.raises(mod.ConfigurationError, match=message):
+        mod.read_acs_block_groups(table.parent, 2023)
+
+
+def test_acs_vintage_and_resolution_checks(tmp_path: Path) -> None:
+    table = _acs_folder(tmp_path / "acs", year=2022)
+    gtfs = _write_gtfs(tmp_path / "gtfs")
+    out = tmp_path / "out"
+    with pytest.raises(mod.ConfigurationError, match="ACSDT5Y2023"):
+        mod.run(gtfs, table.parent, out)
+    with pytest.raises(mod.ConfigurationError, match="block-level"):
+        mod.run(gtfs, table.parent, out, geography_level="block", acs_end_year=2022)
+    assert not out.exists()
+    result = mod.run(gtfs, table.parent, out, acs_end_year=2022, geography_level="tract")
+    assert result["areas"]["share_minority"].tolist() == [0.5]
+    assert result["areas"]["census_vintage"].tolist() == ["ACS 2018-2022 5-year B03002"]
+    table.rename(table.parent / "ACSDT5Y2023.B03002-Data.csv")
+    with pytest.raises(mod.ConfigurationError, match="2023 TIGER"):
+        mod.read_acs_block_groups(table.parent, 2023)

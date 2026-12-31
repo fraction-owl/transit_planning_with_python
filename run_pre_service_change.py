@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     import geopandas as gpd
 
     from scripts.service_coverage.gtfs_service_demographics_gpd import NetworkResult
+    from scripts.service_coverage.title_vi_minority_classifier_gpd import AcsBlockGroups
 
 # CONFIGURATION
 # === BEGIN CONFIG ===
@@ -63,7 +64,7 @@ LINEAR_DIFF = None  # True, False or None to follow BUFFER_MILES
 ROUTE_SHAPES = None  # Optional agency route lines for a check against the proposal
 SHP_ROUTE_FIELD = ""  # Blank for one shapefile per route named by route
 SETTINGS_DIR = None  # Optional folder created by run_planning_tools.py --init
-DEMOGRAPHICS = None  # Optional joined Census block layer
+DEMOGRAPHICS = None  # ACS B03002 + TIGER block-group folder or prepared Census layer
 LOW_INCOME_CUTOFF = None  # Upper edge of an ACS B19001 band, in dollars
 REVIEW_FILENAME = "review.md"
 IMPACTS_FILENAME = "stop_impacts.csv"
@@ -962,7 +963,7 @@ def report_table(
         if minimum
         else "## Systemwide demographic coverage",
         "",
-        f"{scope} Within {radius:g} miles of any qualifying stop, each block contributes "
+        f"{scope} Within {radius:g} miles of any qualifying stop, each source polygon contributes "
         "in proportion to its covered area. Overlaps count once.",
         "",
         "| Measure | Before | After | Net change | Percent change |",
@@ -1089,6 +1090,7 @@ def classify(
     baseline: gpd.GeoSeries,
     stop_dir: Path,
     route_dir: Path,
+    acs_data: AcsBlockGroups | None = None,
 ) -> str:
     """Hold the service-area benchmark fixed for the two monitoring screens."""
     from scripts.service_coverage import gtfs_service_demographics_gpd as coverage
@@ -1096,12 +1098,16 @@ def classify(
 
     if any(network.frequencies for network in networks.values()):
         raise ValueError("Expand frequency templates before weighting route miles by trips.")
-    geo = next((c for c in ("GEOID20", "FIPS") if c in blocks), None)
+    geo = (
+        "GEOID"
+        if acs_data is not None
+        else next((c for c in ("GEOID20", "FIPS") if c in blocks), None)
+    )
     if not geo:
         raise ValueError("The block layer needs GEOID20 or FIPS for Title VI.")
     pop, minority = fields["population"][0], fields["minority_population"][0]
     if pop not in blocks or minority not in blocks:
-        raise ValueError("Supply both total population and the P9 minority count.")
+        raise ValueError("Supply both total population and the minority count.")
     counts = coverage.validated_counts(blocks, pop, what="Title VI")
     people = coverage.validated_counts(blocks, minority, what="Title VI")
     if (people > counts + 0.5).any():
@@ -1117,6 +1123,7 @@ def classify(
         results[side] = title.run(
             gtfs_path=feed.path,
             census_blocks_path=layer,
+            acs_data=acs_data,
             output_dir=root / side,
             block_id_field=geo,
             population_field=pop,
@@ -1157,7 +1164,17 @@ def compare_coverage(
     from scripts.service_coverage import title_vi_minority_classifier_gpd as title
 
     layer = census_layer(args, settings)
-    settings["source_fingerprint"] = title.file_fingerprint(layer)
+    acs_data = None
+    if layer.is_dir():
+        year = str(settings.get("acs_end_year") or title.ACS_END_YEAR)
+        if not year.isdecimal() or len(year) != 4:
+            raise ValueError("title_vi_acs_end_year must be a four-digit end year.")
+        acs_data = title.read_acs_block_groups(layer, int(year))
+        settings["source_fingerprint"] = acs_data.fingerprint
+        settings["census_vintage"] = acs_data.vintage
+        settings["census_files"] = acs_data.source
+    else:
+        settings["source_fingerprint"] = title.file_fingerprint(layer)
     with TemporaryDirectory(prefix="title-vi-") as temp:
         networks = {
             side: passenger_network(getattr(args, side), Path(temp) / f"{side}.zip")
@@ -1169,7 +1186,12 @@ def compare_coverage(
         settings["projection"] = crs.to_string()
         settings["active_services"] = {k: n.services for k, n in networks.items()}
         radius = settings["radius_miles"]
-        blocks = title.read_polygon_layer(layer, "demographics").to_crs(crs)
+        source = (
+            acs_data.layer
+            if acs_data is not None
+            else title.read_polygon_layer(layer, "demographics")
+        )
+        blocks = source.to_crs(crs)
         for col in ("GEOID20", "FIPS"):
             if col in blocks:
                 if title.normalize_geoids(blocks[col]).duplicated().any():
@@ -1220,6 +1242,8 @@ def compare_coverage(
         if baseline is None:
             raise ValueError("No active passenger stops in the before network.")
         notes = []
+        if acs_data is not None:
+            notes.append(f"Population and minority estimates use {acs_data.vintage} block groups.")
         if (
             "hh_source" not in blocks
             and "HOUSING20" in blocks
@@ -1246,6 +1270,7 @@ def compare_coverage(
                 baseline.service_area.geometry,
                 stop_dir,
                 route_dir,
+                acs_data,
             )
         except (OSError, ValueError, KeyError, RuntimeError, GEOSException) as exc:
             logging.warning("Title VI screening skipped. %s", exc)
@@ -1274,7 +1299,7 @@ def demographic_review(
                     paths[key] = str((folder / Path(inputs[key]).expanduser()).resolve())
         if not paths:
             return (
-                "\nDemographics and Title VI skipped. Supply a joined Census layer "
+                "\nDemographics and Title VI skipped. Supply an ACS folder or joined Census layer "
                 "with `--demographics`.\n"
             )
         radius = args.buffer_miles or float(cfg.get("coverage_miles", "0.25"))
@@ -1295,7 +1320,8 @@ def demographic_review(
             "radius_miles": radius,
             "low_income_cutoff": cutoff or None,
             "reference": (folder / Path(area).expanduser()).resolve() if area else None,
-            "geography": cfg.get("title_vi_geography", "block_group"),
+            "geography": cfg.get("title_vi_geography") or "block_group",
+            "acs_end_year": cfg.get("title_vi_acs_end_year"),
         }
         from shapely.errors import GEOSException
 
@@ -1397,7 +1423,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--demographics",
         type=Path,
         default=DEMOGRAPHICS,
-        help="Joined Census block SHP, ZIP or GeoPackage. Overrides profile Census paths.",
+        help="ACS block-group folder or joined Census layer. Overrides profile Census paths.",
     )
     parser.add_argument(
         "--low-income-cutoff",

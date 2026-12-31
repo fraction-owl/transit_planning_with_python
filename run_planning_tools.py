@@ -371,6 +371,7 @@ OPTIONAL_PROFILE_SETTINGS = {
         "low_income_cutoff": "",
         "title_vi_service_area": "",
         "title_vi_geography": "block_group",
+        "title_vi_acs_end_year": "2023",
         **dict.fromkeys(TITLE_VI_THRESHOLDS, ""),
     },
     "service_standards": {
@@ -391,6 +392,8 @@ OPTIONAL_PROFILE_GUIDE = {
 # low_income_cutoff = 50000
 # title_vi_service_area = ../data/adopted_area.gpkg
 # title_vi_geography = block_group
+# Five-year B03002 folder only. 2023 selects ACS 2019-2023.
+# title_vi_acs_end_year = 2023
 # Optional Title VI review thresholds. Blank or omitted disables each rule.
 # Enter percent change for service and percentage points for equity gaps.
 # major_service_change_pct =

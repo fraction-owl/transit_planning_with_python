@@ -95,7 +95,33 @@ Both line checks use the GeoPandas stack. Each is independent. If one fails, `re
 
 ### Systemwide demographics and Title VI
 
-Install the GeoPandas stack in the Python environment running the pre-check. Supply a single joined Census block layer for both feeds, either on the command line or through [the existing coverage paths](#prepare-census-data-for-coverage) in `input_paths.txt`. With raw Census inputs, the runner prepares `census/joined.shp` once using the GeoPandas join and checks the selected counties. Read `census/console.log` for warnings. A command-line layer overrides profile data paths.
+Install the GeoPandas stack in the Python environment running the pre-check.
+
+#### Native block groups for Title VI monitoring
+
+The default Census input for the [standalone classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) is **2019–2023 ACS five-year block groups**. This matches the geography and period used for transit service monitoring in the Fairfax County Title VI Program 2026–2029 (§3.3, pp. 64–65, footnote 22). The pre-service runner accepts the same folder and reads it once for both feeds.
+
+Put these downloads together in a dedicated folder such as `data/title_vi`. Keep their original names and use one copy of each file, either zipped or extracted.
+
+1. Download [ACS five-year table B03002](https://data.census.gov/table/ACSDT5Y2023.B03002) for **all block groups** in the counties and independent cities served, including those outside the reference area. Use the data ZIP or `ACSDT5Y2023.B03002-Data.csv`. If using several downloads, select disjoint geographies.
+2. Download [2023 TIGER/Line block groups](https://www.census.gov/cgi-bin/geo/shapefiles/index.php?layergroup=Block+Groups&year=2023) for each state or DC. For Virginia, use `tl_2023_51_bg.zip`. Keep shapefile sidecars together if extracting.
+
+Run from the repository root. In a notebook, set `GTFS_PATH`, `CENSUS_BLOCKS_PATH` (the folder) and `OUTPUT_DIR` at the top of the classifier.
+
+```shell
+python scripts/service_coverage/title_vi_minority_classifier_gpd.py --gtfs-path current.zip --census-blocks-path data/title_vi --output-dir planning_runs/monitoring
+python run_pre_service_change.py --before current.zip --after proposal.zip --out planning_runs/proposal --demographics data/title_vi
+```
+
+The classifier joins the 12-digit block-group GEOID directly. It calculates minority residents as total population (`B03002_001E`) minus non-Hispanic White alone (`B03002_003E`). Check `minority_areas.csv` for group counts and shares. The ACS rows define coverage. Review warnings about omitted groups and miles outside the layer. B03002 provides only the two population measures in the pre-check. For households, income and jobs, use the prepared-layer workflow below.
+
+To select another five-year release, set `ACS_END_YEAR` or `--acs-end-year` in the classifier, or `title_vi_acs_end_year` in the pre-check's `agency_settings.txt`. Use the corresponding TIGER files. The reader checks the release in the download names and the geography in the records. It cannot authenticate renamed files. Leave `CENSUS_VINTAGE` blank for the ACS folder. Block groups can be aggregated to tracts but cannot support block-level classification.
+
+**Benchmark choice.** The dataset alone does not reproduce Fairfax's classifications. The standalone default uses the served-stop buffer. For a county benchmark, supply a county polygon with `--service-area-method polygon --service-area-path county.gpkg` while retaining all served counties in the Census folder. The classifier computes the share from the supplied data and applies the selected route method to all routes. It does not fix the share at 52.5% or switch express routes to a stop count.
+
+#### Prepared layers and general coverage
+
+Supply a single joined Census block layer for both feeds, either on the command line or through [the existing coverage paths](#prepare-census-data-for-coverage) in `input_paths.txt`. With raw Census inputs, the runner prepares `census/joined.shp` once using the GeoPandas join and checks the selected counties. Read `census/console.log` for warnings. A command-line layer overrides profile data paths.
 
 ```shell
 python run_pre_service_change.py --before current.zip --after proposal.zip --out planning_runs/proposal --settings-dir planning_settings --demographics data/joined.shp
@@ -103,7 +129,7 @@ python run_pre_service_change.py --before current.zip --after proposal.zip --out
 
 Open `review.md` or `demographics.csv`. The five rows report estimated total population, minority population, households, low-income households and jobs. Net change equals after minus before. Percent change divides that difference by the unrounded before estimate and multiplies by 100. A zero baseline leaves the percentage blank. Missing or invalid measures have an explanation and blank values.
 
-**Service definition.** This table covers stops with boarding or alighting on **any active service date** in each feed, including weekends and exceptions. The weekday stop report and optional map still use the selected weekday. Configure internal route exclusions in the profile. The runner calls the [base demographics script](scripts/service_coverage/gtfs_service_demographics_gpd.py) once per network through its `analyze_network` function. Both calls use the same projected Census layer. The function dissolves overlapping buffers and weights each block by its covered fraction. The runner compares the results before the standalone script rounds them for Excel. A resident within reach of several routes counts once. The radius comes from `--buffer-miles`, then `coverage_miles`, then 0.25 miles. These estimates assume uniform distribution within blocks and do not measure walking access, frequency or actual riders.
+**Service definition.** This table covers stops with boarding or alighting on **any active service date** in each feed, including weekends and exceptions. The weekday stop report and optional map still use the selected weekday. Configure internal route exclusions in the profile. The runner calls the [base demographics script](scripts/service_coverage/gtfs_service_demographics_gpd.py) once per network through its `analyze_network` function. Both calls use the same projected Census layer. The function dissolves overlapping buffers and weights each source polygon by its covered fraction. The runner compares the results before the standalone script rounds them for Excel. A resident within reach of several routes counts once. The radius comes from `--buffer-miles`, then `coverage_miles`, then 0.25 miles. These estimates assume uniform distribution within each source polygon and do not measure walking access, frequency or actual riders.
 
 **Optional daily minimum.** Leave `min_daily_trips =` blank in `service_standards.txt` to keep only the systemwide comparison. Enter a positive integer to check each stop on each feed's representative `--weekday` (Wednesday by default). A trip counts once per stop where boarding or alighting is allowed, across all passenger routes and directions. The runner never pools different days.
 
@@ -133,7 +159,7 @@ title_vi_geography = block_group
 
 Omit the cutoff to use the source's precomputed low-income count. The repository join uses under $60,000. To change it, use `low_income_cutoff` or override it for a run with `--low-income-cutoff`. Allowed B19001 boundaries in dollars are 10000, 15000, 20000, 25000, 30000, 35000, 40000, 45000, 50000, 60000, 75000, 100000, 125000, 150000 and 200000. All lower block-allocated bands must be present, starting with `sub_10k`, `10k_15k` and so on. Rebuild older layers for the upper bands. The runner never prorates a partial income band.
 
-**Title VI monitoring.** Include `GEOID20` or `FIPS` and the population and P9 minority counts. The [existing classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) compares each block group, tract or block (`block_group`, `tract` or `block`) with the minority share of the same reference area in both runs. Supply an adopted polygon relative to the settings folder, or the runner uses the before network's dissolved buffer. The reference area only sets the classification benchmark.
+**Title VI monitoring.** For a prepared layer include `GEOID20` or `FIPS` and the population and minority counts. The general Census join allocates tract P9 counts to blocks, so within-tract shares may be identical. The ACS folder default never relabels a prepared layer. The [existing classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) compares each block group, tract or block (`block_group`, `tract` or `block`) with the minority share of the same reference area in both runs. Supply an adopted polygon relative to the settings folder, or the runner uses the before network's dissolved buffer. The reference area only sets the classification benchmark.
 
 Routes qualify when at least one-third of trip-weighted revenue miles cross areas above the benchmark. The classifier counts each scheduled trip once across active service IDs. Stops use the classifier's surrounding-area test. The review skips classification for frequency templates. Read `title_vi/before` and `title_vi/after` for source tables, methods, maps and logs.
 

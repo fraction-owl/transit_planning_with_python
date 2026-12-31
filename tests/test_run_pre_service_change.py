@@ -713,3 +713,54 @@ def test_alignment_fallback_and_reference_failure_are_independent(tmp_path: Path
     assert "linear_segments_new.shp" not in report
     assert (out / "alignments/linear_segments_retained.shp").exists()
     assert (out / "stop_impacts.csv").exists()
+
+
+def test_pre_service_acs_block_group_folder(tmp_path: Path) -> None:
+    """Both feeds use the same native estimates and record the same source."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+
+    from scripts.service_coverage import title_vi_minority_classifier_gpd as title
+
+    profile = tmp_path / "settings"
+    templates(profile)
+    settings = operating_settings(profile)
+    assert settings["title_vi_acs_end_year"] == str(title.ACS_END_YEAR) == "2023"
+    assert settings["title_vi_geography"] == title.GEOGRAPHY_LEVEL == "block_group"
+    data = tmp_path / "acs"
+    data.mkdir()
+    gpd.GeoDataFrame(
+        {"GEOID": ["510590001001", "510590001002"]},
+        geometry=[box(-77.2, 37.9, -76.8, 38.05), box(-77.2, 38.05, -76.8, 38.2)],
+        crs=4326,
+    ).to_file(data / "tl_2023_51_bg.shp", index=False)
+    (data / "ACSDT5Y2023.B03002-Data.csv").write_text(
+        "GEO_ID,B03002_001E,B03002_003E\n"
+        "1500000US510590001001,100,20\n1500000US510590001002,100,80\n"
+    )
+    out = tmp_path / "review"
+    with patch.object(title, "read_acs_block_groups", wraps=title.read_acs_block_groups) as read:
+        assert (
+            main(
+                [
+                    "--before",
+                    str(simple(tmp_path / "before", "02")),
+                    "--after",
+                    str(simple(tmp_path / "after", "02")),
+                    "--out",
+                    str(out),
+                    "--demographics",
+                    str(data),
+                    "--settings-dir",
+                    str(profile),
+                ]
+            )
+            == 0
+        )
+    read.assert_called_once_with(data, 2023)
+    for side in ("before", "after"):
+        areas = pd.read_csv(out / "title_vi" / side / "minority_areas.csv")
+        assert areas["share_minority"].tolist() == [0.8, 0.2]
+        assert areas["census_vintage"].eq("ACS 2019-2023 5-year B03002").all()
+    assert "ACS 2019-2023" in (out / "review.md").read_text()
+    assert "ACSDT5Y2023.B03002" in (out / "demographics_runlog.txt").read_text()
