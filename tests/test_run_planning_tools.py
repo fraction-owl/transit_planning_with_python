@@ -1519,3 +1519,86 @@ def test_title_vi_thresholds(tmp_path: Path, key: str) -> None:
         profile.write_text(original + f"{key} = {bad}\n")
         with pytest.raises(ValueError, match=key):
             runner.read_settings(tmp_path, ["agency_settings"])
+
+
+def test_coverage_geopackage(tmp_path: Path) -> None:
+    """Check layer selection before launching a GIS process."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+
+    cfg = config(tmp_path)
+    package = tmp_path / "joined.gpkg"
+    cfg["demographics"] = str(package)
+    assert "GeoPackage" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+    assert not package.exists()
+    frame = gpd.GeoDataFrame({"total_pop": [8]}, geometry=[box(-78, 38, -76, 40)], crs=4326)
+    frame.to_file(package, layer="one", index=False)
+    inv = runner.inventory(cfg, tmp_path, ["coverage"])
+    assert not inv.blocked
+    assert "layer: one" in inv.notes["demographics"]
+    args, _ = runner.arguments("coverage", cfg, inv, tmp_path, tmp_path, "gpd")
+    assert args[args.index("--demographics-shp") + 1] == str(package)
+    frame.to_file(package, layer="two", index=False)
+    inv = runner.inventory(cfg, tmp_path, ["calendar", "coverage"])
+    assert list(inv.blocked) == ["demographics"]
+    assert "exactly one polygon" in inv.blocked["demographics"]
+
+
+def test_coverage_acs_preflight(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    folder = tmp_path / "acs"
+    folder.mkdir()
+    cfg.update(demographics=str(folder), title_vi_acs_end_year="2022", gis_backend="gpd")
+    assert "coverage" in runner.selection(cfg)
+    assert "B03002" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+    (folder / "ACSDT5Y2022.B03002_download.zip").touch()
+    layer = folder / "tl_2021_11_bg.zip"
+    layer.touch()
+    assert "2022 TIGER" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+    layer.rename(folder / "tl_2022_11_bg.zip")
+    assert not runner.inventory(cfg, tmp_path, ["coverage"]).blocked
+    cfg["title_vi_acs_end_year"] = "2023"
+    assert "ACSDT5Y2023" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+    cfg["census_csv"] = str(tmp_path)
+    assert "Choose" in runner.inventory(cfg, tmp_path, ["coverage"]).blocked["demographics"]
+
+
+def test_coverage_acs_end_to_end(tmp_path: Path) -> None:
+    """Use only native block-group counts and leave unrelated metrics unavailable."""
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+
+    cfg = config(tmp_path)
+    folder = tmp_path / "Census data"
+    folder.mkdir()
+    cfg.update(demographics=str(folder), gis_backend="gpd")
+    groups = gpd.GeoDataFrame(
+        {"GEOID": ["110010001001", "110010001002"]},
+        geometry=[box(-78, 38, -77, 40), box(-77, 38, -76, 40)],
+        crs=4326,
+    )
+    groups.to_file(folder / "tl_2023_11_bg.shp", index=False)
+    table = folder / "ACSDT5Y2023.B03002-Data.csv"
+    table.write_text(
+        "GEO_ID,B03002_001E,B03002_003E\n1500000US110010001001,120,100\n1500000US110010001002,90,10\n"
+    )
+    out = tmp_path / "output"
+    assert runner.run_batch(ROOT, tmp_path, cfg, ["coverage"], out, False) == 0
+    assert [r["status"] for r in summary_rows(out).values()] == ["SUCCESS", "SUCCESS"]
+    joined = gpd.read_file(next(out.glob("*/census/joined.shp"))).set_index("GEOID")
+    assert joined["minority"].to_dict() == {"110010001001": 20, "110010001002": 80}
+    assert "total_hh" not in joined
+    # Verify the ArcPy staging schema without requiring ArcGIS on the CI host.
+    arc_dest = tmp_path / "arc"
+    cmd = runner.acs_command(ROOT, dict(cfg, gis_backend="arcpy"), sys.executable, arc_dest)
+    report = runner.Report("census", "READY", "")
+    runner.execute(report, cmd, arc_dest, cfg)
+    assert report.status == "SUCCESS"
+    arc = gpd.read_file(arc_dest / "joined.shp").set_index("GEOID")
+    assert arc["MINOR_CNT"].to_dict() == joined["minority"].to_dict()
+    assert arc["POP_TOT"].to_dict() == joined["total_pop"].to_dict()
+    assert "total_pop" not in arc
+    table.write_text(table.read_text() + "1500000US110010001002,90,10\n")
+    bad = tmp_path / "bad"
+    assert runner.run_batch(ROOT, tmp_path, cfg, ["coverage"], bad, False) == 1
+    assert [r["status"] for r in summary_rows(bad).values()] == ["FAILED", "BLOCKED"]

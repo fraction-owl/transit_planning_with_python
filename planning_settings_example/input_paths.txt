@@ -31,7 +31,8 @@ clever_crosswalk = ""
 max_load_workbook = ""
 
 # --- Coverage: prepared demographics OR raw Census ---
-# Prepared: a joined demographics shapefile.
+# Set demographics to a joined shapefile, a single-layer GeoPackage or a folder
+# of five-year ACS B03002 and matching TIGER block groups (title_vi_acs_end_year).
 demographics = 
 # Raw: set census_csv and census_shp and edit county_fips.txt.
 census_csv = ""
