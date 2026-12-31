@@ -18,12 +18,9 @@ For Jupyter, import the module from the repository root. The script can also run
 ```python
 from dev_tools import generate_mock_ridecheck as ridecheck
 
-ridecheck.main([
-    "--input", r"C:\Ridecheck\Templates",
-    "--output", r"C:\Testing\mock_02.zip",
-    "--signup", "2", "--day-type", "all",
-    "--routes", "5", "--trips", "24", "--stops", "16", "--seats", "39",
-])
+inputs = ["--input", r"C:\Ridecheck\Templates", "--output", r"C:\Testing\mock_02.zip"]
+size = ["--routes", "5", "--trips", "24", "--stops", "16", "--seats", "39"]
+ridecheck.main([*inputs, *size, "--signup", "2", "--day-type", "all"])
 ```
 
 ## Template selection
