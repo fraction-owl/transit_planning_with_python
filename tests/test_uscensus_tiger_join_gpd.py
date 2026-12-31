@@ -1520,6 +1520,178 @@ def _square_blocks() -> gpd.GeoDataFrame:
     )
 
 
+def test_supplemental_polygon_distributes_jobs_and_wages(tmp_path: Path) -> None:
+    path = tmp_path / "campus.geojson"
+    gpd.GeoDataFrame(
+        {"NAME": ["Campus"], "JOBS": [100], "low_wage": [20], "mid_wage": [10], "high_wage": [50]},
+        geometry=[box(0.75, 0.25, 1.75, 0.75)],
+        crs="EPSG:4326",
+    ).to_file(path)
+    blocks = _square_blocks().rename(index={0: 30, 1: 42})
+    sites = mod.load_supplemental_jobs(path)
+    result = mod.apply_supplemental_jobs(blocks, sites)
+    assert result.index.tolist() == [30, 42]
+    assert result["tot_empl"].tolist() == pytest.approx([35, 95])
+    assert result["low_wage"].tolist() == pytest.approx([9, 23])
+    assert result["mid_wage"].tolist() == pytest.approx([5.5, 13.5])
+    assert result["high_wage"].tolist() == pytest.approx([15.5, 43.5])
+    assert result["unk_wage"].tolist() == pytest.approx([5, 15])
+    assert blocks["tot_empl"].tolist() == [10, 20]
+
+
+@pytest.mark.parametrize("zipped", [False, True])
+def test_projected_sites_override_once_per_block(tmp_path: Path, zipped: bool) -> None:
+    path = tmp_path / "sites.shp"
+    gpd.GeoDataFrame(
+        {"jobs": [7, 11], "wage_class": ["high", "unknown"]},
+        geometry=[Point(0.25, 0.3), Point(0.75, 0.2)],
+        crs="EPSG:4326",
+    ).to_crs(3857).to_file(path)
+    if zipped:
+        path = tmp_path / "archive.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            for part in tmp_path.glob("sites.*"):
+                archive.write(part, f"nested/{part.name}")
+    sites = mod.load_supplemental_jobs(path)
+    result = mod.apply_supplemental_jobs(_square_blocks(), sites, mode="override")
+    assert result["tot_empl"].tolist() == [18, 20]
+    assert result["high_wage"].tolist() == [7, 6]
+    assert result["low_wage"].tolist() == [0, 8]
+    assert result["mid_wage"].tolist() == [0, 6]
+    assert result["unk_wage"].tolist() == [11, 0]
+
+
+def test_supplemental_polygon_touch_does_not_override_neighbor(tmp_path: Path) -> None:
+    path = tmp_path / "campus.geojson"
+    gpd.GeoDataFrame({"jobs": [60]}, geometry=[box(0, 0, 1, 1)], crs=4326).to_file(path)
+    sites = mod.load_supplemental_jobs(path)
+    result = mod.apply_supplemental_jobs(_square_blocks(), sites, mode="override")
+    assert result["tot_empl"].tolist() == [60, 20]
+    assert result["unk_wage"].tolist() == [60, 0]
+    assert result["high_wage"].tolist() == [0, 6]
+
+
+@pytest.mark.parametrize(
+    ("geometry", "message"),
+    [(Point(1, 0.5), "inside one block"), (box(-0.2, 0.2, 0.2, 0.8), "outside")],
+)
+def test_supplemental_site_requires_unambiguous_coverage(
+    tmp_path: Path, geometry: Any, message: str
+) -> None:
+    path = tmp_path / "site.geojson"
+    gpd.GeoDataFrame({"jobs": [60]}, geometry=[geometry], crs=4326).to_file(path)
+    with pytest.raises(ValueError, match=message):
+        mod.apply_supplemental_jobs(_square_blocks(), mod.load_supplemental_jobs(path))
+
+
+def test_supplemental_overlapping_blocks_rejected(tmp_path: Path) -> None:
+    blocks = _square_blocks()
+    blocks.loc[1, "geometry"] = box(0.8, 0, 2, 1)
+    path = tmp_path / "site.geojson"
+    gpd.GeoDataFrame({"jobs": [10]}, geometry=[box(0.5, 0.2, 1.5, 0.8)], crs=4326).to_file(path)
+    with pytest.raises(ValueError, match="Overlapping blocks"):
+        mod.apply_supplemental_jobs(blocks, mod.load_supplemental_jobs(path))
+
+
+@pytest.mark.parametrize(
+    ("record", "message"),
+    [
+        ("0.5,0.5,inf,1,unknown", "jobs"),
+        ("0.5,91,10,1,unknown", "lon/lat"),
+        ("0.5,0.5,10,-1,unknown", "low_wage"),
+        ("0.5,0.5,10,bad,unknown", "low_wage"),
+        ("0.5,0.5,10,11,unknown", "cannot exceed"),
+        ("0.5,0.5,10,1,mid", "either bands"),
+    ],
+)
+def test_supplemental_bad_site_identifies_problem(
+    tmp_path: Path, record: str, message: str
+) -> None:
+    path = tmp_path / "sites.csv"
+    path.write_text(f"name,lon,lat,jobs,low_wage,wage_class\nCampus,{record}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=message) as exc:
+        mod.load_supplemental_jobs(path)
+    assert "Campus" in str(exc.value)
+
+
+def test_supplemental_repeated_estimate_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.csv"
+    path.write_text("name,lon,lat,jobs\nMall,0.5,0.4,24\nMall,0.5,0.4,24\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Repeated sites.*Mall"):
+        mod.load_supplemental_jobs(path)
+
+
+def test_supplemental_missing_projection_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "sites.shp"
+    gpd.GeoDataFrame({"jobs": [8]}, geometry=[Point(0.3, 0.3)], crs=4326).to_file(path)
+    path.with_suffix(".prj").unlink()
+    with pytest.raises(ValueError, match="site CRS"):
+        mod.load_supplemental_jobs(path)
+
+
+def test_supplemental_no_overwrite_or_missing_input(tmp_path: Path, caplog) -> None:
+    path = tmp_path / "jobs.csv"
+    args = [
+        "--input-csv-dir",
+        str(tmp_path),
+        "--input-shp-dir",
+        str(tmp_path),
+        "--output",
+        str(tmp_path / "final.shp"),
+        "--supplemental-jobs",
+        str(path),
+        "--intermediate-csv",
+        str(path),
+    ]
+    assert mod.main(args) == 2
+    assert "Check the supplemental jobs path" in caplog.text
+    data = "lon,lat,jobs\n0.5,0.4,24\n"
+    path.write_text(data, encoding="utf-8")
+    assert mod.main(args) == 2
+    assert "separate from the supplemental input" in caplog.text
+    assert path.read_text(encoding="utf-8") == data
+
+
+def test_supplemental_csv_override_cli(tmp_path: Path, tiger_dir: Path) -> None:
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    fixtures = FIXTURE_DIR / "census"
+    shutil.copy(next(fixtures.glob("*.B19001_*.zip")), tables)
+    wac = fixtures / "dc_wac_S000_JT00_2023.csv.gz"
+    shutil.copy(wac, tables)
+    key = pd.read_csv(wac, dtype=str).iloc[0]["w_geocode"]
+    blocks = gpd.read_file(f"zip://{fixtures / FIXTURE_ZIPS[0]}").to_crs(4326)
+    point = blocks.set_index("GEOID20").loc[key, "geometry"].representative_point()
+    path = tmp_path / "jobs.csv"
+    path.write_text(f"lon,lat,jobs,low_wage\n{point.x},{point.y},12345,123\n", encoding="utf-8")
+    output = tmp_path / "out.gpkg"
+    args = [
+        "--input-csv-dir",
+        str(tables),
+        "--input-shp-dir",
+        str(tiger_dir),
+        "--output",
+        str(output),
+        "--tiger-glob",
+        "tl_*_*_*.shp",
+        "--intermediate-csv",
+        "",
+        "--intermediate-shp",
+        "",
+        "--supplemental-jobs",
+        str(path),
+        "--supplemental-jobs-mode",
+        "override",
+    ]
+    assert mod.main(args) == 0
+    result = gpd.read_file(output).set_index("GEOID20")
+    assert result.loc[key, "tot_empl"] == 12345
+    assert result.loc[key, "low_wage"] == 123
+    assert result.loc[key, "unk_wage"] == 12222
+    log = (tmp_path / "out_runlog.txt").read_text(encoding="utf-8")
+    assert key in log and "Mode: override" in log
+
+
 def test_load_supplemental_jobs_reads_repo_fixture() -> None:
     sites = mod.load_supplemental_jobs(FIXTURE_DIR / "census" / "supplemental_jobs.csv")
     assert len(sites) == 2
