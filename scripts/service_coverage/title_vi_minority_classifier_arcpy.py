@@ -436,3 +436,16 @@ def run(config: dict, active: set[str], trips: set[str], read: Reader) -> None:
     write_table(dest, "minority_routes.csv", route_rows, basis)
     write_table(dest, "minority_area_stops.csv", list(stop_rows.values()), basis)
     write_table(dest, "minority_areas.csv", list(areas.values()), basis)
+
+
+def main() -> int:
+    """Direct users to the runner that supplies the service dates and passenger trips."""
+    logging.error(
+        "This ArcPy worker requires a planning profile. "
+        "Run python run_planning_tools.py --only title_vi from the repository root."
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
