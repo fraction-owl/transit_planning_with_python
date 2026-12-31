@@ -18,7 +18,7 @@ Workflow
         population (TIGER POP20) or households (block-level H9; TIGER
         HOUSING20, which includes vacant units, as a warned fallback),
         optionally patch in supplemental job sites missing from LODES (see
-        ``SUPPLEMENTAL_JOBS_CSV``), and write the final output.
+        ``SUPPLEMENTAL_JOBS_PATH``), and write the final output.
 
 Configuration
 -------------
@@ -37,6 +37,8 @@ All paths below default into ``OUTPUT_DIR``:
 - ``va_md_dc_blocks_fips_merge.shp`` (``INTERMEDIATE_MERGED_SHP_NAME``):
   optional Stage 2 merged, FIPS-filtered block geometry; set the name to
   ""/None to skip.
+- With supplemental sites, a matching ``_runlog.txt`` records the effective
+  mode, source file and changes in block job totals.
 
 Notes:
     * All TIGER input layers must share the same CRS.
@@ -64,11 +66,13 @@ import argparse
 import hashlib
 import io
 import logging
+import os
 import re
 import sys
 import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import (
     Any,
@@ -157,18 +161,20 @@ FINAL_JOINED_FEATURES_NAME: str = "va_md_dc_blocks_plus_data.shp"
 FINAL_JOINED_FEATURES: str = str(Path(OUTPUT_DIR) / FINAL_JOINED_FEATURES_NAME)
 
 # ---- Supplemental job sites (optional) ---------------------------------------
-#: Optional CSV of job sites absent from the LODES WAC extract — employers that
-#: are suppressed for national-security reasons, uniformed-military headcounts,
-#: or developments newer than the WAC vintage. Required columns: ``name``,
-#: ``lat`` / ``lon`` (WGS 84 decimal degrees), ``jobs``. Optional columns:
-#: ``wage_class`` (``low`` / ``mid`` / ``high`` / ``unknown``; default
-#: ``unknown``) and ``source_note`` (free text recording where the estimate
-#: came from). Each site's jobs are added to the block polygon containing the
-#: point: always to ``tot_empl``, plus the matching wage column. ``unknown``
-#: goes to a separate ``unk_wage`` column so the LODES-sourced low/mid/high
-#: bands are never contaminated by estimates. A site falling outside every
-#: block (e.g. outside the FIPS filter) aborts the run. None disables the patch.
-SUPPLEMENTAL_JOBS_CSV: str | Path | None = None
+# One row per site with positive jobs, optional name and source_note.
+# CSV: lon (X), lat (Y) in WGS 84 decimal degrees. GeoJSON or .shp/.zip:
+# points or polygons with a defined CRS. Points must be inside one block.
+# Polygon shares use equal-area intersections (EPSG:6933). Include all counties
+# the site crosses. Use GeoPackage output to retain fractional job estimates.
+# Supply wage_class (low/mid/high/unknown) OR low_wage, mid_wage, high_wage
+# counts. Any unclassified balance goes to unk_wage.
+# "add" is for jobs missing from LODES. Check for overlap with existing jobs.
+# "override" replaces ALL jobs and wage bands in every affected block with
+# the combined site estimates. Include other employers in those totals.
+SUPPLEMENTAL_JOBS_PATH: str | Path | None = None
+SUPPLEMENTAL_JOBS_MODE: str = "add"  # "add" | "override"
+SUPPLEMENTAL_JOBS_CSV: str | Path | None = None  # Legacy fallback for existing notebooks.
+REQUIRE_RUN_LOG: bool = True  # Record the supplemental job adjustments when enabled.
 
 # ---- Join settings ----------------------------------------------------------
 LEFT_KEY: Final[str] = "GEOID20"  # 15-digit block ID in geometry
@@ -1826,136 +1832,324 @@ def attach_demographics_to_blocks(
 # SUPPLEMENTAL JOB SITES (optional LODES patch)
 # =============================================================================
 
-#: Columns every supplemental job-sites CSV must provide.
-SUPPLEMENTAL_REQUIRED_COLS: Final[tuple[str, ...]] = ("name", "lat", "lon", "jobs")
 
-#: Accepted ``wage_class`` values and the block column each one adds to.
-#: ``unknown`` gets its own column so the LODES low/mid/high bands stay pure.
+# Canonical version lives in utils/shapefile_helpers.py.
+def load_shapefile(path: str, member: Optional[str] = None) -> gpd.GeoDataFrame:
+    """Load a shapefile given a direct ``.shp`` path or a ``.zip`` archive.
+
+    Args:
+        path: Path to a ``.shp`` file, or to a ``.zip`` archive containing
+            one. A zipped shapefile is opened directly via GDAL's ``zip://``
+            virtual filesystem, so the archive is never extracted to disk.
+        member: For a ``.zip`` containing more than one ``.shp``, the name
+            of the one to load (matched case-insensitively against its
+            base filename, e.g. ``"Hospitals.shp"``). Ignored when *path*
+            is a direct ``.shp`` file. Required when the archive contains
+            more than one shapefile. macOS metadata entries (anything under
+            ``__MACOSX/`` and ``._*`` files) are not counted as shapefiles.
+
+    Returns:
+        The loaded :class:`geopandas.GeoDataFrame`.
+
+    Raises:
+        OSError: *path* does not exist.
+        ValueError: *path* is neither a ``.shp`` nor a ``.zip`` file; the
+            zip is unreadable/corrupt; the zip contains no shapefile; the
+            zip contains more than one shapefile and *member* was not
+            supplied; or *member* does not match any shapefile in the zip.
+    """
+    if not os.path.exists(path):
+        raise OSError(f"The path '{path}' does not exist.")
+
+    lower_path = path.lower()
+    if lower_path.endswith(".shp"):
+        logging.info("Reading %s", path)
+        return gpd.read_file(path)
+
+    if not lower_path.endswith(".zip"):
+        raise ValueError(f"'{path}' is neither a .shp nor a .zip file.")
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            # Zips made with macOS Finder add __MACOSX/._<name>.shp metadata
+            # files next to the real ones; they are not shapefiles.
+            shp_members = [
+                name
+                for name in archive.namelist()
+                if name.lower().endswith(".shp")
+                and not name.startswith("__MACOSX/")
+                and not os.path.basename(name).startswith("._")
+            ]
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"'{path}' is not a valid zip archive.") from exc
+
+    if not shp_members:
+        raise ValueError(f"No .shp file found inside '{path}'.")
+
+    if member is not None:
+        matches = [name for name in shp_members if os.path.basename(name).lower() == member.lower()]
+        if not matches:
+            raise ValueError(f"'{member}' not found inside '{path}'. Available: {shp_members}")
+        chosen = matches[0]
+    elif len(shp_members) == 1:
+        chosen = shp_members[0]
+    else:
+        raise ValueError(
+            f"'{path}' contains {len(shp_members)} shapefiles; pass `member=` to "
+            f"choose one of: {shp_members}"
+        )
+
+    source = f"zip://{path}!{chosen}"
+    logging.info("Reading %s", source)
+    return gpd.read_file(source)
+
+
 SUPPLEMENTAL_WAGE_COLS: Final[dict[str, str]] = {
     "low": "low_wage",
     "mid": "mid_wage",
     "high": "high_wage",
     "unknown": "unk_wage",
 }
+_WAGE_BANDS = ("low_wage", "mid_wage", "high_wage")
 
 
-def load_supplemental_jobs(path: str | Path) -> pd.DataFrame:
-    """Load and validate a supplemental job-sites CSV.
+def load_supplemental_jobs(path: str | Path) -> GeoDataFrame:
+    """Read one employment estimate per site and validate it before allocating jobs."""
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        sites = pd.read_csv(path)
+    elif suffix in {".shp", ".zip"}:
+        sites = load_shapefile(str(path))
+    elif suffix in {".geojson", ".json"}:
+        sites = gpd.read_file(path)
+    else:
+        raise ValueError(f"Use CSV, shapefile (.shp or .zip) or GeoJSON for '{path}'.")
 
-    Args:
-        path: CSV with ``name``, ``lat``, ``lon``, ``jobs`` columns, plus
-            optional ``wage_class`` and ``source_note`` (see
-            ``SUPPLEMENTAL_JOBS_CSV``). Header names are case-insensitive.
-
-    Returns:
-        The validated table with lowercase column names, numeric ``lat`` /
-        ``lon`` / ``jobs``, and a normalized ``wage_class`` column.
-
-    Raises:
-        ValueError: If required columns are missing, coordinates or job counts
-            are non-numeric or non-positive, or a ``wage_class`` value is not
-            one of ``SUPPLEMENTAL_WAGE_COLS``.
-    """
-    sites = pd.read_csv(path)
     sites.columns = [str(c).strip().lower() for c in sites.columns]
-
-    missing = [c for c in SUPPLEMENTAL_REQUIRED_COLS if c not in sites.columns]
+    if not sites.columns.is_unique:
+        raise ValueError(f"Remove duplicate field names from '{path}'.")
+    required = ("jobs", "lon", "lat") if suffix == ".csv" else ("jobs",)
+    missing = [c for c in required if c not in sites.columns]
     if missing:
-        raise ValueError(f"Supplemental jobs CSV '{path}' is missing column(s): {missing}")
-
-    for col in ("lat", "lon", "jobs"):
+        raise ValueError(f"Supplemental jobs '{path}' is missing column(s): {missing}")
+    if sites.empty:
+        raise ValueError(f"No job sites in '{path}'. Supply sites or clear the setting.")
+    has_name = "name" in sites
+    if not has_name:
+        sites["name"] = [f"record {i + 1}" for i in range(len(sites))]
+    for col in required:
         sites[col] = pd.to_numeric(sites[col], errors="coerce")
-    bad = sites[sites[["lat", "lon", "jobs"]].isna().any(axis=1) | (sites["jobs"] <= 0)]
-    if not bad.empty:
+    bad = ~np.isfinite(sites["jobs"]) | (sites["jobs"] <= 0)
+    if bad.any():
         raise ValueError(
-            f"Supplemental jobs CSV '{path}' has non-numeric coordinates or non-positive "
-            f"job counts for site(s): {bad['name'].astype(str).tolist()}"
+            f"Fix invalid or non-positive jobs in '{path}' for {sites.loc[bad, 'name'].tolist()}."
+        )
+    if suffix == ".csv":
+        bad = ~sites["lon"].between(-180, 180) | ~sites["lat"].between(-90, 90)
+        if bad.any():
+            raise ValueError(
+                f"Check WGS 84 lon/lat in '{path}' for {sites.loc[bad, 'name'].tolist()}."
+            )
+        sites = gpd.GeoDataFrame(
+            sites, geometry=gpd.points_from_xy(sites["lon"], sites["lat"]), crs="EPSG:4326"
+        )
+    if not isinstance(sites, GeoDataFrame) or sites.crs is None:
+        raise ValueError(f"Define the site CRS for '{path}' (include the .prj file).")
+    geom = sites.geometry
+    bad = (
+        ~geom.geom_type.isin(["Point", "Polygon", "MultiPolygon"]) | geom.is_empty | ~geom.is_valid
+    )
+    if bad.any():
+        raise ValueError(
+            f"Supply valid points or polygons in '{path}' for {sites.loc[bad, 'name'].tolist()}."
         )
 
-    if "wage_class" not in sites.columns:
+    keys = ["name", "geometry"] if has_name else ["geometry"]
+    repeated = sites.duplicated(keys, keep=False)
+    if repeated.any():
+        raise ValueError(
+            f"Repeated sites in '{path}': {sites.loc[repeated, 'name'].tolist()}. "
+            "Use one estimate per site or distinguish co-located employers by name."
+        )
+    if "wage_class" not in sites:
         sites["wage_class"] = "unknown"
     sites["wage_class"] = sites["wage_class"].fillna("unknown").astype(str).str.strip().str.lower()
-    unknown_classes = sorted(set(sites["wage_class"]) - set(SUPPLEMENTAL_WAGE_COLS))
-    if unknown_classes:
+    bad = ~sites["wage_class"].isin(SUPPLEMENTAL_WAGE_COLS)
+    if bad.any():
         raise ValueError(
-            f"Supplemental jobs CSV '{path}' has unrecognized wage_class value(s) "
-            f"{unknown_classes}; use one of {sorted(SUPPLEMENTAL_WAGE_COLS)}."
+            f"Invalid wage_class in '{path}' for {sites.loc[bad, 'name'].tolist()}. "
+            f"Use one of {sorted(SUPPLEMENTAL_WAGE_COLS)}."
         )
-
-    logging.info(
-        "Loaded %d supplemental job site(s) totalling %d job(s) from '%s'.",
-        len(sites),
-        int(sites["jobs"].sum()),
-        path,
-    )
+    bands = [col for col in _WAGE_BANDS if col in sites]
+    for col in bands:
+        values = pd.to_numeric(sites[col], errors="coerce")
+        bad = sites[col].notna() & (~np.isfinite(values) | (values < 0))
+        if bad.any():
+            raise ValueError(
+                f"Fix invalid {col} in '{path}' for {sites.loc[bad, 'name'].tolist()}."
+            )
+        sites[col] = values
+    if bands:
+        bad = (sites[bands].sum(axis=1) > sites["jobs"]) | (
+            sites[bands].notna().any(axis=1) & sites["wage_class"].ne("unknown")
+        )
+        if bad.any():
+            raise ValueError(
+                f"Check wage bands in '{path}' for {sites.loc[bad, 'name'].tolist()}. "
+                "Their sum cannot exceed jobs. Use either bands or a wage_class."
+            )
+    logging.info("Loaded %d sites with %g jobs from '%s'.", len(sites), sites["jobs"].sum(), path)
     return sites
 
 
-def apply_supplemental_jobs(joined: GeoDataFrame, sites: pd.DataFrame) -> GeoDataFrame:
-    """Add each supplemental site's jobs to the block polygon containing it.
+def _site_weights(blocks: GeoDataFrame, geometry: Any, name: str) -> pd.Series:
+    """Return block weights for a single site, rejecting gaps and ambiguous coverage."""
+    candidates = blocks.sindex.query(geometry, predicate="intersects")
+    if not len(candidates):
+        raise ValueError(
+            f"Site '{name}' falls outside every block polygon. Check CRS and county FIPS."
+        )
+    if geometry.geom_type == "Point":
+        if len(candidates) != 1 or not geometry.within(blocks.geometry.iloc[candidates[0]]):
+            raise ValueError(
+                f"Move point '{name}' inside one block. Check boundaries and overlaps."
+            )
+        return pd.Series([1.0], index=candidates)
 
-    Every site's jobs are added to the containing block's ``tot_empl`` and to
-    the wage column its ``wage_class`` maps to (``unknown`` -> ``unk_wage``).
-    Any of those columns missing from *joined* (e.g. no LODES files were
-    supplied) are created at 0 first.
+    # Clip in the original block CRS so reprojecting long edges does not introduce gaps.
+    pieces = blocks.geometry.iloc[candidates].intersection(geometry)
+    pieces = pieces[pieces.geom_type.isin(["Polygon", "MultiPolygon", "GeometryCollection"])]
+    # Check coverage in native coordinates. Only the proportions use physical area.
+    covered = pieces.union_all()
+    if geometry.difference(covered).area > geometry.area * 1e-8:
+        raise ValueError(f"Site '{name}' extends outside the selected blocks. Check county FIPS.")
+    areas = pieces.to_crs("EPSG:6933").area
+    # A reprojection can turn a shared edge into a numerical sliver. Never
+    # replace a neighboring block's entire workforce on that basis.
+    areas = areas[areas > areas.sum() * 1e-10]
+    if areas.empty or not np.isfinite(areas.sum()):
+        raise ValueError(f"Check the geometry and CRS of site '{name}'. No usable area.")
+    if sum(piece.area for piece in pieces) - covered.area > geometry.area * 1e-8:
+        raise ValueError(f"Overlapping blocks at site '{name}'. Remove duplicate coverage.")
+    return areas / areas.sum()
 
-    Args:
-        joined: The Stage 3 block layer (geometry plus job columns).
-        sites: Validated table from :func:`load_supplemental_jobs`.
 
-    Returns:
-        A copy of *joined* with the patched job totals.
-
-    Raises:
-        ValueError: If any site falls outside every block polygon — a wrong
-            coordinate or a FIPS filter that excludes the site's county should
-            abort the run, not silently drop the jobs.
-    """
+def apply_supplemental_jobs(
+    joined: GeoDataFrame, sites: pd.DataFrame, *, mode: str = "add"
+) -> GeoDataFrame:
+    """Combine all supplied sites per block before adding to or replacing its LODES counts."""
+    if mode not in {"add", "override"}:
+        raise ValueError("Use 'add' or 'override' for SUPPLEMENTAL_JOBS_MODE.")
     if sites.empty:
         return joined
-    joined = joined.copy()
-
-    points = gpd.GeoDataFrame(
-        sites.reset_index(drop=True),
-        geometry=gpd.points_from_xy(sites["lon"], sites["lat"]),
-        crs="EPSG:4326",
-    )
-    if joined.crs is not None:
-        points = points.to_crs(joined.crs)
-
-    hits = gpd.sjoin(points, joined[[joined.geometry.name]], how="left", predicate="within")
-    # A point exactly on a shared boundary matches both blocks; keep the first.
-    hits = hits[~hits.index.duplicated(keep="first")]
-
-    unmatched = hits.loc[hits["index_right"].isna(), "name"].astype(str).tolist()
-    if unmatched:
-        raise ValueError(
-            f"Supplemental job site(s) {unmatched} fall outside every block polygon. "
-            "Check the coordinates, and that FIPS_TO_FILTER includes their county."
+    if joined.crs is None:
+        raise ValueError("Define the TIGER block CRS before assigning supplemental jobs.")
+    if not isinstance(sites, GeoDataFrame):
+        # Existing callers may pass an in-memory lon/lat table.
+        sites = gpd.GeoDataFrame(
+            sites, geometry=gpd.points_from_xy(sites["lon"], sites["lat"]), crs="EPSG:4326"
         )
+    sites = sites.to_crs(joined.crs)
+    blocks = joined.reset_index(drop=True)
+    columns = ["tot_empl", *SUPPLEMENTAL_WAGE_COLS.values()]
+    for col in columns:
+        if col not in blocks:
+            blocks[col] = 0.0
+        else:
+            blocks[col] = pd.to_numeric(blocks[col], errors="raise").fillna(0).astype(float)
 
-    for col in ("tot_empl", *SUPPLEMENTAL_WAGE_COLS.values()):
-        if col not in joined.columns:
-            joined[col] = 0.0
-        joined[col] = pd.to_numeric(joined[col], errors="coerce").fillna(0.0)
-
-    for row in hits.itertuples(index=False):
-        block_idx = row.index_right
-        jobs = float(row.jobs)
-        wage_col = SUPPLEMENTAL_WAGE_COLS[str(row.wage_class)]
-        joined.loc[block_idx, "tot_empl"] += jobs
-        joined.loc[block_idx, wage_col] += jobs
-        block_label = (
-            str(joined.loc[block_idx, LEFT_KEY]) if LEFT_KEY in joined.columns else str(block_idx)
-        )
+    contributions = []
+    for site in sites.to_dict("records"):
+        weights = _site_weights(blocks, site["geometry"], str(site["name"]))
+        counts = {"tot_empl": float(site["jobs"])}
+        for col in _WAGE_BANDS:
+            value = site.get(col)
+            counts[col] = float(value) if pd.notna(value) else 0.0
+        balance = counts["tot_empl"] - sum(counts[c] for c in _WAGE_BANDS)
+        counts["unk_wage"] = 0.0
+        counts[SUPPLEMENTAL_WAGE_COLS[site.get("wage_class", "unknown")]] += balance
+        contributions.append(pd.DataFrame({col: weights * n for col, n in counts.items()}))
         logging.info(
-            "Supplemental site '%s': +%d job(s) (%s wage) -> block %s.",
-            row.name,
-            int(jobs),
-            row.wage_class,
-            block_label,
+            "Site '%s' assigns %g jobs to %d block(s).", site["name"], site["jobs"], len(weights)
         )
-    return joined
+
+    totals = pd.concat(contributions).groupby(level=0).sum()
+    existing = blocks.loc[totals.index, columns]
+    if existing["tot_empl"].gt(0).any():
+        logging.warning(
+            "Affected blocks already contain %g jobs. Mode '%s'. Check for double counting "
+            "in add mode or unrelated employers in override mode.",
+            existing["tot_empl"].sum(),
+            mode,
+        )
+    blocks.loc[totals.index, columns] = existing + totals if mode == "add" else totals
+    blocks.index = joined.index
+    return blocks
+
+
+# Canonical version lives in utils/run_log.py.
+def extract_config_block(source_file: Path) -> str:
+    r"""Return the text between the CONFIG markers in *source_file*.
+
+    Reads ``source_file`` as UTF-8 text and slices out the lines strictly
+    *between* the first occurrence of ``# === BEGIN CONFIG ===`` and the first
+    subsequent occurrence of ``# === END CONFIG ===``.  The marker lines
+    themselves are excluded; whitespace and inline comments inside the block
+    are preserved verbatim.
+
+    Args:
+        source_file: Path to the Python source file to scan (typically
+            ``Path(__file__)`` from the calling script).
+
+    Returns:
+        The verbatim text of the configuration block, joined with ``\n``.
+
+    Raises:
+        ValueError: If either marker is missing or they appear out of order.
+        OSError: If ``source_file`` cannot be read.
+    """
+    _BEGIN = "# === BEGIN CONFIG ==="
+    _END = "# === END CONFIG ==="
+
+    lines: list[str] = source_file.read_text(encoding="utf-8").splitlines()
+
+    begin_idx: int | None = None
+    end_idx: int | None = None
+    for i, line in enumerate(lines):
+        stripped: str = line.strip()
+        if begin_idx is None and stripped == _BEGIN:
+            begin_idx = i
+        elif begin_idx is not None and stripped == _END:
+            end_idx = i
+            break
+
+    if begin_idx is None or end_idx is None:
+        raise ValueError(
+            f"Config markers not found in '{source_file}'. Expected '{_BEGIN}' and '{_END}'."
+        )
+
+    return "\n".join(lines[begin_idx + 1 : end_idx])
+
+
+def _write_jobs_log(
+    output: Path, sites_path: Path, mode: str, before: pd.Series, blocks: GeoDataFrame
+) -> None:
+    """Record the selected site file and the before and after totals for changed blocks."""
+    source = Path(__file__).resolve() if "__file__" in globals() else None
+    config = extract_config_block(source) if source else "(interactive session)"
+    changes = pd.DataFrame(
+        {LEFT_KEY: blocks[LEFT_KEY], "before": before, "after": blocks["tot_empl"]}
+    )
+    changes = changes[changes["before"] != changes["after"]]
+    output.with_name(f"{output.stem}_runlog.txt").write_text(
+        f"Run timestamp: {datetime.now().isoformat(timespec='seconds')}\n"
+        f"Source script: {source or '<interactive>'}\n"
+        f"Supplemental jobs: {sites_path}\nMode: {mode}\n"
+        f"Changed job totals (before output rounding)\n{changes.to_csv(index=False)}"
+        f"\nCONFIGURATION (verbatim from source)\n{config}\n",
+        encoding="utf-8",
+    )
 
 
 # =============================================================================
@@ -2205,6 +2399,7 @@ def run(
     intermediate_merged_shp: str | None = None,
     supplemental_jobs_csv: str | Path | None = None,
     fips_file: str | Path | None = None,
+    supplemental_jobs_mode: str | None = None,
 ) -> int:
     """Run the full three-stage pipeline.
 
@@ -2212,11 +2407,12 @@ def run(
     ``m.INPUT_CSV_DIR = ...; m.run()`` works after a plain import. Pass an empty
     string for an intermediate path to skip writing that artifact, and for
     *fips_file* to use *fips_to_filter* when ``FIPS_FILE`` is set.
+    The existing *supplemental_jobs_csv* argument also accepts a shapefile,
+    zipped shapefile or GeoJSON. A configured site file must exist.
 
     Returns:
-        Process exit code: 0 on success, 2 if required CONFIGURATION values
-        are still placeholders or the FIPS file cannot be used. Pipeline
-        failures raise ``SystemExit(1)``.
+        Return 0 on success, 2 for configuration errors or 1 for a site
+        processing error. Other pipeline failures raise ``SystemExit(1)``.
     """
     input_csv_dir = INPUT_CSV_DIR if input_csv_dir is None else input_csv_dir
     input_shp_dir = INPUT_SHP_DIR if input_shp_dir is None else input_shp_dir
@@ -2235,7 +2431,9 @@ def run(
         INTERMEDIATE_MERGED_SHP if intermediate_merged_shp is None else intermediate_merged_shp
     )
     supplemental_jobs_csv = (
-        SUPPLEMENTAL_JOBS_CSV if supplemental_jobs_csv is None else supplemental_jobs_csv
+        (SUPPLEMENTAL_JOBS_PATH or SUPPLEMENTAL_JOBS_CSV)
+        if supplemental_jobs_csv is None
+        else supplemental_jobs_csv
     )
 
     # Optional intermediates left at their placeholder mean "don't write them",
@@ -2263,6 +2461,23 @@ def run(
     except ValueError as exc:
         logging.error("%s", exc)
         return 2
+
+    supp_path = None
+    mode = SUPPLEMENTAL_JOBS_MODE if supplemental_jobs_mode is None else supplemental_jobs_mode
+    if supplemental_jobs_csv is not None and not _is_blank(str(supplemental_jobs_csv)):
+        supp_path = Path(supplemental_jobs_csv)
+        if not supp_path.is_file():
+            logging.error("Check the supplemental jobs path or clear it to disable: %s", supp_path)
+            return 2
+        outputs = (final_joined_features, intermediate_combined_csv, intermediate_merged_shp)
+        if any(path and Path(path).resolve() == supp_path.resolve() for path in outputs):
+            logging.error("Choose an output separate from the supplemental input: %s", supp_path)
+            return 2
+        try:
+            sites = load_supplemental_jobs(supp_path)
+        except (ValueError, OSError) as exc:
+            logging.error("Cannot read supplemental jobs from '%s': %s", supp_path, exc)
+            return 1
 
     try:
         # -------- Stage 1: CSV merge --------
@@ -2324,19 +2539,26 @@ def run(
             blocks_gdf, tract_attrs, block_jobs, block_households=block_households
         )
 
-        # Optional patch: job sites missing from LODES (drop-folder friendly —
-        # a configured path whose file was simply not dropped is skipped).
-        if supplemental_jobs_csv is not None and not _is_blank(str(supplemental_jobs_csv)):
-            supp_path = Path(supplemental_jobs_csv)
-            if supp_path.exists():
-                sites = load_supplemental_jobs(supp_path)
-                joined = apply_supplemental_jobs(joined, sites)
-            else:
-                logging.warning(
-                    "Supplemental jobs CSV '%s' not found; job patch skipped.", supp_path
-                )
+        if supp_path is not None:
+            before = (
+                joined["tot_empl"].fillna(0)
+                if "tot_empl" in joined
+                else pd.Series(0.0, index=joined.index)
+            )
+            try:
+                joined = apply_supplemental_jobs(joined, sites, mode=mode)
+            except (ValueError, OSError) as exc:
+                logging.error("Cannot apply supplemental jobs from '%s': %s", supp_path, exc)
+                return 1
 
         write_geo(joined, final_joined_features)
+        if supp_path is not None:
+            try:
+                _write_jobs_log(Path(final_joined_features), supp_path, mode, before, joined)
+            except (ValueError, OSError) as exc:
+                logging.error("Cannot write supplemental jobs run log: %s", exc)
+                if REQUIRE_RUN_LOG:
+                    return 1
 
         logging.info("Pipeline completed successfully.")
     except Exception:  # noqa: BLE001
@@ -2427,11 +2649,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--supplemental-jobs",
-        default=SUPPLEMENTAL_JOBS_CSV,
-        help=(
-            "Optional CSV of job sites missing from LODES (name, lat, lon, jobs "
-            "[, wage_class, source_note]); skipped with a warning if the file is absent."
-        ),
+        default=SUPPLEMENTAL_JOBS_PATH or SUPPLEMENTAL_JOBS_CSV,
+        help="CSV (lon, lat), GeoJSON or shapefile (.shp/.zip) of sites with jobs.",
+    )
+    parser.add_argument(
+        "--supplemental-jobs-mode",
+        choices=("add", "override"),
+        default=SUPPLEMENTAL_JOBS_MODE,
+        help="Add missing jobs or replace all jobs and wage bands in affected blocks.",
     )
     parser.add_argument(
         "--log-level",
@@ -2468,6 +2693,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         intermediate_combined_csv=args.intermediate_csv,
         intermediate_merged_shp=args.intermediate_shp,
         supplemental_jobs_csv=args.supplemental_jobs,
+        supplemental_jobs_mode=args.supplemental_jobs_mode,
         fips_file=args.fips_file,
     )
 
