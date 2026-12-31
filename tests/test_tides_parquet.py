@@ -310,6 +310,7 @@ def test_runner_direct_archive(tmp_path: Path, monthly: bool) -> None:
         assert {r["job"]: r["status"] for r in csv.DictReader(handle)} == {
             "tides_qaqc": "SUCCESS",
             "otp": "SUCCESS",
+            "operations_trends": "SUCCESS",
             "ridership": "SUCCESS",
         }
     assert not list(output.rglob("trips_performed.csv"))

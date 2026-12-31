@@ -39,9 +39,11 @@ transit_planning_with_python/
 │   ├── non_revenue_routes.txt
 │   ├── operating_non_revenue_routes.txt
 │   ├── run_settings.txt
+│   ├── service_groups.txt
 │   ├── service_standards.txt
 │   ├── stop_improvement_standards.txt
-│   └── time_periods.txt
+│   ├── time_periods.txt
+│   └── timepoint_notes.txt
 ├── sample_data/
 │   ├── census/
 │   │   └── README.md
@@ -157,6 +159,7 @@ transit_planning_with_python/
 │   │   ├── uscensus_tiger_join_arcpy.py
 │   │   └── uscensus_tiger_join_gpd.py
 │   ├── operations_tools/
+│   │   ├── operations_trends.py
 │   │   ├── otp_by_route.py
 │   │   ├── otp_runtime.py
 │   │   ├── runtime_by_route.py
@@ -419,6 +422,7 @@ transit_planning_with_python/
 │   ├── test_ntd_monthly_summary.py
 │   ├── test_ntd_monthly_trends_export.py
 │   ├── test_open_gtfs_file.py
+│   ├── test_operations_trends.py
 │   ├── test_otp_by_route.py
 │   ├── test_otp_runtime.py
 │   ├── test_pattern_map_exporter_gpd.py

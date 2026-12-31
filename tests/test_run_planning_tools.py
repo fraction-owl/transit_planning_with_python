@@ -406,6 +406,26 @@ def test_route_key_modes(tmp_path: Path) -> None:
     assert inv.route_entries[0]["route_short_names"] == "10"
 
 
+def test_overlapping_service_groups_use_profile_keys_and_respect_scope(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    feed = runner.inspect_feed(tiny_feed(tmp_path), "stop_code")
+    inv = runner.Inventory(feed, excluded=["R2"])
+    path = tmp_path / "service_groups.txt"
+    path.write_text("# Groups\nRt-66 = 10, 40, 40\nCirculator = 40\n", encoding="utf-8")
+    cfg["route_key"] = "auto"
+    with pytest.raises(ValueError, match="matches"):
+        runner.service_groups(path, cfg, inv)
+    cfg["route_key"] = "route_short_name"
+    assert runner.service_groups(path, cfg, inv) == {"Rt-66": ["R1", "R4"], "Circulator": ["R4"]}
+    cfg["tides_routes"] = "R1"
+    assert runner.service_groups(path, cfg, inv) == {"Rt-66": ["R1"], "Circulator": []}
+    for line in ("Unknown = 999", "Blank = 10,", "Twice = 10\nTwice = 40"):
+        path.write_text(line, encoding="utf-8")
+        with pytest.raises(ValueError, match="service_groups"):
+            runner.service_groups(path, cfg, inv)
+    assert runner.service_groups(tmp_path / "absent.txt", cfg, inv) == {}
+
+
 def test_route_lists_record(tmp_path: Path) -> None:
     config(tmp_path)
     (tmp_path / "non_revenue_routes.txt").write_text("20\nDC_R99\n")
@@ -662,11 +682,45 @@ def test_tides_arguments_parse_in_their_scripts(tmp_path: Path, job: str, module
     assert parsed.charts is False
 
 
+@pytest.mark.parametrize(
+    ("filename", "bad_value"),
+    [("service_groups.txt", "Bad = unknown"), ("timepoint_notes.txt", "01 = A\n01 = B")],
+)
+def test_bad_review_settings_only_block_monthly_review(
+    tmp_path: Path, filename: str, bad_value: str
+) -> None:
+    pytest.importorskip("matplotlib")
+    runner.templates(tmp_path, sample=True)
+    paths = tmp_path / "input_paths.txt"
+    paths.write_text(
+        paths.read_text().replace("../sample_data/", (ROOT / "sample_data").as_posix() + "/")
+    )
+    (tmp_path / filename).write_text(bad_value)
+    args = ["--settings-dir", str(tmp_path), "--only", "otp", "--validate-only"]
+    assert runner.main([*args, "--output-dir", str(tmp_path / "runs")]) == 2
+    rows = summary_rows(tmp_path)
+    assert rows["otp"]["status"] == "READY"
+    assert rows["operations_trends"]["status"] == "BLOCKED"
+    assert filename in rows["operations_trends"]["detail"]
+
+
 def test_sample_tides_jobs(tmp_path: Path) -> None:
     pytest.importorskip("matplotlib")
     assert runner.main(["--sample", "--only", "otp,ridership", "--output-dir", str(tmp_path)]) == 0
     rows = summary_rows(tmp_path)
     assert rows["otp"]["status"] == rows["ridership"]["status"] == "SUCCESS"
+    assert rows["operations_trends"]["status"] == "SUCCESS"
+    review = next(tmp_path.glob("run_*/operations_trends"))
+    with (review / "monthly.csv").open(encoding="utf-8") as handle:
+        months = list(csv.DictReader(handle))
+    assert {m["name"] for m in months if m["level"] == "group"} == {"North corridor", "Circulator"}
+    assert all(m["schedule_pct"] == "" for m in months)
+    assert len(list((review / "charts").glob("*.png"))) == len(
+        {(m["name"], m["level"]) for m in months}
+    )
+    assert (review / "segments.csv").exists()
+    assert (review / "timepoints.csv").exists()
+    assert "BEGIN CONFIG" in (review / "monthly_runlog.txt").read_text().splitlines()[3]
     with next(tmp_path.rglob("otp_target.csv")).open(encoding="utf-8-sig") as f:
         scores = list(csv.DictReader(f))
     assert {r["level"] for r in scores} == {"system", "route"}
@@ -945,7 +999,7 @@ def test_clever_and_prepared_tides_share_route_scope(
     def reports(folder: Path) -> dict[str, bytes]:
         return {
             p.relative_to(folder).as_posix(): p.read_bytes()
-            for job in ("otp", "tides_qaqc")
+            for job in ("otp", "tides_qaqc", "operations_trends")
             for p in (folder / job).rglob("*.csv")
         }
 

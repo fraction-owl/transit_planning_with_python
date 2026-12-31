@@ -120,6 +120,17 @@ DEFAULTS = {
 }
 OPERATING = "operating_non_revenue_routes"
 LISTS = ("express_routes", "non_revenue_routes", "event_routes", "holidays", OPERATING)
+REVIEW_FILES = {
+    "service_groups": """# Optional named route lists for the monthly operations review.
+# Use route_key from agency_settings.txt. A route may appear in several groups.
+# Rt-66 = 101, 102, 103
+# Circulator = 103, 105
+""",
+    "timepoint_notes": """# Optional context for operations staff. Use exact TIDES stop_id values.
+# These notes never exclude observations or suppress flags.
+# 0012 = Underground terminal. Check signal coverage with AVL support.
+""",
+}
 PERIODS = """Early AM = 04:00 - 06:00
 AM Peak = 06:00 - 09:00
 Midday = 09:00 - 15:00
@@ -477,11 +488,13 @@ def templates(folder: Path, sample: bool = False) -> None:
         "# List only isolated internal operating blocks, one route per line.\n"
     )
     files["holidays"] = "# Optional additional Holiday dates, one YYYY-MM-DD per line.\n"
+    files.update(REVIEW_FILES)
     files["time_periods"] = PERIODS
     files["county_fips"] = COUNTY_FIPS
     files[STANDARDS_FILE] = STANDARDS
     if sample:
         files["express_routes"] = "DC_R20\n"
+        files["service_groups"] = "North corridor = DC_R10, DC_R20\nCirculator = DC_R20, DC_R30\n"
     for name, body in files.items():
         path = folder / f"{name}.txt"
         if not path.exists():
@@ -1136,6 +1149,36 @@ def tides_routes(cfg: dict[str, str], inv: Inventory) -> list[str]:
     if excluded:
         raise ValueError(f"tides_routes lists routes the route lists exclude: {excluded[:8]}")
     return listed
+
+
+def service_groups(path: Path, cfg: dict[str, str], inv: Inventory) -> dict[str, list[str]]:
+    """Resolve overlapping agency lists to eligible GTFS IDs once, like other route lists."""
+    groups: dict[str, list[str]] = {}
+    if not path.exists():
+        return groups
+    eligible = set(tides_routes(cfg, inv))
+    key = cfg["route_key"]
+    for line in lines(path):
+        name, _, text = line.partition("=")
+        name = name.strip()
+        entries = [item.strip() for item in text.split(",")]
+        if not name or "" in entries or name in groups:
+            raise ValueError(
+                f"{path.name}: use one unique Name = route, route per line. Check {line!r}."
+            )
+        members = set()
+        for entry in entries:
+            matches = route_matches(entry, inv.feed.routes, key)
+            if not matches or (key == "auto" and len(matches) > 1):
+                raise ValueError(
+                    f"{path.name}: {name!r} entry {entry!r} matches {sorted(matches)}. "
+                    "Check route_key and the current GTFS routes."
+                )
+            members.update(matches)
+        if members - eligible:
+            LOG.warning("%s: outside the analysis scope: %s", name, sorted(members - eligible))
+        groups[name] = sorted(members & eligible)
+    return groups
 
 
 def inspect_tides(cfg: dict[str, str], inv: Inventory) -> None:
@@ -2067,6 +2110,43 @@ def command(
     return [python, str(script), *args]
 
 
+def review_command(
+    root: Path, run: Path, commands: dict[str, list[str]], target: str, groups: dict[str, list[str]]
+) -> list[str]:
+    """Use only the current batch's exports, settings snapshot and OTP interpreter."""
+    script = root / "scripts/operations_tools/operations_trends.py"
+    if not script.is_file():
+        raise ValueError(f"Missing {script}")
+    review = [
+        commands["otp"][0],
+        str(script),
+        "--input-dir",
+        str(run / "otp"),
+        "--output-dir",
+        str(run / "operations_trends"),
+        "--otp-target",
+        target,
+    ]
+    for group, members in groups.items():
+        if members:
+            review.append(f"--group={group}={','.join(members)}")
+    notes = run / "settings/timepoint_notes.txt"
+    if notes.is_file():
+        seen = set()
+        for line in lines(notes):
+            stop, _, note = line.partition("=")
+            stop = stop.strip()
+            if not stop or not note.strip() or stop in seen:
+                raise ValueError(
+                    f"{notes.name}: use one unique stop_id = note per line. Check {line!r}."
+                )
+            seen.add(stop)
+        review += ["--timepoint-notes", str(notes)]
+    if "tides_qaqc" in commands:
+        review.append(f"--qa-dir={run / 'tides_qaqc'}")
+    return review
+
+
 def scorecard(dest: Path, target: float) -> None:
     """Use actual counts to compare each day type to the agency target before rounding."""
     columns = [
@@ -2321,7 +2401,7 @@ def run_batch(
     sidecar = summary.with_name(summary.stem + "_runlog.txt")
     snapshot = run / "settings"
     snapshot.mkdir()
-    for item in (*DEFAULTS, *LISTS, "time_periods", STANDARDS_FILE):
+    for item in (*DEFAULTS, *LISTS, *REVIEW_FILES, "time_periods", STANDARDS_FILE):
         src = folder / (item + ".txt")
         if src.is_file():
             (snapshot / src.name).write_bytes(src.read_bytes())
@@ -2464,6 +2544,20 @@ def run_batch(
             reports.append(
                 Report(name, "BLOCKED" if issues else "READY", " | ".join(issues + notes))
             )
+        if "otp" in commands:
+            # Independent post-processing keeps the standard reports usable if a
+            # group is invalid. Read observations only from this run.
+            try:
+                groups = service_groups(snapshot / "service_groups.txt", cfg, inv)
+                audit["service_groups"] = groups
+                commands["operations_trends"] = review_command(
+                    root, run, commands, cfg["otp_target_pct"], groups
+                )
+                reports.append(
+                    Report("operations_trends", "READY", "See monthly.csv and flags.csv.")
+                )
+            except ERRORS as exc:
+                reports.append(Report("operations_trends", "BLOCKED", str(exc)))
     if conversion is not None:
         reports.insert(0, conversion)
     try:
@@ -2527,6 +2621,18 @@ def run_batch(
                     report.status = "FAILED"
                     report.detail = f"Hours input preparation failed: {exc}"
                     save_summary(summary, reports)
+            if report.job == "operations_trends" and report.status == "READY":
+                completed = {r.job for r in reports if r.status == "SUCCESS"}
+                if "otp" not in completed:
+                    report.status = "BLOCKED"
+                    report.detail = "Monthly observations unavailable. Check the otp job."
+                    save_summary(summary, reports)
+                    continue
+                if "tides_qaqc" not in completed:
+                    commands[report.job] = [
+                        arg for arg in commands[report.job] if not arg.startswith("--qa-dir=")
+                    ]
+                    report.detail += " GTFS coverage unavailable. Check tides_qaqc."
             if report.job == "coverage" and census and census.status != "SUCCESS":
                 report.status = "BLOCKED"
                 report.detail = "Census preparation failed. See census/console.log."

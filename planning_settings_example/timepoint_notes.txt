@@ -1,0 +1,3 @@
+# Optional context for operations staff. Use exact TIDES stop_id values.
+# These notes never exclude observations or suppress flags.
+# 0012 = Underground terminal. Check signal coverage with AVL support.

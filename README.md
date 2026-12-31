@@ -29,10 +29,10 @@ A rider complaint can tell you where to investigate. A monthly review can also u
 Open `run_summary.csv` in the newest [planning runner](PLANNING_RUNNER.md) output folder to see which reports ran and which had warnings. If you ran the operations reports with TIDES data, you can investigate reliability in three steps.
 
 1. Check `tides_qaqc/analysis_readiness.csv` for gaps in the route's observations.
-2. Open `otp/otp_target.csv` to compare OTP with the agency target by route and day type. Check how many timepoint visits were evaluated.
-3. For a route that warrants investigation, use the trip and segment reports under `otp/` to see whether delays start at the terminal or build up between stops.
+2. Open `operations_trends/charts/` for [monthly OTP, runtime and coverage](PLANNING_RUNNER.md#review-monthly-otp-and-runtime) across the system, individual routes and named service groups. Read the flagged months in `operations_trends/flags.csv` with their sample sizes.
+3. Use the timepoint and segment detail for flagged routes to locate recurring problems. Compare days and trips with Operations before drawing conclusions. The full trip and segment reports remain under `otp/`.
 
-The runner produces these reports today. Planned work includes [automated monthly flags for trends and unusual changes](https://github.com/fraction-owl/transit_planning_with_python/issues/259) and [a findings summary that links each flag to the supporting reports](https://github.com/fraction-owl/transit_planning_with_python/issues/436).
+Planned work includes [additional monthly trend checks](https://github.com/fraction-owl/transit_planning_with_python/issues/259) and [a findings summary that links each flag to the supporting reports](https://github.com/fraction-owl/transit_planning_with_python/issues/436).
 
 To investigate a short turn or a recurring delay, use the [ordered timepoint reports](PLANNING_RUNNER.md#investigate-a-timepoint-by-route-pattern). The pattern index shows how many trips matched the schedule and how many visits could be scored.
 

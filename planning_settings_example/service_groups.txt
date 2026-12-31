@@ -1,0 +1,4 @@
+# Optional named route lists for the monthly operations review.
+# Use route_key from agency_settings.txt. A route may appear in several groups.
+# Rt-66 = 101, 102, 103
+# Circulator = 103, 105
