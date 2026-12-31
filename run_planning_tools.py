@@ -96,6 +96,7 @@ DEFAULTS = {
         "demographics": "",
         "census_csv": "",
         "census_shp": "",
+        "title_vi_census": "",
         "stop_amenities": "",
         "stop_ridership": "",
         "output_dir": "",
@@ -195,17 +196,18 @@ GUIDE = {
 # A group marked "prepared OR raw" takes either option. Fill in one and leave the other blank.
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
-# qa, scheduled, operations, ridership, crowding, spatial, coverage, changes, history, facilities
+# qa, scheduled, operations, ridership, crowding, spatial, coverage, title_vi,
+# changes, history, facilities, route_profile
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
 # archive_operating_days = required weekdays, Monday first (1111100 for weekdays only).
 # include and exclude take comma-separated job names. Use --list to see them.
 # gis_backend = auto, arcpy or gpd. Auto prefers ArcPy.
-# Optional inclusive period in YYYY-MM-DD for hours and TIDES. Supply both dates.
+# Inclusive YYYY-MM-DD period for hours, TIDES, coverage and Title VI. Supply both or neither.
 # Only confirm complete TODS when all non-revenue movements are supplied.
 # Set allow_unfiltered_census to true only to allow all counties with no codes.
-# coverage_service_ids blank includes all services. stop_scope = all_stops or after_routes.
+# coverage_service_ids filters the one network estimate. stop_scope = all_stops or after_routes.
 # route_stops can add stop_inventory.csv. Choose off, served, all or passenger.
 # passenger keeps unscheduled stops and omits stops used only by non_revenue_routes.txt.
 """,
@@ -254,6 +256,8 @@ INPUT_GROUPS = {
 """,
     "census_csv": """\
 # Raw: set census_csv and census_shp and edit county_fips.txt.
+""",
+    "title_vi_census": """# Optional monitoring source. Also set title_vi_service_area.
 """,
     "stop_amenities": """
 # --- Facilities ---
@@ -326,7 +330,13 @@ JOBS = {
     "coverage": Job(
         "coverage",
         "service_coverage/gtfs_service_demographics_{gis}",
-        needs="demographics exclusions express gis coverage_miles",
+        needs="demographics exclusions express gis coverage_miles period",
+    ),
+    "title_vi": Job(
+        "title_vi",
+        "service_coverage/title_vi_minority_classifier_gpd",
+        "pandas geopandas pyproj shapely",
+        "exclusions period shapes fixed",
     ),
     "route_diff": Job("changes", "stop_analysis/gtfs_route_diff", needs="proposed"),
     "stop_diff": Job(
@@ -340,6 +350,13 @@ JOBS = {
         "facilities_tools/stop_upgrades_flagger",
         "pandas openpyxl",
         "stop_amenities stop_inventory stop_ridership stop_standards",
+    ),
+    # Read only successful results from this run. Keep this job last.
+    "route_profile": Job(
+        "route_profile",
+        "gtfs_exports/route_profile",
+        "pandas openpyxl",
+        "period fixed exclusions holidays layover_policy profile_settings",
     ),
 }
 SCHEDULE_JOBS = {"calendar", "hours", "interlining"}
@@ -425,6 +442,7 @@ OPTIONAL_SETTINGS = {
     "max_load_workbook",
     "census_csv",
     "census_shp",
+    "title_vi_census",
     "allow_unfiltered_census",
     "archive_operating_days",
     "clever_folder",
@@ -467,7 +485,7 @@ def templates(folder: Path, sample: bool = False) -> None:
             notes.get(k, "")
             + (
                 f'{k} = ""\n'
-                if k.startswith(("clever_", "census_", "max_load_")) and not v
+                if k.startswith(("clever_", "census_", "max_load_", "title_vi_census")) and not v
                 else f"{k} = {v}\n"
             )
             for k, v in settings.items()
@@ -537,7 +555,11 @@ def title_vi_threshold_met(cfg: Mapping[str, str], key: str, value: float) -> bo
 
 
 def read_settings(
-    folder: Path, sections: Sequence[str], *, allow_partial: bool = False
+    folder: Path,
+    sections: Sequence[str],
+    *,
+    allow_partial: bool = False,
+    validate_title_vi: bool = True,
 ) -> dict[str, str]:
     """Read the requested sections without resolving any batch input paths."""
     cfg: dict[str, str] = {}
@@ -565,7 +587,7 @@ def read_settings(
             raise ValueError(f"{path.name}: missing keys {sorted(missing)}")
     if "agency_settings" in sections:
         for key in TITLE_VI_THRESHOLDS:
-            if not cfg[key]:
+            if not validate_title_vi or not cfg[key]:
                 continue
             try:
                 threshold = float(cfg[key])
@@ -582,13 +604,17 @@ def read_settings(
 
 def settings_from(folder: Path) -> dict[str, str]:
     """Read the four key/value files and check the settings every job shares."""
-    cfg = read_settings(folder, list(DEFAULTS))
+    # Change thresholds belong to the pre-service review. Neither monthly job uses them.
+    cfg = read_settings(folder, list(DEFAULTS), validate_title_vi=False)
     for key in DEFAULTS["input_paths"]:
         if cfg[key]:
             path = folder / Path(cfg[key]).expanduser()
             # Resolving a virtual environment's python follows its symlink to the
             # base install, which lacks the environment's packages.
             cfg[key] = str(os.path.abspath(path) if key.endswith("python_exe") else path.resolve())
+    # The command builder runs in a settings snapshot. Resolve this path here.
+    if cfg.get("title_vi_service_area"):
+        cfg["title_vi_service_area"] = os.path.abspath(folder / cfg["title_vi_service_area"])
     if cfg["gtfs_current"]:
         resolved = str(current_feed(Path(cfg["gtfs_current"])))
         if cfg["gtfs"] and cfg["gtfs"] != resolved:
@@ -823,6 +849,8 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.add("crowding")
         if cfg["demographics"] or raw_census(cfg):
             profiles.add("coverage")
+        if cfg.get("title_vi_census"):
+            profiles.add("title_vi")
         if cfg["proposed_gtfs"]:
             profiles.add("changes")
         if not only and auto_facilities(cfg):
@@ -1621,6 +1649,14 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
             inv.notes["proposed"] = f"Proposed GTFS range {proposed.span}"
         except ERRORS as exc:
             inv.blocked["proposed"] = str(exc)
+    if "profile_settings" in needed:
+        try:
+            check_periods(folder / "time_periods.txt")
+            month = int(cfg.get("fiscal_year_start_month") or "1")
+            if not 1 <= month <= 12:
+                raise ValueError("fiscal_year_start_month must be 1 through 12.")
+        except ERRORS as exc:
+            inv.block("profile_settings", str(exc))
     inspect_stop_inputs(cfg, folder, inv, needed)
     if "demographics" in needed:
         try:
@@ -1630,9 +1666,13 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
         missing = set(split(cfg["coverage_service_ids"])) - feed.services
         if missing:
             inv.blocked["demographics"] = f"Unknown coverage service_ids: {sorted(missing)}"
+        cutoff = cfg.get("low_income_cutoff", "")
+        if cutoff and (not cutoff.isdecimal() or int(cutoff) not in INCOME_LIMITS):
+            inv.blocked["demographics"] = f"low_income_cutoff must be one of {INCOME_LIMITS}."
         if not cfg["coverage_service_ids"]:
             inv.notes["demographics"] = (
-                inv.notes.get("demographics", "") + " All GTFS service days combined."
+                inv.notes.get("demographics", "")
+                + " All active passenger service in the reporting period."
             ).strip()
     return inv
 
@@ -2150,7 +2190,11 @@ def command(
     """Check environment and registered script before building an argument vector."""
     job = JOBS[name]
     spatial = "{gis}" in job.script
-    python = (cfg["gis_python_exe"] if spatial else "") or cfg["python_exe"] or child_python()
+    python = (
+        (cfg["gis_python_exe"] if spatial or name == "title_vi" else "")
+        or cfg["python_exe"]
+        or child_python()
+    )
     available = packages(python)
     gis = gis_backend(cfg, available)
     required = set(job.modules.split())
@@ -2170,6 +2214,67 @@ def command(
     script = root / "scripts" / (job.script.format(gis=gis) + ".py")
     if not script.is_file():
         raise ValueError(f"Missing {script}")
+    if name == "route_profile":
+        options = dict(
+            gtfs=cfg["gtfs"],
+            span=inv.feed.span,
+            period=inv.period,
+            excluded=inv.excluded,
+            internal=inv.routes["non_revenue_routes"],
+            operating=inv.routes[OPERATING],
+            holidays=inv.holidays,
+            fiscal_month=int(cfg.get("fiscal_year_start_month") or 1),
+            layover=cfg["layover_in_revenue_hours"] == "true",
+            output=str(dest),
+            agency=cfg["agency"],
+            summary=SUMMARY_FILENAME,
+            planning_source=Path(cfg["demographics"]).name or "Census join",
+            reference=Path(cfg.get("title_vi_service_area", "")).name,
+            radius=cfg["coverage_miles"],
+            services=cfg["coverage_service_ids"],
+            tods=cfg.get("tods", ""),
+            confirmed=cfg["tods_movements_complete"] == "true",
+        )
+        return [python, str(script), json.dumps(options)]
+    if name in {"coverage", "title_vi"}:
+        worker = root / "planning_coverage.py"
+        if not worker.is_file():
+            raise ValueError(f"Missing {worker}")
+        settings: dict[str, Any] = dict(
+            job=name, gtfs=cfg["gtfs"], period=inv.period, excluded=inv.excluded, output=str(dest)
+        )
+        if name == "title_vi":
+            census = cfg.get("title_vi_census", "")
+            area = cfg.get("title_vi_service_area", "")
+            year = cfg.get("title_vi_acs_end_year", "")
+            if not census or not Path(census).exists():
+                raise ValueError("Set title_vi_census in input_paths.txt for the monitoring job.")
+            if not area or not (folder / area).is_file():
+                raise ValueError("Set title_vi_service_area to an adopted polygon layer.")
+            if not year.isdecimal() or len(year) != 4:
+                raise ValueError("title_vi_acs_end_year must be a four-digit year.")
+            if not cfg["projected_epsg"].isdecimal() or int(cfg["projected_epsg"]) <= 0:
+                raise ValueError("Check projected_epsg for monitoring.")
+            if cfg["title_vi_geography"] not in {"block", "block_group", "tract"}:
+                raise ValueError("Check title_vi_geography.")
+            settings.update(
+                census=census,
+                area=str((folder / area).resolve()),
+                year=int(year),
+                geography=cfg["title_vi_geography"],
+                crs="EPSG:" + cfg["projected_epsg"],
+            )
+            return [python, str(worker), json.dumps(settings)]
+        settings.update(
+            backend=gis,
+            by_route=cfg.get("_route_profile") == "true",
+            services=split(cfg["coverage_service_ids"]),
+            radius=float(cfg["coverage_miles"]),
+            cutoff=int(cfg.get("low_income_cutoff") or 0),
+            income="source cutoff unknown",
+        )
+        args, opts = arguments(name, cfg, inv, folder, dest, gis)
+        return [python, str(worker), json.dumps(settings), *([json.dumps(opts)] if opts else args)]
     args, opts = arguments(name, cfg, inv, folder, dest, gis)
     if opts:
         return [python, "-c", ADAPTER, str(script), json.dumps(opts)]
@@ -2290,9 +2395,24 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
                 for issue in csv.DictReader(findings):
                     if issue["severity"] == "REVIEW":
                         report.detail += f" Review {issue['start_date']}. {issue['action']}"
+        if report.job == "route_profile":
+            report.detail += " See route_profile/route_profile.xlsx and Sources for availability."
+        if report.job == "coverage":
+            (result,) = rows(dest, "coverage_summary.csv", "status layer_coverage_pct")
+            if result["status"] != "covered":
+                report.detail += (
+                    f" {result['status']} ({result['layer_coverage_pct']}% of buffer mapped)."
+                )
+            if result["unavailable"]:
+                report.detail += f" Unavailable: {result['unavailable']}."
+            report.detail += " See coverage/coverage_summary.csv."
         if report.job == "otp":
             scorecard(dest, float(cfg["otp_target_pct"]))
-        extra = {"otp": "otp_target", "headways": "weekday_headways"}
+        extra = {
+            "otp": "otp_target",
+            "headways": "weekday_headways",
+            "coverage": "coverage_summary",
+        }
         if report.job in extra:
             source = dest.parent / (Path(SUMMARY_FILENAME).stem + "_runlog.txt")
             if source.exists() or REQUIRE_RUN_LOG:
@@ -2421,6 +2541,8 @@ def run_batch(
 ) -> int:
     """Plan first, then run only eligible tools. Preserve all independent successes."""
     global run_folder
+    if "route_profile" in selected:
+        cfg = dict(cfg, _route_profile="true")
     now = dt.datetime.now().astimezone()
     run = output / now.strftime("run_%Y%m%d_%H%M%S_%f")
     run.mkdir(parents=True)

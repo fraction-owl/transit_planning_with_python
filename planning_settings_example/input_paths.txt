@@ -37,6 +37,8 @@ demographics =
 # Raw: set census_csv and census_shp and edit county_fips.txt.
 census_csv = ""
 census_shp = ""
+# Optional monitoring source. Also set title_vi_service_area.
+title_vi_census = ""
 
 # --- Facilities ---
 # stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).

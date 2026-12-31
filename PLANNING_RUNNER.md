@@ -970,6 +970,125 @@ How the draft is read:
 - IDs are checked against `stops.txt` before the reporting key is applied. A record on a station (`location_type = 1`) applies to its child stops. A child's own record takes precedence, and a difference is listed for review. Repeated records that agree count once. Platforms that share a stop code keep one status when their records agree and become `conflicting` otherwise.
 - Orphan IDs, invalid statuses, duplicates and shared codes are listed with their line numbers in `stop_amenity_issues.csv` and the Inventory Issues sheet.
 
+## Monthly route profile
+
+Add `route_profile` to `include` in `run_settings.txt` to run the profile last.
+Keep `profiles = auto` for the usual reports. Set both period dates to the
+month under review. The profile needs a fixed-schedule GTFS feed, pandas
+and openpyxl. For a focused run, choose one command.
+
+```shell
+python run_planning_tools.py --only route_profile
+python run_planning_tools.py --only coverage,title_vi,route_profile
+python run_planning_tools.py --only coverage,title_vi,tides_qaqc,otp,ridership,route_profile
+```
+
+Open `route_profile/route_profile.xlsx`. Each tab has a matching CSV. The first
+command needs only schedule data. The other commands add indicators when the
+corresponding inputs are available. The job reads successful reports from the
+same run by exact `route_id`. Missing, ambiguous or unavailable evidence leaves
+the affected indicators blank. Check Sources and the job logs before comparing
+routes. A numeric zero is a reported value.
+
+- **Routes** retains every row from GTFS routes.txt, including idle and internal
+  routes. Excluded routes retain scheduled trips and have blank passenger KPIs.
+  Period trips and days in service account for additions and removals.
+  Service days shows the weekdays with any service. List agency holiday
+  dates in `holidays.txt` as YYYY-MM-DD, one per line. Holidays served lists
+  the dates with trips, and Holiday trips counts them across all listed dates
+  in the period. They are already in the period totals. If no holiday was
+  configured in the window both fields are blank. The Sources tab identifies
+  each date's active service IDs. Other calendar exceptions can be special
+  events or partial changes and do not automatically become holidays here.
+  The ridership job supplies average weekday boardings per observed day.
+  The OTP job supplies weekday on-time share of evaluated visits and the
+  median and 85th percentile of observed trip runtimes. Review the sample counts.
+- **Typical service** uses the most common service set by day type in the
+  reporting window, excluding configured holidays. Span is the time from first
+  to last departure. The daily headway averages directional means and includes
+  service breaks. **By period** shows departure counts, intervals and median
+  scheduled runtimes by direction. A single departure has no headway.
+  Service times can exceed 24 hours. CSV departure times are fractions of a day.
+- **Annual hours** applies the feed to the fiscal year containing the first
+  reporting date. Set `fiscal_year_start_month = 7` in `agency_settings.txt` for
+  July through June. The default is January. Check `layover_in_revenue_hours`.
+  The profile uses the scheduled-hours calculation at full-year scope. It
+  assigns pull-outs to the following route and layovers and inter-trip
+  deadheads to the preceding route. Partial-year feeds leave totals blank.
+  Keep `tods_movements_complete = false` unless all movements are supplied.
+  The report separates recorded non-revenue trip hours, unresolved gaps and
+  excluded GTFS trips. These figures cannot establish actual vehicle hours.
+- **Data quality** shows the TIDES readiness report for the whole period. Record
+  coverage compares recorded and scheduled trips across all day types. The
+  weekday performance columns use their own samples. Missing records do not
+  prove that trips were cancelled. Review the QA columns in Routes before
+  using an observed result. Unchecked means there was no matching QA report.
+- **Sources** identifies the reporting window, selected dates, calculation
+  rules and available inputs. For route residents use `gis_backend = gpd`
+  with `coverage`. The job dissolves stop buffers within each route and writes
+  `coverage/route_residents.csv`. Routes overlap, so use the single network
+  estimate for system totals. ArcPy coverage provides network totals only.
+  The independent `title_vi` job supplies the minority-route flag for
+  monitoring. A blank means no classification.
+
+
+## Monthly network coverage and Title VI monitoring
+
+Use `--only coverage` to estimate the population and jobs served across the network.
+Use `--only title_vi` for the optional route and stop classifications. To run both
+in one batch, use `--only coverage,title_vi`. Each job has its own inputs, output
+folder and status. Both use the reporting period in `run_settings.txt` or the
+full feed span when both dates are blank. The calendar includes service additions
+and removals. The runner excludes internal routes, optional event exclusions and
+calls that allow neither pickup nor drop-off.
+
+### One network estimate
+
+Provide a prepared regional demographics layer or the paired Census inputs
+described below. Include every jurisdiction served. Use the finest reliable
+geography available for each measure. Allocating a tract estimate to blocks
+does not create observed block counts.
+
+The runner buffers the active passenger stops by `coverage_miles`, dissolves
+overlaps once and allocates each polygon's counts by area. Use a blank
+`coverage_service_ids` for every active service or enter a comma-separated list
+to narrow the selection. Either way, `coverage/coverage_summary.csv` has **one
+data row**. The pre-service setting `min_daily_trips` has no monthly effect.
+Use `coverage/coverage_stops.csv` to audit the stops. The estimate measures
+straight-line proximity, without accounting for barriers or service frequency.
+
+The summary lists residents, minority residents, households, low-income households
+and jobs. A blank means unavailable. A zero means the estimate rounded to zero.
+`layer_coverage_pct` measures the share of the dissolved buffer mapped by the
+input polygons. It cannot certify the completeness of individual counts. If
+less than 99.99% is mapped, the run summary flags partial coverage. Partial
+figures describe only the overlap. No overlap leaves all counts blank.
+
+With an explicit `low_income_cutoff`, GeoPandas sums the B19001 bands below
+that boundary when available. For a prepared count, provide matching
+`cutoff_usd` metadata on every polygon. ArcPy requires that metadata for an
+explicit cutoff. Without a cutoff the summary uses the source definition.
+Review `income_definition`, `unavailable` and the job log before comparing runs.
+
+### Optional monitoring
+
+Set `title_vi_census` in `input_paths.txt` to the monitoring Census folder
+or prepared classifier layer. Set `title_vi_service_area` in
+`agency_settings.txt` to the adopted reference polygon. Both paths may be
+relative to the settings folder. Check `title_vi_acs_end_year`,
+`title_vi_geography` and `projected_epsg`. The classifier needs GeoPandas
+in the GIS interpreter and scheduled trips with shapes.
+
+The monitoring job uses all active passenger service in the period, independent
+of the planning service ID filter. It runs the existing classifier on each
+eligible trip template once. It does not weight mileage by the number of service
+dates. Join `title_vi/minority_routes.csv` by `route_id` and
+`title_vi/minority_area_stops.csv` by `stop_id`. Keep missing classifications
+separate. The reference polygon sets the monitoring benchmark and never clips the
+planning totals. These classifications support screening. The pre-service runner
+validates the separate service-change thresholds.
+
+
 ## Prepare Census data for coverage
 
 Set the current GTFS feed and choose one input method in `input_paths.txt`. Use paths relative to the settings directory or absolute paths.
@@ -1041,7 +1160,7 @@ Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. E
 
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. Setting `max_load_workbook` adds [crowding](#check-monthly-trip-loads) independently of TIDES. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. Setting `max_load_workbook` adds [crowding](#check-monthly-trip-loads) independently of TIDES. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage. Setting `title_vi_census` adds monitoring. Add `route_profile` to `include` for the consolidated workbook.
 
 The `auto` profile adds facilities when you set `stop_amenities` or `stop_ridership`, or when the GTFS folder or ZIP contains `stop_amenities.txt`. An explicit `stop_amenities` path takes precedence. Without `stop_ridership`, `auto` runs `stop_survey` and skips `stop_flags`.
 
@@ -1057,6 +1176,8 @@ Add `spacing` to `include` for regular spatial QA. Use `all` to assess every reg
 | crowding | max_load | Trip load flags from one prepared Statistics by Route and Trip workbook |
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
 | coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
+| title_vi | title_vi | Optional monitoring classifications by route and stop |
+| route_profile | route_profile | [One route profile workbook](#monthly-route-profile) and six CSV tables |
 | changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
 | facilities | stop_survey, stop_flags | Amenity status of every served stop, and stops whose daily average boardings meet a standard but lack the amenity |
 
@@ -1137,6 +1258,8 @@ The runner resolves each list to `route_id` values once, then passes each report
 | spacing | `FILTER_OUT_LIST` with `route_id` values |
 | coverage (GeoPandas) | `--routes-exclude` with short names. `--express-routes` takes `route_id` values. |
 | coverage (ArcPy) | `GTFS_ROUTE_SHORT_NAMES` with the kept short names |
+| title_vi | Active passenger trips by route ID |
+| route_profile | Full route inventory with passenger exclusions applied to KPI joins |
 | route_diff, stop_diff | None. They compare full feeds. |
 | stop_survey | `ROUTE_BLACKLIST` with short names |
 | stop_flags | None. It reads the stops in `stop_ridership`. |
