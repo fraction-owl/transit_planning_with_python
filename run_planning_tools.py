@@ -22,12 +22,14 @@ import json
 import logging
 import math
 import os
+import re
+import sqlite3
 import subprocess
 import sys
 import time
 import zipfile
 from collections import Counter, deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
@@ -247,7 +249,8 @@ INPUT_GROUPS = {
 """,
     "demographics": """
 # --- Coverage: prepared demographics OR raw Census ---
-# Prepared: a joined demographics shapefile.
+# Set demographics to a joined shapefile, a single-layer GeoPackage or a folder
+# of five-year ACS B03002 and matching TIGER block groups (title_vi_acs_end_year).
 """,
     "census_csv": """\
 # Raw: set census_csv and census_shp and edit county_fips.txt.
@@ -1352,11 +1355,61 @@ def verified_counties(path: Path, python: str, cfg: dict[str, str], inv: Invento
     return ", ".join(sorted(actual))
 
 
+def geopackage_layer(path: Path) -> str:
+    """Require an unambiguous polygon layer without loading GIS libraries."""
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            layers = db.execute(
+                "SELECT table_name, geometry_type_name FROM gpkg_geometry_columns"
+            ).fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError(f"Cannot read demographics GeoPackage {path}: {exc}") from exc
+    if len(layers) != 1 or str(layers[0][1]).upper() not in {"POLYGON", "MULTIPOLYGON"}:
+        raise ValueError(f"Provide a GeoPackage with exactly one polygon layer: {path}")
+    return str(layers[0][0])
+
+
+def acs_folder(cfg: dict[str, str]) -> bool:
+    """Distinguish the native ACS bundle from the paired raw block downloads."""
+    return bool(cfg.get("demographics")) and Path(cfg["demographics"]).is_dir()
+
+
+def check_acs_folder(path: Path, year: str) -> None:
+    """Check download names during preflight. The classifier validates rows at execution."""
+    if not re.fullmatch(r"[0-9]{4}", year):
+        raise ValueError("title_vi_acs_end_year must be a four-digit end year.")
+    files = [p for p in path.iterdir() if p.is_file() and not p.name.startswith(".")]
+    tables = [
+        p for p in files if re.fullmatch(r"ACS.*\.B03002(?:-Data.*\.csv|.*\.zip)", p.name, re.I)
+    ]
+    shapes = [p for p in files if re.fullmatch(r"tl_\d{4}_\d{2}_bg\.(zip|shp)", p.name, re.I)]
+    if not tables or not shapes:
+        raise ValueError(f"Supply ACSDT5Y{year}.B03002 and tl_{year}_SS_bg files in {path}.")
+    for table in tables:
+        if not table.name.upper().startswith(f"ACSDT5Y{year}.B03002"):
+            raise ValueError(f"Expected ACSDT5Y{year}.B03002, found {table.name}.")
+    for shape in shapes:
+        if not shape.name.lower().startswith(f"tl_{year}_"):
+            raise ValueError(f"Use {year} TIGER block groups, found {shape.name}.")
+        if shape.suffix.lower() == ".shp" and not complete_shapefile(shape):
+            raise ValueError(f"Check SHX, DBF and PRJ files for {shape}.")
+
+
 def check_demographics(cfg: dict[str, str], folder: Path, inv: Inventory) -> None:
     """Check raw or prepared inputs without importing a GIS package."""
     if not raw_census(cfg) and not cfg.get("resume_coverage"):
-        if not complete_shapefile(Path(cfg["demographics"])):
-            raise ValueError("Provide a demographics shapefile with SHX, DBF and PRJ.")
+        path = Path(cfg["demographics"])
+        if acs_folder(cfg):
+            year = cfg["title_vi_acs_end_year"]
+            check_acs_folder(path, year)
+            inv.notes["demographics"] = f"ACS {int(year) - 4}-{year} B03002 block groups."
+        elif path.suffix.lower() == ".gpkg":
+            inv.notes["demographics"] = f"GeoPackage layer: {geopackage_layer(path)}."
+        elif not complete_shapefile(path):
+            raise ValueError(
+                "Provide a demographics shapefile with SHX, DBF and PRJ, a single-layer "
+                "GeoPackage or an ACS block-group folder."
+            )
         return
     if not cfg.get("resume_coverage"):
         if cfg["demographics"]:
@@ -1700,6 +1753,16 @@ module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 options = json.loads(sys.argv[2])
+fc = options.get("DEMOGRAPHICS_FC", "")
+if fc.lower().endswith(".gpkg"):
+    import arcpy
+    with arcpy.EnvManager(workspace=fc):
+        layers = arcpy.ListFeatureClasses()
+    if not layers or len(layers) != 1:
+        raise ValueError("Expected one demographics feature class in " + fc)
+    options["DEMOGRAPHICS_FC"] = str(Path(fc) / layers[0])
+    if not module.detect_demog_schema(options["DEMOGRAPHICS_FC"]).outputs:
+        raise ValueError("GeoPackage lacks ArcPy coverage fields such as POP_TOT or MINOR_CNT.")
 if Path(sys.argv[1]).stem == "scheduled_service_hours":
     logging.basicConfig(level=logging.INFO)
     for key in ("gtfs_path","tods_path","output_dir"):
@@ -1994,6 +2057,49 @@ def gis_backend(cfg: dict[str, str], available: set[str]) -> str:
     if cfg["gis_backend"] == "auto":
         return "arcpy" if "arcpy" in available else "gpd"
     return cfg["gis_backend"]
+
+
+# Use the same native estimates as the classifier. Keep GIS imports in the
+# subprocess so that the planning notebook can use a separate interpreter.
+ACS_PREPARE = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from title_vi_minority_classifier_gpd import read_acs_block_groups
+
+source = read_acs_block_groups(Path(sys.argv[2]), int(sys.argv[3]))
+print(source.vintage, source.source, source.fingerprint)
+layer = source.layer
+if sys.argv[4] == "arcpy":
+    layer = layer.rename(columns={"total_pop": "POP_TOT", "minority": "MINOR_CNT"})
+    layer = layer.astype({"POP_TOT": "float64", "MINOR_CNT": "float64"})
+layer.to_file(sys.argv[5], index=False)
+print(len(layer), "block groups written")
+"""
+
+
+def acs_command(root: Path, cfg: dict[str, str], python: str, dest: Path) -> list[str]:
+    """Prepare a coverage layer with field names appropriate to the selected backend."""
+    folder = root / "scripts" / "service_coverage"
+    if not (folder / "title_vi_minority_classifier_gpd.py").is_file():
+        raise ValueError(f"Missing Title VI ACS reader in {folder}.")
+    required = {"geopandas", "pandas", "pyproj", "shapely"}
+    available = packages(python)
+    gis = gis_backend(cfg, available)
+    if not required <= available:
+        python = cfg["python_exe"] or child_python()
+        if not required <= packages(python):
+            raise ValueError("ACS preparation needs GeoPandas in gis_python_exe or python_exe.")
+    return [
+        python,
+        "-c",
+        ACS_PREPARE,
+        str(folder),
+        cfg["demographics"],
+        cfg["title_vi_acs_end_year"],
+        gis,
+        str(dest / "joined.shp"),
+    ]
 
 
 def census_command(
@@ -2450,11 +2556,15 @@ def run_batch(
                         saved = Path(cfg["demographics"])
                         actual = verified_counties(saved, python, cfg, inv)
                         notes.append(f"Reusing {saved}. Counties: {actual}.")
-                    if name == "coverage" and raw_census(cfg):
+                    if name == "coverage" and (raw_census(cfg) or acs_folder(cfg)):
                         dest = run / "census"
                         prepared = dict(cfg, demographics=str(dest / "joined.shp"))
                         cmd = command(name, prepared, inv, root, snapshot, run / name)
-                        commands["census"] = census_command(root, cfg, cmd[0], dest, inv)
+                        commands["census"] = (
+                            acs_command(root, cfg, cmd[0], dest)
+                            if acs_folder(cfg)
+                            else census_command(root, cfg, cmd[0], dest, inv)
+                        )
                         census = Report("census", "READY", inv.notes["demographics"])
                         reports.append(census)
                         commands[name] = cmd
@@ -2537,7 +2647,9 @@ def run_batch(
             if report.status == "READY":
                 LOG.info("Running %s", report.job)
                 execute(report, commands[report.job], run / report.job, cfg)
-                if report.job == "census" and report.status == "SUCCESS":
+                # The paired block join uses county_fips.txt. A native ACS table
+                # defines its own scope and the reader checks every requested GEOID.
+                if report.job == "census" and report.status == "SUCCESS" and raw_census(cfg):
                     try:
                         verified_counties(
                             run / "census/joined.shp", commands["census"][0], cfg, inv

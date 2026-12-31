@@ -99,7 +99,7 @@ Install the GeoPandas stack in the Python environment running the pre-check.
 
 #### Native block groups for Title VI monitoring
 
-The default Census input for the [standalone classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) is **2019–2023 ACS five-year block groups**. This matches the geography and period used for transit service monitoring in the Fairfax County Title VI Program 2026–2029 (§3.3, pp. 64–65, footnote 22). The pre-service runner accepts the same folder and reads it once for both feeds.
+The default Census input for the [standalone classifier](scripts/service_coverage/title_vi_minority_classifier_gpd.py) is **2019–2023 ACS five-year block groups**. This matches the geography and period used for transit service monitoring in the Fairfax County Title VI Program 2026–2029 (§3.3, pp. 64–65, footnote 22). The pre-service runner reads the same folder once for both feeds. Monthly coverage can also use [this folder](#prepare-census-data-for-coverage).
 
 Put these downloads together in a dedicated folder such as `data/title_vi`. Keep their original names and use one copy of each file, either zipped or extracted.
 
@@ -115,7 +115,7 @@ python run_pre_service_change.py --before current.zip --after proposal.zip --out
 
 The classifier joins the 12-digit block-group GEOID directly. It calculates minority residents as total population (`B03002_001E`) minus non-Hispanic White alone (`B03002_003E`). Check `minority_areas.csv` for group counts and shares. The ACS rows define coverage. Review warnings about omitted groups and miles outside the layer. B03002 provides only the two population measures in the pre-check. For households, income and jobs, use the prepared-layer workflow below.
 
-To select another five-year release, set `ACS_END_YEAR` or `--acs-end-year` in the classifier, or `title_vi_acs_end_year` in the pre-check's `agency_settings.txt`. Use the corresponding TIGER files. The reader checks the release in the download names and the geography in the records. It cannot authenticate renamed files. Leave `CENSUS_VINTAGE` blank for the ACS folder. Block groups can be aggregated to tracts but cannot support block-level classification.
+To select another five-year release, set `ACS_END_YEAR` or `--acs-end-year` in the classifier, or `title_vi_acs_end_year` in the runners' `agency_settings.txt`. Use the corresponding TIGER files. The reader checks the release in the download names and the geography in the records. It cannot authenticate renamed files. Leave `CENSUS_VINTAGE` blank for the ACS folder. Block groups can be aggregated to tracts but cannot support block-level classification.
 
 **Benchmark choice.** The dataset alone does not reproduce Fairfax's classifications. The standalone default uses the served-stop buffer. For a county benchmark, supply a county polygon with `--service-area-method polygon --service-area-path county.gpkg` while retaining all served counties in the Census folder. The classifier computes the share from the supplied data and applies the selected route method to all routes. It does not fix the share at 52.5% or switch express routes to a stop count.
 
@@ -971,10 +971,22 @@ How the draft is read:
 
 ## Prepare Census data for coverage
 
-Choose one input method in `input_paths.txt`. Both require the current GTFS feed.
+Set the current GTFS feed and choose one input method in `input_paths.txt`. Use paths relative to the settings directory or absolute paths.
 
-- For a prepared layer, set `demographics` to a compatible polygon shapefile with its SHX, DBF and PRJ files. Leave both raw paths blank. The runner uses the layer's existing geographic scope and ignores `county_fips.txt`.
-- For raw downloads, leave `demographics` blank and supply both directories. If the settings and Census directories are siblings, use the following entries.
+- **Prepared layer.** Set `demographics` to a shapefile with its SHX, DBF and PRJ sidecars, or a GeoPackage with one polygon layer. Export just the desired layer if a GeoPackage contains several. Use the field names expected by the selected backend. For example, use `total_pop` and `minority` for GeoPandas, or `POP_TOT` and `MINOR_CNT` for ArcPy.
+- **Native ACS block groups.** Set `demographics` to the [B03002 and TIGER folder](#native-block-groups-for-title-vi-monitoring). Set `title_vi_acs_end_year` in `agency_settings.txt` for another five-year release. The default is 2023. The `census` job reuses the classifier's reader and writes `census/joined.shp` with the original 12-digit GEOIDs and counts. It needs GeoPandas in the GIS or regular Python interpreter even if ArcPy runs coverage. Only population and minority population are available from this table. See `census/console.log` for source details.
+
+For either option, leave `census_csv` and `census_shp` blank. The supplied layer or ACS table defines the study area. The runner ignores `county_fips.txt` for these inputs. Reuse an ACS result by setting `demographics` to its joined shapefile with the same backend. The block-level `--resume-coverage` option remains specific to the paired downloads below.
+
+```ini
+demographics = ../data/title_vi
+census_csv =
+census_shp =
+```
+
+To use a prepared GeoPackage instead, change the first line to `demographics = ../data/coverage.gpkg`. Run `python run_planning_tools.py --only coverage --validate-only` to check input paths, layer metadata and filenames. Remove `--validate-only` to process the actual data. This job measures service coverage. It does not run the Title VI classifier.
+
+**Paired raw downloads.** Leave `demographics` blank and supply both directories. If the settings and Census directories are siblings, use the following entries.
 
 ```ini
 demographics = ""
