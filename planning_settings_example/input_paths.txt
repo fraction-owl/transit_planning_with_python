@@ -34,6 +34,9 @@ ntd_workbook = ""
 # One single-sheet Statistics by Route and Trip .xlsx for the reporting period.
 max_load_workbook = ""
 
+# Optional aggregate reports. Point at one signup or month. See RIDECHECK.md.
+ridecheck_folder = ""
+
 # --- Coverage: prepared demographics OR raw Census ---
 # Set demographics to a joined shapefile, a single-layer GeoPackage or a folder
 # of five-year ACS B03002 and matching TIGER block groups (title_vi_acs_end_year).

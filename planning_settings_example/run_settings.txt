@@ -1,6 +1,6 @@
 # profiles = auto, all, or a comma-separated selection of
 # qa, scheduled, operations, ridership, ntd, crowding, spatial, coverage, title_vi,
-# changes, history, facilities, route_profile
+# changes, history, facilities, ridecheck, route_profile
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
@@ -28,3 +28,12 @@ allow_unfiltered_census = false
 coverage_service_ids = 
 stop_scope = all_stops
 route_stop_inventory = off
+# Ridecheck settings. Leave dates blank until confirmed for all files.
+# ridecheck_period_type = signup
+# ridecheck_start_date =
+# ridecheck_end_date =
+# ridecheck_units = unconfirmed
+# ridecheck_stop_source = auto
+# ridecheck_route_field = ROUTE_NAME
+# ridecheck_stop_field = STOP_ID
+# ridecheck_stop_flags = false
