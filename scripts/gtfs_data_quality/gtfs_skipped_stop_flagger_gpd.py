@@ -34,8 +34,8 @@ All files are written under ``OUTPUT_DIR``:
 - ``intra_route_skipped_stops.csv``: intra-route trip-level skipped-stop
   findings.
 - ``segment_plots/run_<timestamp>/``: PNG maps of flagged segments plus
-  per-route overview plots. Each run writes to a new folder, so plots from an
-  earlier run never sit beside the current CSVs.
+  per-route overview plots. Each run writes to a new folder. Repeated segments
+  with the same boundary stops get a numeric filename suffix (_2, _3, ...).
 
 Typical usage
 -------------
@@ -999,10 +999,16 @@ def locate_stops_along_shape(
         fraction = np.clip(((point - starts) * vectors).sum(axis=1) / safe_lengths**2, 0.0, 1.0)
         offsets = starts + fraction[:, None] * vectors - point
         distances = np.hypot(offsets[:, 0], offsets[:, 1])
-        # Each run of consecutive near segments is one pass; keep its closest point.
-        near = np.concatenate(([0], (distances <= distances.min() + tolerance).astype(int), [0]))
-        edges = np.flatnonzero(np.diff(near))
-        best = [a + int(np.argmin(distances[a:b])) for a, b in zip(edges[::2], edges[1::2])]
+        # Adjacent segments can leave the stop on a spur and come back. They
+        # belong to one pass only if their shared vertex is also near the stop.
+        limit = distances.min() + tolerance
+        near = distances <= limit
+        vertices = starts[1:] - point
+        joined = np.zeros(len(coords), dtype=bool)
+        joined[1:-1] = near[:-1] & near[1:] & (np.hypot(vertices[:, 0], vertices[:, 1]) <= limit)
+        first = np.flatnonzero(near & ~joined[:-1])
+        last = np.flatnonzero(near & ~joined[1:])
+        best = [a + int(np.argmin(distances[a : b + 1])) for a, b in zip(first, last)]
         candidates.append((start_measures[best] + fraction[best] * lengths[best], distances[best]))
 
     located = [i for i, cand in enumerate(candidates) if cand is not None]
@@ -1576,42 +1582,6 @@ def find_intra_route_skipped_stops(
 # =============================================================================
 
 
-def _find_segment_indices(
-    seq: Sequence[str],
-    start_key: str,
-    end_key: str,
-) -> Tuple[int, int]:
-    """Find index span [i0, i1] for a segment between two shared stops.
-
-    Uses the first occurrence of start_key, and the first occurrence of end_key
-    after that.
-
-    Args:
-        seq: Ordered stop key sequence.
-        start_key: Start stop key.
-        end_key: End stop key.
-
-    Returns:
-        Tuple of (start_index, end_index).
-
-    Raises:
-        KeyError: If start or end stop are not found in the expected order.
-    """
-    try:
-        i0 = seq.index(start_key)
-    except ValueError as exc:
-        msg = f"Start stop key {start_key} not in sequence."
-        raise KeyError(msg) from exc
-
-    try:
-        i1 = seq.index(end_key, i0 + 1)
-    except ValueError as exc:
-        msg = f"End stop key {end_key} not found in sequence after start ({start_key})."
-        raise KeyError(msg) from exc
-
-    return i0, i1
-
-
 def _parse_semicolon_list(value: str) -> List[str]:
     """Parse a semicolon-separated string into a list of non-empty tokens.
 
@@ -1672,31 +1642,17 @@ def plot_mismatch_segment(
     if base_seq is None or other_seq is None:
         logging.info("Skipping plot: missing sequences for %s or %s.", base_key, other_key)
         return None
+    if not all(key in base_seq and key in other_seq for key in (start_key, end_key)):
+        logging.info("Skipping plot: missing boundary stops for %s vs %s.", base_key, other_key)
+        return None
     if base_geom is None or other_geom is None:
         logging.info("Skipping plot: missing shapes for %s or %s.", base_key, other_key)
         return None
 
-    # run_segment_comparison() compares against a reversed reference when it
-    # runs the corridor the opposite way; use the same order here.
-    if sequences_are_reversed(base_seq, other_seq):
-        other_seq = list(reversed(other_seq))
-
-    try:
-        i0, i1 = _find_segment_indices(base_seq, start_key, end_key)
-        j0, j1 = _find_segment_indices(other_seq, start_key, end_key)
-    except KeyError as exc:
-        logging.info("Skipping plot for %s vs %s: %s", base_key, other_key, exc)
-        return None
-
-    base_segment_keys = base_seq[i0 : i1 + 1]
-    other_segment_keys = other_seq[j0 : j1 + 1]
-
+    # Boundaries are consecutive matches in a longest common subsequence.
+    # A shared interior stop would be another match between them. Looking up
+    # the keys again can pull stops from an earlier pass through a loop.
     candidate_missing = set(_parse_semicolon_list(row.get("candidate_missing_stop_keys", "")))
-
-    base_interior = set(base_segment_keys[1:-1])
-    other_interior = set(other_segment_keys[1:-1])
-
-    shared_interior = base_interior.intersection(other_interior) - candidate_missing
 
     fig, ax = plt.subplots(figsize=(6, 6))
 
@@ -1746,9 +1702,6 @@ def plot_mismatch_segment(
     # Start/end stops.
     _scatter_keys([start_key, end_key], marker="o", size=40, label="segment boundary")
 
-    # Shared interior stops.
-    _scatter_keys(shared_interior, marker=".", size=25, label="shared interior")
-
     # Candidate missing stops (on reference route, absent from missing route).
     _scatter_keys(candidate_missing, marker="v", size=45, label="candidate missing stops")
 
@@ -1781,10 +1734,15 @@ def plot_mismatch_segment(
     safe_other = f"{_sanitize_token(other_route_id)}_{_sanitize_token(other_dir)}"
     safe_start = _sanitize_token(start_key)
     safe_end = _sanitize_token(end_key)
-    filename = f"seg_{safe_base}_vs_{safe_other}_{safe_start}_{safe_end}.png"
+    stem = f"seg_{safe_base}_vs_{safe_other}_{safe_start}_{safe_end}"
     out_dir = PLOT_DIR if plot_dir is None else plot_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / filename
+    # A loop can have multiple findings with the same boundary keys.
+    out_path = out_dir / f"{stem}.png"
+    suffix = 2
+    while out_path.exists():
+        out_path = out_dir / f"{stem}_{suffix}.png"
+        suffix += 1
 
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -2482,8 +2440,7 @@ def run_plotting(ctx: GTFSContext, mismatches_df: pd.DataFrame) -> None:
     If mismatches_df is non-empty, one plot is generated per segment showing:
       - Base and other shapes.
       - Segment boundary stops.
-      - Shared interior stops.
-      - Unique stops on base and other within that segment.
+      - Candidate missing stops from the finding.
 
     If mismatches_df is empty, overview plots are generated only for route pairs that:
       - Share at least one logical stop, and
