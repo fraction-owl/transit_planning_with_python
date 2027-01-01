@@ -4,7 +4,8 @@ Run with the planning runner's ntd job or edit the configuration and run this fi
 Use one values-only sheet with row 1 headers and one row per route, service period
 and distinct schedule. Keep different schedules only when their days are additive.
 DAYS may be fractional. ACTUAL_TRIPS, ASCH_TRIPS and REV_MILES are daily averages.
-MTH_BOARD, MTH_REV_HOURS and MTH_PASS_MILES are monthly totals. No APC is needed.
+MTH_BOARD, MTH_REV_HOURS and MTH_PASS_MILES are monthly totals. Supply MTH_REV_MILES
+instead of REV_MILES for monthly vehicle revenue miles. No APC is needed.
 
 Outputs are local CSVs with matching run logs. The flags file identifies source
 cells without repeating counts. Detail and productivity files contain agency data.
@@ -56,7 +57,9 @@ RATIOS = {
     "PPM": "REV_MILES",
 }
 DAILY = {"ACTUAL_TRIPS", "ASCH_TRIPS", "REV_MILES"}
-COLUMNS = ["MTH_BOARD", *RATIOS.values(), "MTH_PASS_MILES"]
+COLUMNS = ["MTH_BOARD", *RATIOS.values(), "MTH_PASS_MILES", "MTH_REV_MILES"]
+TRIP_LENGTH = "Avg trip length mi"
+LOAD = "Avg onboard load"
 DIAGNOSTICS = [
     "route",
     "period",
@@ -162,16 +165,50 @@ def filename_months(source: Path) -> set[str]:
     return found
 
 
-def affected(field: str) -> str:
+def affected(field: str, monthly_miles: bool = False) -> str:
     """Identify exactly which ratios depend on a source column."""
-    return (
-        ", ".join(
-            name
-            for name, denom in RATIOS.items()
-            if field in {"MTH_BOARD", denom} or (field == "DAYS" and denom in DAILY)
-        )
-        or "None"
-    )
+    miles = {"MTH_REV_MILES"} if monthly_miles else {"REV_MILES", "DAYS"}
+    inputs = {
+        name: {"MTH_BOARD", denom} | ({"DAYS"} if denom in DAILY else set())
+        for name, denom in RATIOS.items()
+    }
+    inputs["PPM"] = {"MTH_BOARD"} | miles
+    inputs[TRIP_LENGTH] = {"MTH_PASS_MILES", "MTH_BOARD"}
+    inputs[LOAD] = {"MTH_PASS_MILES"} | miles
+    return ", ".join(name for name, fields in inputs.items() if field in fields) or "None"
+
+
+def distance_measures(
+    passenger: float | None, boards: float | None, miles: float | None
+) -> dict[str, Any]:
+    """Divide unrounded, compatible totals independently and explain unavailable results."""
+    results: dict[str, Any] = {}
+    for metric, denom, label in (
+        (TRIP_LENGTH, boards, "boardings"),
+        (LOAD, miles, "vehicle revenue miles"),
+    ):
+        value = None
+        reason = ""
+        if passenger is None or not math.isfinite(passenger) or passenger < 0:
+            reason = "Missing or invalid passenger miles"
+        elif denom is None or not math.isfinite(denom) or denom <= 0:
+            reason = f"Missing or nonpositive {label}"
+        elif not math.isfinite(passenger / denom):
+            reason = "Ratio out of range"
+        else:
+            value = passenger / denom
+        results[metric] = value
+        results[metric + " reason"] = reason
+    return results
+
+
+def revenue_miles(row: dict[str, Any], monthly: bool) -> float | None:
+    """Scale daily mileage by this schedule's days exactly once."""
+    miles = row.get("MTH_REV_MILES" if monthly else "REV_MILES")
+    days = 1 if monthly else row["DAYS"]
+    if miles is None or miles <= 0 or days is None or days <= 0:
+        return None
+    return miles * days if math.isfinite(miles * days) else None
 
 
 def read_detail(source: Path, month: str) -> tuple[pd.DataFrame, pd.DataFrame, str]:
@@ -198,6 +235,7 @@ def read_detail(source: Path, month: str) -> tuple[pd.DataFrame, pd.DataFrame, s
         headers = [str(c.value or "").strip().upper().replace(" ", "_") for c in next(rows, ())]
         cols = {key: i for i, key in enumerate(headers) if key}
         missing = {"ROUTE_NAME", "SERVICE_PERIOD", "DAYS", "MTH_BOARD"} - cols.keys()
+        monthly_miles = "MTH_REV_MILES" in cols and "REV_MILES" not in cols
         repeated = [k for k, count in Counter(headers).items() if k and count > 1]
         where = f"{source.name} / {sheet.title}"
         if missing or repeated:
@@ -244,7 +282,7 @@ def read_detail(source: Path, month: str) -> tuple[pd.DataFrame, pd.DataFrame, s
             row.update(ROUTE_NAME=route, SERVICE_PERIOD=day, EXCEL_ROW=row_no, period=month)
             flags = []
             for field in COLUMNS:
-                if field not in cols:
+                if field not in cols or (field == "MTH_REV_MILES" and not monthly_miles):
                     continue
                 raw = row[field]
                 value = number(raw)
@@ -283,15 +321,20 @@ def read_detail(source: Path, month: str) -> tuple[pd.DataFrame, pd.DataFrame, s
                             cell=f"{get_column_letter(cols[field] + 1)}{row_no}",
                             field=field,
                             reason=reason,
-                            affected_metrics=affected(field),
+                            affected_metrics=affected(field, monthly_miles),
                         )
                     )
             row["DATA_FLAGS"] = ", ".join(flags)
+            row["Revenue mi"] = revenue_miles(row, monthly_miles)
+            row.update(
+                distance_measures(row.get("MTH_PASS_MILES"), row["MTH_BOARD"], row["Revenue mi"])
+            )
             details.append(row)
     if not details:
         raise ValueError(f"{where}. No route detail rows.")
     data = pd.DataFrame(details)
-    days = data.DAYS.where(data.DAYS.gt(0)).groupby(data.ROUTE_NAME).sum()
+    days = data.DAYS.astype(float)
+    days = days.where(days.gt(0)).groupby(data.ROUTE_NAME).sum()
     over = days[(days - limit).round(9) > 0.05]
     if len(over):
         raise ValueError(f"{where}. DAYS exceed {limit} for {list(over.index)}. Check schedules.")
@@ -308,7 +351,16 @@ def read_detail(source: Path, month: str) -> tuple[pd.DataFrame, pd.DataFrame, s
         summary.append(f"DAYS over calendar limit within 0.05 for {list(rounded.index)}")
     if skipped:
         summary.append(f"Skipped report or single-cell rows {skipped}")
-    absent = sorted((set(RATIOS.values()) - cols.keys()))
+    missing = set(RATIOS.values()) - cols.keys()
+    if monthly_miles:
+        missing.discard("REV_MILES")
+    absent = sorted(missing)
+    if "MTH_PASS_MILES" not in cols:
+        summary.append("No MTH_PASS_MILES. Trip length and onboard load unavailable")
+    if monthly_miles:
+        summary.append("Using monthly MTH_REV_MILES")
+    elif "MTH_REV_MILES" in cols:
+        summary.append("Using daily REV_MILES. Ignored MTH_REV_MILES")
     if absent:
         summary.append("Missing columns " + ", ".join(f"{k} ({affected(k)})" for k in absent))
     if issues:
@@ -325,6 +377,24 @@ def read_detail(source: Path, month: str) -> tuple[pd.DataFrame, pd.DataFrame, s
     return data, flags_table, " | ".join(summary)
 
 
+def total(frame: pd.DataFrame, field: str) -> float | None:
+    """Withhold an incomplete sum without losing genuine zero counts."""
+    if field not in frame or frame.empty:
+        return None
+    series = frame[field]
+    if series.isna().any() or (series < 0).any():
+        return None
+    zeros_allowed = field in {"MTH_BOARD", "MTH_PASS_MILES", "Boardings", "Passenger mi"}
+    if not zeros_allowed and (series == 0).any():
+        return None
+    if field in DAILY:
+        if frame.DAYS.isna().any() or (frame.DAYS <= 0).any():
+            return None
+        series = series * frame.DAYS
+    value = float(series.sum())
+    return value if math.isfinite(value) else None
+
+
 def by_day(data: pd.DataFrame, match: Matcher) -> pd.DataFrame:
     """Use complete sums for each ratio independently, including split schedules."""
     rows = []
@@ -332,23 +402,10 @@ def by_day(data: pd.DataFrame, match: Matcher) -> pd.DataFrame:
         rid, status = match(str(route))
         warnings = sorted({f for value in group.DATA_FLAGS for f in value.split(", ") if f})
 
-        def total(field: str, frame: pd.DataFrame = group) -> float | None:
-            if field not in frame:
-                return None
-            series = frame[field]
-            if series.isna().any() or (series < 0).any():
-                return None
-            if field != "MTH_BOARD" and (series == 0).any():
-                return None
-            if field in DAILY:
-                if frame.DAYS.isna().any() or (frame.DAYS <= 0).any():
-                    return None
-                series = series * frame.DAYS
-            value = float(series.sum())
-            return value if math.isfinite(value) else None
-
-        boards = total("MTH_BOARD")
-        values = {field: total(field) for field in RATIOS.values()}
+        boards = total(group, "MTH_BOARD")
+        passenger = total(group, "MTH_PASS_MILES")
+        values = {field: total(group, field) for field in RATIOS.values() if field != "REV_MILES"}
+        values["REV_MILES"] = total(group, "Revenue mi")
         row = {
             "NTD route": route,
             "Route ID": rid,
@@ -367,11 +424,64 @@ def by_day(data: pd.DataFrame, match: Matcher) -> pd.DataFrame:
             row[name] = round(value, 4) if value is not None and math.isfinite(value) else None
         row["Flags"] = ", ".join(warnings)
         row["Excel rows"] = ", ".join(map(str, group.EXCEL_ROW))
+        row["Month"] = group.period.iloc[0]
+        row["Passenger mi"] = passenger
+        row.update(distance_measures(passenger, boards, values["REV_MILES"]))
         rows.append(row)
     result = pd.DataFrame(rows)
     overlapping = result["Route ID"].ne("") & result.duplicated(["Route ID", "Day"], keep=False)
-    result.loc[overlapping, "Match"] = "Overlapping keys"
+    # Different source labels can map to one GTFS ID across multiple day types.
+    # Apply the calendar limit to the combined route too, excluding known duplicates.
+    first = date.fromisoformat(data.period.iloc[0] + "-01")
+    limit = calendar.monthrange(first.year, first.month)[1]
+    matched = result[~overlapping & result.Match.eq("Passenger")]
+    days = matched.Days.astype(float).groupby(matched["Route ID"]).sum()
+    excess = days.index[(days - limit).round(9) > 0.05]
+    result.loc[overlapping | result["Route ID"].isin(excess), "Match"] = "Overlapping keys"
     return result
+
+
+def monthly_totals(table: pd.DataFrame, feed_count: int | None = None) -> pd.DataFrame:
+    """Summarize reported service, counting each eligible route/day at most once."""
+    (month,) = table["Month"].unique()
+    standalone = table.Match.eq("Unchecked").all()
+    key = "NTD route" if standalone else "Route ID"
+    eligible = "Unchecked" if standalone else "Passenger"
+    rows = []
+
+    def summarize(group: pd.DataFrame, route: str = "", day: str = "All") -> None:
+        included = group[group.Match == eligible]
+        skipped = group[group.Match != eligible].Match.value_counts()
+        passenger = total(included, "Passenger mi")
+        boards = total(included, "Boardings")
+        miles = total(included, "Revenue mi")
+        rows.append(
+            {
+                "Month": month,
+                "Scope": "Route" if route else "System",
+                "Route ID": "" if standalone else route,
+                "NTD route": route if standalone else "",
+                "Day": day,
+                "Basis": "Reported rows, unchecked" if standalone else "Reported passenger matches",
+                "Included routes": included[key].nunique(),
+                "Feed passenger routes": feed_count if not route and day == "All" else None,
+                "Included groups": len(included),
+                "Omitted groups": len(group) - len(included),
+                "Omissions": ", ".join(f"{name} ({count})" for name, count in skipped.items()),
+                "Passenger mi": passenger,
+                "Boardings": boards,
+                "Revenue mi": miles,
+                **distance_measures(passenger, boards, miles),
+            }
+        )
+
+    for route, group in table.groupby(key):
+        if route and group.Match.isin([eligible, "Overlapping keys"]).any():
+            summarize(group, route=str(route))
+    for day, group in table.groupby("Day"):
+        summarize(group, day=str(day))
+    summarize(table)
+    return pd.DataFrame(rows)
 
 
 def export(table: pd.DataFrame, path: Path, source: Path, month: str) -> None:
@@ -391,7 +501,9 @@ def export(table: pd.DataFrame, path: Path, source: Path, month: str) -> None:
             + "".join(f"{k} = {v!r}\n" for k, v in settings.items())
             + "# === END CONFIG ===\n"
             + f"Rows = {len(table)}\n"
-            + "Daily inputs = ACTUAL_TRIPS, ASCH_TRIPS, REV_MILES\n",
+            + "Daily inputs = ACTUAL_TRIPS, ASCH_TRIPS, REV_MILES\n"
+            + "Monthly inputs = MTH_BOARD, MTH_REV_HOURS, MTH_PASS_MILES, "
+            + "MTH_REV_MILES (only if REV_MILES absent)\n",
             encoding="utf-8",
         )
     except OSError:
@@ -422,7 +534,10 @@ def main(*, validate_only: bool = False) -> int:
     if not validate_only:
         export(data, dest / "ntd_detail.csv", source, REPORT_MONTH)
         export(result, dest / "ntd_by_day.csv", source, REPORT_MONTH)
-        summary += " | See ntd_by_day.csv"
+        feed_count = len(set(ROUTES).difference(EXCLUDED)) if ROUTES is not None else None
+        totals = monthly_totals(result, feed_count)
+        export(totals, dest / "ntd_totals.csv", source, REPORT_MONTH)
+        summary += " | See ntd_by_day.csv and ntd_totals.csv"
     logger = logging.warning if data.attrs["review"] or len(unresolved) else logging.info
     logger("%s", summary)
     return 0

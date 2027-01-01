@@ -169,6 +169,13 @@ def monthly_tables(run: Path, statuses: dict[str, str], notes: dict[str, str]) -
             "Actual trips",
             "Scheduled trips",
             "Revenue mi",
+            "Passenger mi",
+            "Avg trip length mi",
+            "Avg onboard load",
+            "Included routes",
+            "Feed passenger routes",
+            "Included groups",
+            "Omitted groups",
             "Daily boardings",
             "PPH",
             "PPT actual",
@@ -194,6 +201,27 @@ def monthly_tables(run: Path, statuses: dict[str, str], notes: dict[str, str]) -
         logging.warning("Omitting %s. %s", source, exc)
         notes["NTD"] = "Check ntd/ntd_by_day.csv."
         return tables, {}
+    notes["NTD distance"] = (
+        "Trip length is miles per boarding. Average load is passenger miles per vehicle "
+        "revenue mile. PPM counts boardings per vehicle revenue mile."
+    )
+    source = run / "ntd" / "ntd_totals.csv"
+    if source.is_file():
+        try:
+            with source.open(encoding="utf-8-sig", newline="") as f:
+                totals = [
+                    {k: number(row, k) if k in numeric else v for k, v in row.items()}
+                    for row in csv.DictReader(f)
+                ]
+            if totals:
+                tables["NTD totals"] = totals
+                notes["NTD totals"] = (
+                    "Ratios of sums for reported passenger matches only. Check omissions "
+                    "and missing inputs. Feed passenger routes includes inactive routes."
+                )
+        except (OSError, ValueError, csv.Error) as exc:
+            logging.warning("Omitting %s. %s", source, exc)
+            notes["NTD totals"] = "Check ntd/ntd_totals.csv."
     return tables, weekday
 
 
@@ -698,6 +726,8 @@ def build(cfg: Record) -> dict[str, list[Record]]:
             "NTD weekday PPH": number(productivity, "PPH"),
             "NTD weekday PPT actual": number(productivity, "PPT actual"),
             "NTD weekday PPM": number(productivity, "PPM"),
+            "NTD weekday avg trip length mi": number(productivity, "Avg trip length mi"),
+            "NTD weekday avg onboard load": number(productivity, "Avg onboard load"),
         }
         roster.append(record)
         for label, by_route in typical_days.items():
@@ -793,6 +823,7 @@ def display_format(col: str) -> str:
         return "#,##0.00"
     if (
         col.endswith((" h", " min", " mi", "PPH", "PPT actual", "PPT scheduled", "boardings"))
+        or col.endswith("onboard load")
         or col == "Days"
     ):
         return "#,##0.0"

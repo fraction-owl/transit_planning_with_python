@@ -37,12 +37,14 @@ def workbook(folder: Path, *changes: dict, omit: tuple[str, ...] = ()) -> Path:
     assert sheet is not None
     sheet.title = "Detail"
     headers = [key for key in EXAMPLE if key not in omit]
+    if any("MTH_REV_MILES" in row for row in changes):
+        headers.append("MTH_REV_MILES")
     sheet.append(headers)
     sheet.append(["Report heading"])
     sheet.append([])
     for row in changes:
         values = {**EXAMPLE, **row}
-        sheet.append([values[k] for k in headers])
+        sheet.append([values.get(k) for k in headers])
     sheet["G4"].number_format = "#,##0.00"
     book.save(path)
     return path
@@ -103,9 +105,16 @@ def test_one_bad_cell_in_split_schedule(
     assert "ntd_flags.csv" in summary and "1 route/day" in summary
     row = ntd.by_day(data, ntd.route_index(None, [])).iloc[0]
     assert {name for name in ntd.RATIOS if pd.isna(row[name])} == unavailable
-    assert issue.affected_metrics == (
-        ", ".join(k for k in ntd.RATIOS if k in unavailable) or "None"
-    )
+    if field in {"MTH_PASS_MILES", "MTH_BOARD"}:
+        unavailable.add(ntd.TRIP_LENGTH)
+    if field in {"MTH_PASS_MILES", "REV_MILES", "DAYS"}:
+        unavailable.add(ntd.LOAD)
+    assert set(issue.affected_metrics.split(", ")) == unavailable
+    system = ntd.monthly_totals(ntd.by_day(data, ntd.route_index(None, []))).iloc[-1]
+    for record in (data.iloc[-1], row, system):
+        for metric in (ntd.TRIP_LENGTH, ntd.LOAD):
+            assert pd.isna(record[metric]) == (metric in unavailable)
+            assert bool(record[metric + " reason"]) == (metric in unavailable)
 
 
 @pytest.mark.parametrize(
@@ -137,6 +146,11 @@ def test_boardings_only_and_matching(tmp_path: Path) -> None:
     ]
     assert result["PPT actual"].isna().all() and result["PPT scheduled"].eq(10).all()
     assert result["Daily boardings"].eq(500).all()
+    assert result[ntd.LOAD].isna().all()
+    assert result[ntd.TRIP_LENGTH + " reason"].str.contains("passenger miles").all()
+    system = ntd.monthly_totals(result).iloc[-1]
+    assert system["Included groups"] == 0 and system["Omitted groups"] == 5
+    assert pd.isna(system.Boardings) and pd.isna(system[ntd.LOAD])
 
 
 def test_duplicate_and_month_guards(tmp_path: Path) -> None:
@@ -163,10 +177,97 @@ def test_valid_zero_and_malformed_header(tmp_path: Path) -> None:
     path = workbook(tmp_path, {"MTH_BOARD": 0, "MTH_PASS_MILES": 0})
     data, flags, _ = ntd.read_detail(path, "2026-10")
     assert flags.flag.tolist() == ["zero_ridership_nonzero_days"]
-    assert ntd.by_day(data, ntd.route_index(None, [])).iloc[0]["Daily boardings"] == 0
+    row = ntd.by_day(data, ntd.route_index(None, [])).iloc[0]
+    assert row["Daily boardings"] == row[ntd.LOAD] == 0
+    assert pd.isna(row[ntd.TRIP_LENGTH]) and "boardings" in row[ntd.TRIP_LENGTH + " reason"]
     path = workbook(tmp_path, {}, omit=("DAYS",))
     with pytest.raises(ValueError, match="row 1.*DAYS"):
         ntd.read_detail(path, "2026-10")
+
+
+@pytest.mark.parametrize("normalized", [True, False])
+def test_monthly_miles_and_valid_zero(tmp_path: Path, normalized: bool) -> None:
+    inputs = {"MTH_PASS_MILES": "1,200", "MTH_BOARD": 300, "REV_MILES": 10}
+    if normalized:
+        inputs["MTH_REV_MILES"] = 200
+    path = workbook(
+        tmp_path,
+        inputs,
+        {**inputs, "ROUTE_NAME": "20", "MTH_PASS_MILES": 0},
+        omit=("REV_MILES",) if normalized else (),
+    )
+    data, flags, summary = ntd.read_detail(path, "2026-10")
+    assert flags.empty and "Missing columns" not in summary
+    by_day = ntd.by_day(data, ntd.route_index(None, []))
+    for frame in (data, by_day):
+        assert frame["Revenue mi"].tolist() == [200, 200]
+        assert frame[ntd.TRIP_LENGTH].tolist() == [4, 0]
+        assert frame[ntd.LOAD].tolist() == [6, 0]
+    assert by_day.PPM.tolist() == [1.5, 1.5]
+    system = ntd.monthly_totals(by_day).iloc[-1]
+    assert system[ntd.TRIP_LENGTH] == 2 and system[ntd.LOAD] == 3
+    assert "unchecked" in system.Basis
+
+
+def test_monthly_mileage_independent_of_days(tmp_path: Path) -> None:
+    path = workbook(tmp_path, {"DAYS": None, "MTH_REV_MILES": 500}, omit=("REV_MILES",))
+    data, flags, _ = ntd.read_detail(path, "2026-10")
+    assert flags.affected_metrics.tolist() == ["Daily boardings, PPT actual, PPT scheduled"]
+    row = ntd.by_day(data, ntd.route_index(None, [])).iloc[0]
+    assert row.PPM == 20 and row[ntd.LOAD] == pytest.approx(52345.6 / 500)
+    path = workbook(tmp_path, {"MTH_REV_MILES": 1})
+    data, _, message = ntd.read_detail(path, "2026-10")
+    assert "Ignored MTH_REV_MILES" in message and data["Revenue mi"].iloc[0] == 20000
+
+
+def test_weighting_scope_and_overlapping_aliases(tmp_path: Path) -> None:
+    path = workbook(
+        tmp_path,
+        {"MTH_BOARD": 300, "MTH_PASS_MILES": 1200, "REV_MILES": 10},
+        {"SCHEDULE_NAME": "B", "MTH_BOARD": 10, "MTH_PASS_MILES": 20, "DAYS": 2, "REV_MILES": 5},
+        {
+            "SERVICE_PERIOD": "HOL",
+            "MTH_BOARD": 50,
+            "MTH_PASS_MILES": 75,
+            "DAYS": 1,
+            "REV_MILES": 15,
+        },
+        {"ROUTE_NAME": "20", "MTH_BOARD": 200, "MTH_PASS_MILES": 300, "REV_MILES": 8},
+        {"ROUTE_NAME": "30"},
+        {"ROUTE_NAME": "C"},
+        {"ROUTE_NAME": "40"},
+        {"ROUTE_NAME": "unknown"},
+    )
+    data, _, _ = ntd.read_detail(path, "2026-10")
+    routes = {"A": "10", "B": "20", "C": "30", "D": "40"}
+    table = ntd.by_day(data, ntd.route_index(routes, ["D"]))
+    day = table[(table["Route ID"] == "A") & (table.Day == "Weekday")].iloc[0]
+    assert day[ntd.TRIP_LENGTH] == pytest.approx(1220 / 310)
+    assert day[ntd.LOAD] == pytest.approx(1220 / 210)
+    totals = ntd.monthly_totals(table, feed_count=3)
+    route = totals[totals["Route ID"] == "A"].iloc[0]
+    assert route[ntd.TRIP_LENGTH] == pytest.approx(1295 / 360)
+    assert route[ntd.LOAD] == pytest.approx(1295 / 225)
+    weekday = totals[totals.Day == "Weekday"].iloc[0]
+    assert weekday[ntd.TRIP_LENGTH] == pytest.approx(1520 / 510)
+    assert weekday[ntd.LOAD] == pytest.approx(1520 / 370)
+    system = totals.iloc[-1]
+    assert system.Month == "2026-10" and system.Scope == "System" and system.Day == "All"
+    assert system["Included routes"] == 2 and system["Feed passenger routes"] == 3
+    assert system["Included groups"] == 3 and system["Omitted groups"] == 4
+    assert "Overlapping keys (2)" in system.Omissions
+    assert "Excluded (1)" in system.Omissions and "Unmatched (1)" in system.Omissions
+    assert (system["Passenger mi"], system.Boardings, system["Revenue mi"]) == (1595, 560, 385)
+    assert system[ntd.TRIP_LENGTH] == pytest.approx(1595 / 560)
+    assert system[ntd.LOAD] == pytest.approx(1595 / 385)
+
+
+def test_aliases_cannot_exceed_calendar_days(tmp_path: Path) -> None:
+    path = workbook(tmp_path, {}, {"ROUTE_NAME": "A", "SERVICE_PERIOD": "SAT"})
+    data, _, _ = ntd.read_detail(path, "2026-10")
+    table = ntd.by_day(data, ntd.route_index({"A": "10"}, []))
+    assert table.Match.eq("Overlapping keys").all()
+    assert ntd.monthly_totals(table)["Included groups"].eq(0).all()
 
 
 def run_job(tmp_path: Path, validate: bool = False, end: str = "2026-10-31") -> tuple[Path, dict]:
@@ -215,7 +316,15 @@ def test_runner_points_to_issue_and_preserves_metrics(tmp_path: Path, validate: 
     assert (job / "ntd_flags_runlog.txt").is_file()
     assert (job / "ntd_flags.csv").read_text(encoding="utf-8-sig").count("K4") == 1
     assert (job / "ntd_by_day.csv").exists() != validate
+    assert (job / "ntd_totals.csv").exists() != validate
     if not validate:
+        assert "ntd/ntd_totals.csv" in report["detail"]
+        assert (job / "ntd_totals_runlog.txt").is_file()
+        for name in ("ntd_detail", "ntd_by_day", "ntd_totals"):
+            frame = pd.read_csv(job / (name + ".csv"))
+            for metric in (ntd.TRIP_LENGTH, ntd.LOAD):
+                assert frame[metric].isna().all()
+                assert frame[metric + " reason"].str.contains("passenger miles").all()
         row = pd.read_csv(job / "ntd_by_day.csv").iloc[0]
         assert row["Route ID"] == "DC_R10" and row.PPH == 8 and row["Daily boardings"] == 500
         assert row["PPT actual"] == 20 and row["PPT scheduled"] == 10 and row.PPM == 0.5
