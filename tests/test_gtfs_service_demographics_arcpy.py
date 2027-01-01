@@ -38,6 +38,7 @@ _BASE_FIELDS = [
 _LAYERS = {
     "allocated.shp": [*_BASE_FIELDS, "CNT_ALLOC"],
     "legacy.shp": _BASE_FIELDS,
+    "groups.shp": ["GEOID", "POP_TOT", "MINOR_CNT"],
 }
 
 
@@ -69,7 +70,7 @@ def test_allocated_layer_uses_block_counts(mod: types.ModuleType) -> None:
 def test_legacy_layer_falls_back_to_rate_times_total(
     mod: types.ModuleType, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # A layer without the marker repeats whole-tract counts on each block, so the
+    # This older join repeats whole-tract counts on each block, so the
     # counts must not be area-weighted; the tract rate x block total is used instead.
     with caplog.at_level(logging.WARNING):
         schema = mod.detect_demog_schema("legacy.shp")
@@ -77,7 +78,25 @@ def test_legacy_layer_falls_back_to_rate_times_total(
     assert not schema.counts_allocated
     assert schema.strategies["loinc_hh"] == ("derived", ("PCT_LOWINC", "HH_TOT"))
     assert schema.strategies["all_jobs"] == ("count", "EMP_TOT")  # no rate: count
-    assert caplog.text.count("predates the block count split") == 1
+    assert caplog.text.count("Older block joins") == 1
+    assert "PCT_LOWINC x HH_TOT in place of HH_LOWINC" in caplog.text
+    assert "PCT_MINOR x POP_TOT in place of MINOR_CNT" in caplog.text
+
+
+def test_direct_counts_do_not_claim_a_rate_fallback(
+    mod: types.ModuleType, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO):
+        schema = mod.detect_demog_schema("groups.shp")
+        mod.detect_demog_schema("groups.shp")
+    assert not schema.counts_allocated
+    assert schema.strategies == {
+        "minor_pop": ("count", "MINOR_CNT"),
+        "total_pop": ("count", "POP_TOT"),
+    }
+    assert caplog.text.count("direct counts from MINOR_CNT, POP_TOT") == 1
+    assert "PCT_" not in caplog.text
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +599,11 @@ class _Strip:
     def __init__(self, *parts: tuple[float, float]) -> None:
         self.parts = parts
         self.pointCount = 4 * len(parts)
+        self.hasCurves = False
+
+    @property
+    def extent(self) -> types.SimpleNamespace:
+        return types.SimpleNamespace(XMin=self.parts[0][0], YMin=0, XMax=self.parts[-1][1], YMax=1)
 
     def getArea(self, method: str, units: str) -> float:  # noqa: N802
         assert method == "PLANAR" and units == "SQUAREMETERS"
@@ -662,6 +686,136 @@ def test_dissolve_tolerance_is_bounded_and_invalid_geometry_fails(mod: types.Mod
     assert area == 10 and missing == 2 and limit == pytest.approx(0.000022)
     with pytest.raises(mod.ServiceAreaGeometryError, match="Empty input"):
         mod._remaining_area(_Strip(), [], "PLANAR", 0.001)
+
+
+def test_projected_audit_reuses_clips_and_flushes_progress(
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Cross the cell edge at x=0. Each candidate needs the whole buffer checked.
+    footprint = _Strip((-200, 200))
+    extents = []
+
+    def clip(bounds: tuple[float, float, float, float]) -> _Strip:
+        left, bottom, right, top = bounds
+        assert bottom < 0 and top > 1
+        extents.append(bounds)
+        return _Strip((left, right))
+
+    monkeypatch.setattr(footprint, "clip", clip, raising=False)
+    mod.arcpy.Extent = lambda *args: args
+    monkeypatch.setattr(mod, "_xy_tolerance_m", lambda fc: (0.001, True))
+    monkeypatch.setattr(mod, "_resolve_field", lambda fc, key: key)
+    monkeypatch.setattr(mod, "FINAL_EXPORT_TARGET", str(tmp_path))
+    path = tmp_path / "test_dissolve_standard.csv"
+    rows = [
+        {"OID@": i, "SHAPE@": _Strip((-4, 6) if i % 2 else (-6, 4)), "stop_id": f"{i:04d}"}
+        for i in range(1, 52)
+    ]
+    _fake_cursors(mod, {"selected": rows, "network": [{"SHAPE@": footprint}]})
+    original = mod._remaining_area
+    # A slow first buffer should trigger progress before the first batch.
+    clock = iter([0.0] + [61.0] * len(rows))
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=lambda: next(clock)))
+
+    def measure(*args: object) -> tuple[float, float, float]:
+        if args[0] is rows[-1]["SHAPE@"]:
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                assert len(list(csv.DictReader(handle))) == 50
+        return original(*args)
+
+    monkeypatch.setattr(mod, "_remaining_area", measure)
+    with caplog.at_level(logging.INFO):
+        mod._audit_remainders("selected", "buffers", "network", len(rows), "test", "standard")
+    assert len(extents) == 2
+    assert "checked 1/51 flagged buffers" in caplog.text
+    assert "test (standard): checked 50/51 flagged buffers, 50 local" in caplog.text
+    assert "checked 51/51 flagged buffers, 51 local" in caplog.text
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        audit = list(csv.DictReader(handle))
+    assert [row["stop_id"] for row in audit] == [row["stop_id"] for row in rows]
+    assert all(row["status"] == "COVERED" for row in audit)
+
+
+@pytest.mark.parametrize(
+    "mode", ["gap", "added", "dropped", "sliver", "empty", "error", "linearized"]
+)
+def test_local_clip_cannot_hide_or_invent_a_loss(
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    # The full footprint has one real gap. The clip might fill it, create a
+    # second one, lose curves or fail altogether.
+    footprint = _Strip((0, 5), (6, 20))
+    footprint.hasCurves = mode == "linearized"
+    calls = []
+
+    def clip(bounds: object) -> _Strip:
+        calls.append(bounds)
+        if mode == "error":
+            raise RuntimeError("cannot clip")
+        if mode == "empty":
+            return _Strip()
+        if mode == "added":
+            return _Strip((0, 20))
+        if mode == "dropped":
+            return _Strip((0, 5), (6, 18))
+        if mode == "sliver":
+            return _Strip((0, 5), (6, 19.99999))
+        return _Strip(*footprint.parts)
+
+    monkeypatch.setattr(footprint, "clip", clip, raising=False)
+    mod.arcpy.Extent = lambda *args: args
+    monkeypatch.setattr(mod, "_xy_tolerance_m", lambda fc: (0.001, True))
+    monkeypatch.setattr(mod, "_resolve_field", lambda fc, key: None)
+    monkeypatch.setattr(mod, "_count", lambda fc: 50)
+    monkeypatch.setattr(mod, "FINAL_EXPORT_TARGET", str(tmp_path))
+    rows = [{"OID@": i, "SHAPE@": _Strip((0, 10) if i == 0 else (10, 20))} for i in range(50)]
+    _fake_cursors(mod, {"selected": rows, "network": [{"SHAPE@": footprint}]})
+    with pytest.raises(mod.DissolveCoverageLoss, match="1 of 50"):
+        mod._audit_remainders("selected", "buffers", "network", 50, "test", "pairwise")
+    assert len(calls) == 1
+    with (tmp_path / "test_dissolve_pairwise.csv").open(encoding="utf-8-sig") as handle:
+        audit = list(csv.DictReader(handle))
+    assert float(audit[0]["uncovered_m2"]) == 1
+    assert [row["status"] for row in audit] == ["LOSS"] + ["COVERED"] * 49
+
+
+@pytest.mark.parametrize(
+    ("projected", "parts", "candidates", "lookups"),
+    [(False, 1, 51, 0), (True, 2, 51, 0), (True, 1, 49, 0), (True, 1, 51, 50)],
+)
+def test_full_audit_for_ineligible_or_unhelpful_clips(
+    mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    projected: bool,
+    parts: int,
+    candidates: int,
+    lookups: int,
+) -> None:
+    calls = []
+    monkeypatch.setattr(mod, "_local_footprint", lambda footprint: calls.append)
+    monkeypatch.setattr(mod, "_xy_tolerance_m", lambda fc: (0.001, projected))
+    monkeypatch.setattr(mod, "_resolve_field", lambda fc, key: None)
+    monkeypatch.setattr(mod, "FINAL_EXPORT_TARGET", str(tmp_path))
+    methods = []
+
+    def measure(shape: object, pieces: list[object], method: str, tol: float) -> tuple:
+        assert len(pieces) == parts
+        methods.append(method)
+        return 10, 0, 0.0001
+
+    monkeypatch.setattr(mod, "_remaining_area", measure)
+    rows = [{"OID@": i, "SHAPE@": _Strip((0, 10))} for i in range(candidates)]
+    _fake_cursors(mod, {"selected": rows, "network": rows[:parts]})
+    mod._audit_remainders("selected", "buffers", "network", candidates, "test", "standard")
+    assert methods == ["PLANAR" if projected else "GEODESIC"] * candidates
+    assert len(calls) == lookups
 
 
 @pytest.mark.parametrize("outcome", ["pass", "loss", "invalid"])
