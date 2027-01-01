@@ -178,9 +178,10 @@ def test_join_to_workbook(tmp_path: Path, backend: str) -> None:
             "ACTUAL_TRIPS",
             "ASCH_TRIPS",
             "REV_MILES",
+            "MTH_PASS_MILES",
         ]
     )
-    sheet.append(["Oct-26", "R1", "Weekday", "A", 1234, 20, 200, 10, 15, 100])
+    sheet.append(["Oct-26", "R1", "Weekday", "A", 1234, 20, 200, 10, 15, 100, 4936])
     book.save(tmp_path / "ntd.xlsx")
     inputs = tmp_path / "input_paths.txt"
     inputs.write_text(
@@ -219,7 +220,15 @@ def test_join_to_workbook(tmp_path: Path, backend: str) -> None:
         assert net["Jobs served"] < sum(
             row[head.index("Jobs served")].value or 0 for row in list(routes.rows)[1:]
         )
-        assert "NTD by day" in wb.sheetnames
+        assert values["NTD weekday avg trip length mi"].value == 4
+        assert values["NTD weekday avg onboard load"].value == 2.468
+        for name in ("NTD weekday avg trip length mi", "NTD weekday avg onboard load"):
+            assert values[name].number_format == "#,##0.0"
+        for name in ("NTD by day", "NTD totals"):
+            sheet = wb[name]
+            row = dict(zip([c.value for c in sheet[1]], [c.value for c in sheet[2]]))
+            assert row["Passenger mi"] == 4936 and row["Revenue mi"] == 2000
+            assert row["Avg trip length mi"] == 4 and row["Avg onboard load"] == 2.468
     finally:
         wb.close()
     with (folder / "route_profile/routes.csv").open(encoding="utf-8-sig") as f:

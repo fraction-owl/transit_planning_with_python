@@ -623,15 +623,46 @@ ratio blank if any contributing row lacks a valid input for that ratio.
 | PPT scheduled | Sum of daily ASCH_TRIPS multiplied by DAYS |
 | PPM | Sum of daily REV_MILES multiplied by DAYS |
 
-Confirm the daily units before using productivity. Actual PPT gets no scheduled fallback.
-MTH_PASS_MILES is optional and affects none of these ratios. A reported zero boarding
-count with service gets a review flag. Missing observations never become zeros.
+Confirm units before using productivity. For normalized monthly vehicle revenue miles,
+supply MTH_REV_MILES in place of REV_MILES. If both are present, the runner reports
+that it used daily REV_MILES and ignored MTH_REV_MILES throughout the workbook.
+Actual PPT gets no scheduled fallback.
+
+Optional MTH_PASS_MILES supplies monthly passenger miles for two additional measures.
+
+| Measure | Ratio of monthly totals | Interpretation |
+| --- | --- | --- |
+| Avg trip length mi | Passenger miles ÷ boardings | Miles per unlinked trip. A transfer counts as another boarding. |
+| Avg onboard load | Passenger miles ÷ vehicle revenue miles | Average passengers aboard, weighted by distance. |
+
+For example, 1,200 passenger miles, 300 boardings and 10 daily vehicle revenue miles
+over 20 days yield 4 miles per boarding and 6 passengers aboard. PPM is 1.5 boardings
+per vehicle revenue mile. Peak load and seat utilization require other data.
+
+Use one consistent service scope and units across rows. The runner cannot verify the
+dates behind differently named schedules. Confirm they cover disjoint days. Missing
+passenger miles leave both new measures blank with a reason and preserve the five
+boarding measures. Zero passenger miles are valid. Zero boardings with service get a
+review flag and leave trip length blank. Only daily inputs need valid DAYS to scale.
 
 Open `ntd/ntd_flags.csv` for workbook, worksheet, Excel row and cell, field, reason and
-affected measures. Validation also writes this file. A full run adds `ntd/ntd_detail.csv`
-and `ntd/ntd_by_day.csv`. Filter Match to Passenger for unique GTFS matches. Excluded,
-ambiguous, overlapping and unmatched rows remain visible for review. This monthly screen
-is independent of the historical NTD trend and outage reports.
+affected measures. Validation also writes this file. A full run adds three tables.
+
+- `ntd/ntd_detail.csv` retains the source rows and adds monthly vehicle revenue miles
+  and the two distance measures.
+- `ntd/ntd_by_day.csv` combines additive schedules by route and day type. Filter Match
+  to Passenger for unique GTFS matches. Review missing inputs and route keys here.
+- `ntd/ntd_totals.csv` divides unrounded sums for each route across day types, each
+  day type across routes and all reported service. It shows contributing totals, the
+  number of routes and included and omitted groups. Each group is one source route
+  label and day type. Excluded, ambiguous, overlapping and unmatched keys stay out
+  of the sums. The standalone script without a GTFS roster labels its scope unchecked.
+  A missing input in any included group withholds its total and dependent ratios.
+
+These totals describe the reported subset. On the system row for all days, compare
+included routes with the non-excluded GTFS roster. The roster may include inactive
+routes. A match alone cannot establish complete reporting for the month.
+This screen is independent of the historical NTD trend and outage reports.
 
 ## Check monthly trip loads
 
@@ -1075,15 +1106,18 @@ routes. A numeric zero is a reported value.
 - **NTD by day** preserves the validated service-period results from the
   optional `ntd` job, including flags and source rows. Routes uses only
   unambiguous passenger weekday matches. The NTD columns give daily boardings,
-  passengers per revenue hour, passengers per actual trip and passengers per
-  revenue mile. TIDES weekday boardings remain separate. Each metric retains
-  its own missing values and denominator checks.
+  boardings per revenue hour, per actual trip and per revenue mile, average
+  unlinked trip length and distance-weighted onboard load. TIDES weekday
+  boardings remain separate. Each metric retains its own denominator checks.
+- **NTD totals** shows the inputs to the two passenger-mile ratios by route,
+  by day type and across reported service. Check the omissions before using
+  system results. For example, a partial route workbook covers only a subset.
 - **Sources** lists the reporting window, selected dates, calculation rules
   and inputs. The independent `title_vi` job supplies the minority-route flag.
   A blank means no classification.
 
 Excel shows one decimal for hours, minutes, average boardings, PPH, PPT,
-OTP and record coverage. PPM and the stop radius retain two. Trips and
+average trip length, average onboard load, OTP and record coverage. PPM and the stop radius retain two. Trips and
 estimated people and jobs use whole numbers. These formats leave stored
 values, CSV precision and QA thresholds unchanged.
 

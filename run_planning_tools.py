@@ -2502,15 +2502,14 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
         if report.job == "ntd" and result.returncode in {0, 2}:
             detail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
             report.detail = detail[-1].split(" | ", 1)[-1] if detail else "See ntd/console.log."
-            report.detail = report.detail.replace("ntd_flags.csv", "ntd/ntd_flags.csv").replace(
-                "ntd_by_day.csv", "ntd/ntd_by_day.csv"
-            )
+            for filename in ("ntd_flags.csv", "ntd_by_day.csv", "ntd_totals.csv"):
+                report.detail = report.detail.replace(filename, f"ntd/{filename}")
             if result.returncode == 2:
                 report.status = "BLOCKED"
                 return
             required = ["ntd_flags.csv"]
             if cmd[-1] != "--check-only":
-                required.extend(["ntd_by_day.csv", "ntd_detail.csv"])
+                required.extend(["ntd_by_day.csv", "ntd_detail.csv", "ntd_totals.csv"])
             for filename in required:
                 if not (dest / filename).is_file():
                     raise RuntimeError(f"Missing ntd/{filename}. See ntd/console.log.")
