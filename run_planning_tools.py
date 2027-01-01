@@ -1996,7 +1996,7 @@ def arguments(
             "time_period",
         ]
         if name == "otp":
-            args.append("--monthly-reports")
+            args += ["--monthly-reports", "--include-unobserved-routes"]
         if cfg["period_start"]:
             args += ["--start-date", cfg["period_start"], "--end-date", cfg["period_end"]]
         for d in inv.holidays:
@@ -2375,42 +2375,163 @@ def command(
     return [python, str(script), *args]
 
 
+def otp_evidence(dest: Path) -> tuple[dict, dict, dict, dict]:
+    """Use OTP's classified dates and trip scope. Only trust QA from this successful run."""
+    dates: dict[str, list[str]] = {}
+    schedule: dict[tuple[str, str], Counter] = {}
+    qa: dict[str, dict[str, str]] = {}
+    calls: dict[tuple[str, str], Counter] = {}
+    if not (dest / "trip_coverage.csv").exists():
+        return dates, schedule, qa, calls
+    for row in rows(dest, "date_classification.csv", "service_date day_type excluded"):
+        if row["excluded"].lower() == "false":
+            dates[row["service_date"]] = row["day_type"].split(" / ")
+    fields = "route_id day_type days_scheduled days_recorded days_canceled"
+    with table(dest, "trip_coverage.csv", fields) as trips:
+        for trip in trips:
+            counts = schedule.setdefault((trip["day_type"], trip["route_id"]), Counter())
+            for name in ("scheduled", "recorded", "canceled"):
+                counts[name] += int(trip["days_" + name])
+
+    folder = dest.parent / "tides_qaqc"
+    if not (dest.parent / SUMMARY_FILENAME).is_file() or not any(
+        row["job"] == "tides_qaqc" and row["status"] == "SUCCESS"
+        for row in rows(dest.parent, SUMMARY_FILENAME, "job status")
+    ):
+        return dates, schedule, qa, calls
+    try:
+        for row in rows(folder, "analysis_readiness.csv", "route_id otp scheduled recorded"):
+            qa[row["route_id"]] = row
+        daily = {}
+        for row in rows(
+            folder, "route_date.csv", "route_id service_date scheduled explicit_points"
+        ):
+            daily[row["service_date"], row["route_id"]] = int(row["explicit_points"] or 0)
+            for day in dates.get(row["service_date"], []):
+                counts = calls.setdefault((day, row["route_id"]), Counter())
+                counts["trips"] += int(row["scheduled"])
+                counts["points"] += int(row["explicit_points"] or 0)
+        fields = "level service_date route_id expected observed avl_flag"
+        with table(folder, "avl_coverage.csv", fields) as coverage:
+            for item in coverage:
+                if item["level"] != "route":
+                    continue
+                for day in dates.get(item["service_date"], []):
+                    counts = calls.setdefault((day, item["route_id"]), Counter())
+                    counts["expected"] += int(item["expected"])
+                    counts["linked"] += int(item["observed"])
+                    if daily.pop((item["service_date"], item["route_id"]), None) != int(
+                        item["expected"]
+                    ):
+                        counts["mismatch"] += 1
+                    counts["flags"] += item["avl_flag"] not in {"OK", "NO_EXPECTED"}
+    except (OSError, ValueError, KeyError, csv.Error) as exc:
+        LOG.warning("Incomplete OTP evidence in %s. %s", folder, exc)
+        return dates, schedule, {}, {}
+    return dates, schedule, qa, calls
+
+
 def scorecard(dest: Path, target: float) -> None:
-    """Use actual counts to compare each day type to the agency target before rounding."""
-    columns = [
-        "level",
-        "day_type",
-        "route_id",
-        "on_time",
-        "evaluated",
-        "otp_pct",
-        "target_pct",
-        "result",
-    ]
-    scores = []
+    """Keep raw OTP comparisons separate from the evidence for a target assessment."""
+    dates, schedule, qa, calls = otp_evidence(dest)
+    observed: dict[tuple[str, str, str], dict[str, str]] = {}
     for level in ("system", "route"):
         path = dest / "otp" / f"otp_by_{level}.csv"
         for row in rows(path.parent, path.name, "day_type on_time evaluated"):
-            total, on = int(row["evaluated"]), int(row["on_time"])
-            pct = 100 * on / total if total else None
-            result = "NO DATA" if pct is None else ("MET" if pct >= target else "BELOW")
-            scores.append(
-                [
-                    level,
-                    row["day_type"],
-                    row.get("route_id", ""),
-                    on,
-                    total,
-                    round(pct, 4) if pct is not None else "",
-                    target,
-                    result,
-                ]
-            )
-    if not any(r[4] for r in scores):
+            observed[level, row["day_type"], row.get("route_id", "")] = row
+    if not any(int(row["evaluated"]) for row in observed.values()):
         raise ValueError("No evaluated visits in OTP results.")
+    for day, route in schedule:
+        observed.setdefault(("route", day, route), {})
+        observed.setdefault(("system", day, ""), {})
+
+    groups: dict[str, list[str]] = {}
+    for level, day, route in observed:
+        if level == "route":
+            groups.setdefault(day, []).append(route)
+
+    scores = []
+    for (level, day, route), row in observed.items():
+        total, on = int(row.get("evaluated", 0)), int(row.get("on_time", 0))
+        pct = 100 * on / total if total else None
+        result = "NO DATA" if pct is None else ("MET" if pct >= target else "BELOW")
+        routes = [route] if level == "route" else groups.get(day, [])
+        keys = [(day, rid) for rid in routes]
+        scheduled = sum(schedule[k]["scheduled"] for k in keys if k in schedule)
+        recorded = sum(schedule[k]["recorded"] for k in keys if k in schedule)
+        canceled = sum(schedule[k]["canceled"] for k in keys if k in schedule)
+        matched = bool(scheduled) and all(
+            k in calls
+            and k in schedule
+            and calls[k]["trips"] == schedule[k]["scheduled"]
+            and not calls[k]["mismatch"]
+            and calls[k]["points"] == calls[k]["expected"]
+            for k in keys
+        )
+        expected = sum(calls[k]["expected"] for k in keys) if matched else None
+        linked = sum(calls[k]["linked"] for k in keys) if matched else None
+        missing = [
+            rid for rid in routes if not int(observed["route", day, rid].get("evaluated", 0))
+        ]
+        states = {qa.get(rid, {}).get("otp", "UNCHECKED") for rid in routes}
+        window = ", ".join(sorted(states))
+        if not total:
+            state, reason = (
+                "UNAVAILABLE",
+                "No scored calls. Missing records do not prove cancellation.",
+            )
+        elif missing:
+            state, reason = "REVIEW", f"Scheduled routes without scored calls ({len(missing)})."
+
+        elif "UNCHECKED" in states or not states:
+            state, reason = "UNCHECKED", "No successful same-run route QA. Run tides_qaqc with otp."
+        elif states != {"PASS"}:
+            state, reason = "REVIEW", "Check all-day route QA in tides_qaqc/analysis_readiness.csv."
+        elif not matched or not expected:
+            state, reason = (
+                "UNCHECKED",
+                "No matching GTFS timepoint evidence. Check tides_qaqc/route_date.csv.",
+            )
+        elif any(calls[k]["flags"] for k in keys) or any(
+            calls[k]["linked"] != int(observed["route", day, k[1]]["evaluated"]) for k in keys
+        ):
+            state, reason = (
+                "REVIEW",
+                "Check linked calls and flags in tides_qaqc/avl_coverage.csv.",
+            )
+        else:
+            state, reason = "PASS", "Route QA and matched timepoint coverage passed."
+        route_qa = qa.get(route, {}) if level == "route" else {}
+        scores.append(
+            {
+                "level": level,
+                "day_type": day,
+                "route_id": route,
+                "on_time": on,
+                "evaluated": total,
+                "otp_pct": round(pct, 4) if pct is not None else "",
+                "target_pct": target,
+                "result": result,
+                "readiness": state,
+                "assessment": result if state == "PASS" else "WITHHELD",
+                "reason": reason,
+                "window_start": min(dates, default=""),
+                "window_end": max(dates, default=""),
+                "scheduled_trips": scheduled or None,
+                "recorded_trips": recorded if scheduled else None,
+                "recorded_pct": round(100 * recorded / scheduled, 4) if scheduled else None,
+                "canceled_trips": canceled if scheduled else None,
+                "trips_with_scores": row.get("trips_observed", 0 if not total else ""),
+                "expected_timepoints": expected,
+                "linked_timepoints": linked,
+                "qa_all_days_otp": window,
+                "qa_all_days_scheduled": route_qa.get("scheduled"),
+                "qa_all_days_recorded": route_qa.get("recorded"),
+            }
+        )
     with (dest / "otp_target.csv").open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(columns)
+        writer = csv.DictWriter(handle, fieldnames=list(scores[0]))
+        writer.writeheader()
         writer.writerows(scores)
 
 
@@ -2570,6 +2691,7 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
                     )
         if report.job == "otp":
             scorecard(dest, float(cfg["otp_target_pct"]))
+            report.detail += " See otp/otp_target.csv for observation coverage and readiness."
         extra = {
             "otp": "otp_target",
             "headways": "weekday_headways",

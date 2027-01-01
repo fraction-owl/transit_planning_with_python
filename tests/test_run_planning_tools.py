@@ -671,6 +671,11 @@ def test_sample_tides_jobs(tmp_path: Path) -> None:
         scores = list(csv.DictReader(f))
     assert {r["level"] for r in scores} == {"system", "route"}
     assert {r["result"] for r in scores} <= {"MET", "BELOW", "NO DATA"}
+    missing = [row for row in scores if row["route_id"] == "DC_R40"]
+    assert sum(int(r["scheduled_trips"]) for r in missing) == 2110
+    assert all(r["readiness"] == "UNAVAILABLE" and r["otp_pct"] == "" for r in missing)
+    assert all(r["assessment"] == "WITHHELD" for r in scores)
+    assert {r["readiness"] for r in scores if r["evaluated"] != "0"} <= {"UNCHECKED", "REVIEW"}
     patterns = next(tmp_path.glob("run_*/otp/otp/monthly/patterns"))
     assert (patterns / "pattern_index.csv").exists()
     assert (patterns / "monthly.csv").exists()
@@ -954,11 +959,22 @@ def test_clever_and_prepared_tides_share_route_scope(
     otp = runs[0] / "otp"
     with (otp / "trip_coverage.csv").open(encoding="utf-8-sig") as f:
         missing = {r["trip_id"]: r["days_without_record"] for r in csv.DictReader(f)}
-    assert missing == {"A1": "0", "A2": "0", "B1": "1", "B2": "1"}
+    expected = {"A1": "0", "A2": "0", "B1": "1", "B2": "1"}
+    if "C" in checked:
+        expected["C1"] = "3"
+    assert missing == expected
+    with (otp / "otp_target.csv").open(encoding="utf-8-sig") as f:
+        targets = {r["route_id"]: r for r in csv.DictReader(f) if r["level"] == "route"}
+    assert set(targets) == checked
+    assert targets["A"]["window_start"] == "2026-01-05"
+    assert targets["A"]["window_end"] == "2026-01-07"
+    assert targets["B"]["readiness"] == "UNAVAILABLE"
     with (otp / "date_classification.csv").open(encoding="utf-8-sig") as f:
         dates = {r["service_date"]: r for r in csv.DictReader(f)}
     day = dates["2026-01-06"]
-    assert (day["trips_scheduled"], day["trips_without_record"]) == ("4", "2")
+    assert (day["trips_scheduled"], day["trips_without_record"]) == (
+        ("5", "3") if "C" in checked else ("4", "2")
+    )
     with (otp / "otp" / "otp_by_route.csv").open(encoding="utf-8-sig") as f:
         assert {r["route_id"] for r in csv.DictReader(f)} == {"A"}
     with (runs[0] / "tides_qaqc" / "route_date.csv").open(encoding="utf-8-sig") as f:
