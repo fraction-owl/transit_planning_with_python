@@ -4,10 +4,12 @@ import logging
 import shutil
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 import geopandas as gpd
 import pandas as pd
 import pytest
+from matplotlib.figure import Figure
 from pyproj import Transformer
 from shapely.geometry import LineString, Point
 
@@ -271,6 +273,13 @@ def test_locate_stops_along_shape_places_loop_ends_at_both_ends() -> None:
     )
     measures = target.locate_stops_along_shape(["A", "B", "C", "A"], shape, stops, 30.0)
     assert measures == pytest.approx([0.0, 300.0, 600.0, 1200.0])
+
+
+def test_locate_stops_along_shape_separates_visits_on_a_two_edge_spur() -> None:
+    shape = LineString([(0, 0), (0, 300), (0, 0), (600, 0)])
+    stops = _stops_proj({"A": (0, 0), "B": (0, 300), "C": (600, 0)})
+    measures = target.locate_stops_along_shape(["A", "B", "A", "C"], shape, stops, 30.0)
+    assert measures == pytest.approx([0, 300, 600, 1200])
 
 
 def test_locate_stops_along_shape_keeps_visits_on_their_own_pass() -> None:
@@ -691,7 +700,7 @@ def test_is_ordered_subsequence() -> None:
 
 
 # ---------------------------------------------------------------------------
-# hausdorff_distance_safe / _find_segment_indices
+# hausdorff_distance_safe / segment plots
 # ---------------------------------------------------------------------------
 
 
@@ -700,18 +709,6 @@ def test_hausdorff_distance_safe_none_inputs() -> None:
     assert target.hausdorff_distance_safe(None, line) is None
     assert target.hausdorff_distance_safe(line, None) is None
     assert target.hausdorff_distance_safe(line, line) == 0.0
-
-
-def test_find_segment_indices_first_occurrences() -> None:
-    seq = ["A", "B", "C", "B"]
-    assert target._find_segment_indices(seq, "A", "B") == (0, 1)
-
-
-def test_find_segment_indices_missing_stop_raises_keyerror() -> None:
-    with pytest.raises(KeyError):
-        target._find_segment_indices(["A", "B"], "Z", "B")
-    with pytest.raises(KeyError):
-        target._find_segment_indices(["A", "B"], "B", "A")
 
 
 def test_plot_mismatch_segment_plots_reversed_reference(
@@ -745,6 +742,10 @@ def test_plot_mismatch_segment_plots_reversed_reference(
     out_path = target.plot_mismatch_segment(row, sequences, shapes_geo, stops_geo, {})
     assert out_path is not None
     assert out_path.exists()
+
+    # An old finding with a boundary absent from this reference is unusable.
+    sequences[ref] = ["D", "B", "A"]
+    assert target.plot_mismatch_segment(row, sequences, shapes_geo, stops_geo, {}) is None
 
 
 # ---------------------------------------------------------------------------
@@ -990,6 +991,60 @@ def test_run_segment_comparison_reversed_reference(
     ]
     expected = [(m, reference_route, keys) for m, _, keys in expected]
     assert _segment_flags(tmp_path, monkeypatch, trips, stops, shapes) == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reversed"])
+def test_plot_uses_the_visit_after_the_spur(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reverse: bool
+) -> None:
+    # Both routes return from B to A before the flagged A-C segment begins.
+    stops = {"A": ("A", 0, 0), "B": ("B", 0, 300), "X": ("X", 300, 0), "C": ("C", 600, 0)}
+    path = [(0, 0), (0, 300), (0, 0), (600, 0)]
+    reference = ["A", "B", "A", "X", "C"]
+    trips = [
+        ("R1", "0", "t1", "S", ["A", "B", "A", "C"]),
+        ("R2", "1", "t2", "T", reference[::-1] if reverse else reference),
+    ]
+    _write_feed(tmp_path, stops, trips, {"S": path, "T": path[::-1] if reverse else path})
+    monkeypatch.setattr(target, "GTFS_PATH", tmp_path)
+    monkeypatch.setattr(target, "PLOT_DIR", tmp_path / "plots")
+    monkeypatch.setattr(target, "COMPARE_REVERSED_REFERENCES", reverse)
+    ctx = target.prepare_gtfs_context()
+    findings = target.run_segment_comparison(ctx)
+    assert list(findings.columns) == target.SEGMENT_COLUMNS
+    assert findings["candidate_missing_stop_keys"].tolist() == ["X"]
+
+    with patch.object(Figure, "savefig", autospec=True) as save:
+        target.run_plotting(ctx, findings)
+    save.assert_called_once()
+    ax = save.call_args.args[0].axes[0]
+    markers = {group.get_label(): group.get_offsets().tolist() for group in ax.collections}
+    points = ctx.stops_gdf_geo.geometry
+    assert markers == {
+        "segment boundary": [[points[k].x, points[k].y] for k in ("A", "C")],
+        "candidate missing stops": [[points["X"].x, points["X"].y]],
+    }
+
+
+def test_repeated_segment_endpoints_keep_both_plots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stops = {"A": ("A", 0, 0), "X": ("X", 100, 0), "Y": ("Y", 200, 0), "C": ("C", 300, 0)}
+    trips = [
+        ("R1", "0", "t1", "S", ["A", "C", "A", "C"]),
+        ("R2", "0", "t2", "S", ["A", "X", "C", "A", "Y", "C"]),
+    ]
+    _write_feed(tmp_path, stops, trips, {"S": [(0, 0), (300, 0), (0, 0), (300, 0)]})
+    monkeypatch.setattr(target, "GTFS_PATH", tmp_path)
+    monkeypatch.setattr(target, "PLOT_DIR", tmp_path / "plots")
+    ctx = target.prepare_gtfs_context()
+    findings = target.run_segment_comparison(ctx)
+    assert findings["candidate_missing_stop_keys"].tolist() == ["X", "Y"]
+    target.run_plotting(ctx, findings)
+    assert sorted(p.name for p in target.PLOT_DIR.glob("run_*/seg_*.png")) == [
+        "seg_R1_0_vs_R2_0_A_C.png",
+        "seg_R1_0_vs_R2_0_A_C_2.png",
+    ]
 
 
 def test_run_segment_comparison_loop_is_not_mistaken_for_a_reversed_reference(
