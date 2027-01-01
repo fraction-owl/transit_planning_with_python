@@ -442,7 +442,9 @@ def test_bad_values_block_only_jobs_that_read_them(tmp_path: Path) -> None:
     args = ["--settings-dir", str(tmp_path), "--only", "calendar,headways,hours,otp,spacing"]
     assert runner.main([*args, "--validate-only", "--output-dir", str(tmp_path / "runs")]) == 2
     rows = summary_rows(tmp_path)
-    assert rows["calendar"]["status"] == rows["headways"]["status"] == "READY"
+    assert rows["calendar"]["status"] == rows["headways"]["status"] == "BLOCKED"
+    assert "period_start" in rows["headways"]["detail"]
+    assert "holidays.txt" in rows["calendar"]["detail"]
     assert "holidays.txt" in rows["hours"]["detail"]
     assert "period_start" in rows["hours"]["detail"]
     assert "otp_target_pct" in rows["otp"]["detail"]

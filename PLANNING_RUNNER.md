@@ -623,6 +623,43 @@ intervals across gaps in the supplied stop sequence. Stage 4 only recommends
 changes for matched GTFS patterns. Check `run.log`, `settings.json` and
 the daily CSVs in the run's `data` folder alongside the workbooks.
 
+## Check dates and service scope
+
+Open `run_scope.csv` beside `run_summary.csv` before comparing results. The
+`scope_file` column links each job to this table. Filter by job and status. READY
+rows describe intended inputs during validation. SUCCESS rows describe a completed
+job. Each row distinguishes the requested dates, GTFS source and range, analysis
+window, representative date, day type and service IDs where applicable. The private
+run log retains the full source paths.
+
+With both reporting dates set, the runner uses the same calendar selection for
+the day-type summary, weekday headways and typical route profiles. It applies GTFS
+additions and removals, keeps service IDs with retained trips, and excludes listed
+holidays from candidate dates. An exception date still qualifies if service runs
+and the date is absent from `holidays.txt`. The most frequent set of active IDs
+wins within each day type. A tie goes to the first set encountered. The middle
+date of that set represents it, using the later middle date for an even count.
+Check `service_patterns` and `candidate_dates` for periods spanning a change.
+Use separate runs to compare schedules on either side of the change.
+
+A missing day type gets a blank date. If no weekday qualifies, the runner blocks
+headways and points to the gap. The full-feed calendar service summary remains
+available. With both dates blank, calendar and headways keep their feed-wide
+selection and federal holiday reference. Route profiles use the listed holidays.
+Review differences on Sources. Standalone script defaults stay unchanged.
+
+- **Schedule totals and GIS** use the selected period or feed range. For hours,
+  `service_hours_by_period.csv` contains the period totals. The typical service
+  sets in `service_hours_by_day_type.csv` use the full feed. Explicit
+  `coverage_service_ids` still limit network coverage. Annual hours use a separate
+  fiscal year. Interlining and route-stop inventories retain full-feed scope.
+- **TIDES** uses the selected dates or the available observations. Review
+  `date_classification.csv` for included dates and day-type assignments. An
+  observation window can be shorter than the schedule period.
+- **Workbooks** have independent dates. The NTD job validates a full month.
+  The runner leaves the dates of a prepared load workbook unconfirmed. Verify
+  the export window with its source. A TIDES filter cannot establish those dates.
+
 ## Check monthly NTD route productivity
 
 Set `ntd_workbook` in `input_paths.txt` to one .xlsx or .xlsm file. Set `period_start` and
@@ -1403,8 +1440,8 @@ The runner dispatches only the registered jobs. It never discovers and executes 
 
 ## Settings that affect results
 
-- **Scope.** GTFS is required. For operations, supply a pair of TIDES files or the raw CLEVER exports described above. The optional period uses inclusive ISO dates and applies to TIDES and service hours. Leave both dates blank to use all observations and the full GTFS calendar range for hours. Set both dates for monthly totals. The other jobs retain their own representative-day or all-service logic.
-- **Holidays.** GTFS determines scheduled service, including date exceptions. The TIDES scripts infer a separate Holiday category when regular service is replaced. Add dates to the optional `holidays.txt` if you want a date in that category even when ordinary service runs. Dates in this file also label the service-hours calendar. That report uses weekday/weekend labels otherwise, so add any dates you want explicitly labeled Holiday there. The runner disables the automatic federal holiday list for hours. The calendar inspector retains its own federal holiday reference for QA. No listed date is dropped or assigned a different schedule.
+- **Scope.** Use inclusive ISO dates for the reporting period. The runner selects representative schedules within this period. The calendar service summary still covers the feed. Check `run_scope.csv` before comparing outputs from different jobs.
+- **Holidays.** GTFS determines scheduled service, including date exceptions. The TIDES scripts infer a separate Holiday category when regular service is replaced. Add dates to the optional `holidays.txt` if you want a date in that category even when ordinary service runs. Dates in this file also label the service-hours calendar. That report uses weekday/weekend labels otherwise, so add any dates you want explicitly labeled Holiday there. The runner disables the automatic federal holiday list for hours. The calendar service summary retains its federal holiday reference for QA. Listed holidays remain in period totals and are excluded from typical dates when a period is set.
 - **Route lists.** One route per line. `route_key` in `agency_settings.txt` sets how each line is read. `auto`, the default and the value used when the key is missing, matches `route_id` or `route_short_name` and rejects a line that matches more than one route. `route_id` and `route_short_name` match only that field, and a short name can select several route IDs. Each run writes `route_lists.csv` with every entry, its status (`matched`, `no match` or `ambiguous`) and the matched route IDs and short names. [How route lists reach each report](#how-route-lists-reach-each-report) shows what each report receives. Event routes stay in service unless `exclude_events = true`. The express list supplies the trip load screen and GeoPandas coverage. Both express and local coverage use the same distance. The two feed comparisons examine full inputs. Change `stop_scope` to `after_routes` for a partial proposal in the stop comparison. Route comparison still assumes complete feeds. Duplicate or empty stop codes block stop comparison only. There is no automatic switch to stop_id.
 - **Schedule tables.** Where exclusions apply, the runner saves `schedule_tables.zip` for calendar, hours and interlining. It contains only the tables these tools need. Never publish it as a GTFS feed. If excluded trips share blocks with retained trips, check the blocked reports before using block-based results. The other filtered jobs use native route selectors.
 - **Internal operating work.** List internal routes in `non_revenue_routes.txt` and repeat only the routes to retain in hours in `operating_non_revenue_routes.txt`. These must occupy isolated, continuous blocks. Inspect `hours/operating_non_revenue_by_date.csv` for recorded movements. These durations do not establish pay.

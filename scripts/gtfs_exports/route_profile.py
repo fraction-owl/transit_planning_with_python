@@ -329,17 +329,23 @@ def typical(
     intervals: dict[str, set[int]],
     notes: dict[str, str],
     breakdown: list[Record],
+    snapshots: list[Record] | None = None,
 ) -> dict[str, dict[str, Record]]:
     """Pick one real schedule for each day type, then reuse the runner's headway method."""
     results: dict[str, dict[str, Record]] = {}
+    planned = {r["day_type"]: r["representative_date"] for r in snapshots or []}
     for label, weekdays in DAY_TYPES.items():
-        if not any(
+        chosen = planned.get(label.lower())
+        if chosen == "" or not any(
             d.weekday() in weekdays and d not in holidays for days in active.values() for d in days
         ):
             notes[label] = "No eligible date."
             continue
         day, services = headways.representative_service_date(
-            active, label.lower(), exclude_dates=holidays
+            active,
+            label.lower(),
+            exclude_dates=holidays,
+            override_date=dt.date.fromisoformat(chosen) if chosen else None,
         )
         notes[label] = f"{day} with service IDs {', '.join(sorted(services))}"
         selected = legs[legs.service_id.isin(services)].copy()
@@ -350,6 +356,8 @@ def typical(
             gaps = stats[route]
             times = set((group.start // 60) % 1440)
             out[str(route)] = {
+                "Representative date": day.isoformat(),
+                "Service IDs": "; ".join(sorted(services)),
                 "Trips": len(group),
                 "First departure": int(group.start.min()) / 86400,
                 "Last departure": int(group.start.max()) / 86400,
@@ -415,6 +423,23 @@ def build(cfg: Record) -> dict[str, list[Record]]:
         "Times": "Service-day clock. Times after midnight can exceed 24 hours.",
         "Observed measures": "Weekday boardings per observed day, OTP per visit and trip runtime.",
     }
+    scope_file = run / "run_scope.csv"
+    if scope_file.exists():
+        with scope_file.open(encoding="utf-8-sig", newline="") as f:
+            for item in csv.DictReader(f):
+                if item["status"] != "SUCCESS":
+                    continue
+                if item["scope"] == "observations" or item["job"] in {
+                    "max_load",
+                    "ntd",
+                    "coverage",
+                }:
+                    window = (
+                        f"{item['start']} through {item['end']}" if item["start"] else "Unconfirmed"
+                    )
+                    notes[item["job"] + " scope"] = f"{window}. {item['detail']}".strip()
+                if item["job"] == "headways" and item["representative_date"]:
+                    notes["Headway export date"] = item["representative_date"]
     schedule = hours.load_schedule(feed, None)
     trips = source["trips"]
     dirs = trips.set_index("trip_id")["direction_id"] if "direction_id" in trips else {}
@@ -451,7 +476,11 @@ def build(cfg: Record) -> dict[str, list[Record]]:
         intervals,
         notes,
         breakdown,
+        cfg.get("snapshots"),
     )
+    export_day = notes.get("Headway export date")
+    if export_day and not notes.get("Weekday", "").startswith(export_day):
+        notes["Snapshot review"] = "Weekday dates differ. Check holiday rules in run_scope.csv."
     for rule in (
         (run / "settings" / "time_periods.txt").read_text(encoding="utf-8-sig").splitlines()
     ):
