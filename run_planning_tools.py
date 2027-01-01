@@ -1096,6 +1096,7 @@ class Inventory:
     period: tuple[str, str] = ("", "")
     route_entries: list[dict[str, str]] = field(default_factory=list)
     standards: dict[str, Any] = field(default_factory=dict)
+    snapshots: list[dict[str, Any]] = field(default_factory=list)
 
     def hours_view(self) -> Inventory:
         """Restore only the explicitly retained non-revenue work for the hours job."""
@@ -1847,7 +1848,13 @@ if fc.lower().endswith(".gpkg"):
     options["DEMOGRAPHICS_FC"] = str(Path(fc) / layers[0])
     if not module.detect_demog_schema(options["DEMOGRAPHICS_FC"]).outputs:
         raise ValueError("GeoPackage lacks ArcPy coverage fields such as POP_TOT or MINOR_CNT.")
-if Path(sys.argv[1]).stem == "scheduled_service_hours":
+if Path(sys.argv[1]).stem == "gtfs_calendar_inspector":
+    if "output_dir" in options:
+        logging.basicConfig(level=logging.INFO)
+        module.run(**options)
+    else:
+        sys.stdout.write(json.dumps(module.planning_snapshots(**options)))
+elif Path(sys.argv[1]).stem == "scheduled_service_hours":
     logging.basicConfig(level=logging.INFO)
     for key in ("gtfs_path","tods_path","output_dir"):
         options[key] = Path(options[key]) if options[key] else None
@@ -1906,7 +1913,10 @@ def arguments(
         if cfg.get("gtfs_expected_periods"):
             args += ["--expected-periods", cfg["gtfs_expected_periods"]]
     elif name == "calendar":
-        args = ["--gtfs", gtfs, *output]
+        if inv.snapshots and cfg["period_start"]:
+            opts = dict(gtfs_path=gtfs, output_dir=out, snapshots=inv.snapshots)
+        else:
+            args = ["--gtfs", gtfs, *output]
     elif name == "headways":
         args = [
             "--gtfs-path",
@@ -1916,6 +1926,13 @@ def arguments(
             "--service-day",
             "weekday",
         ]
+        if inv.snapshots and cfg["period_start"]:
+            day = next(r for r in inv.snapshots if r["day_type"] == "weekday")
+            if not day["representative_date"]:
+                raise ValueError(
+                    "No eligible weekday in the reporting period. Check run_scope.csv."
+                )
+            args += ["--service-date", day["representative_date"].replace("-", "")]
         if inv.excluded:
             args += ["--filter-out", *excluded_short_names(inv)]
     elif name == "route_stops":
@@ -2290,6 +2307,7 @@ def command(
             internal=inv.routes["non_revenue_routes"],
             operating=inv.routes[OPERATING],
             holidays=inv.holidays,
+            snapshots=inv.snapshots if cfg["period_start"] else [],
             fiscal_month=int(cfg.get("fiscal_year_start_month") or 1),
             layover=cfg["layover_in_revenue_hours"] == "true",
             output=str(dest),
@@ -2425,6 +2443,7 @@ class Report:
     exit_code: str = ""
     warnings: int = 0
     folder: str = ""
+    scope_file: str = ""
 
 
 def gis_message(log: Path) -> str:
@@ -2706,6 +2725,239 @@ def prepare_clever(
     return report
 
 
+def save_scope(run: Path, reports: list[Report], cfg: dict[str, str], inv: Inventory) -> None:
+    """Link every job to its scope, keeping requested dates separate from actual evidence."""
+    data: list[dict[str, Any]] = []
+    requested = (cfg["period_start"], cfg["period_end"])
+    feed = tuple(
+        dt.datetime.strptime(d, "%Y%m%d").date().isoformat() if d else "" for d in inv.feed.span
+    )
+    period = requested if any(requested) else feed
+    for report in reports:
+        job = report.job
+        dest = run / job
+        bounds = feed
+        scope = "full feed"
+        detail = ""
+        days = ""
+        services = ""
+        source = Path(cfg["gtfs"]).name
+        if job in {"calendar", "headways"}:
+            for item in inv.snapshots:
+                if job == "headways" and item["day_type"] != "weekday":
+                    continue
+                note = "Listed holidays excluded" if requested[0] else "Federal holidays excluded"
+                if not item["representative_date"]:
+                    note = "No eligible date"
+                elif item["service_patterns"] > 1:
+                    note += ". Multiple service patterns. One representative date only."
+                data.append(
+                    dict(
+                        job=job,
+                        scope="snapshot",
+                        start=period[0],
+                        end=period[1],
+                        source=source,
+                        detail=note,
+                        **item,
+                    )
+                )
+            if job == "headways" and inv.snapshots:
+                continue
+            if job == "calendar":
+                detail = "Service summary spans the feed."
+            else:
+                scope, bounds, detail = "snapshot", ("", ""), "Date unavailable. Check console.log."
+        elif job == "max_load":
+            scope, bounds = "external workbook", ("", "")
+            source = Path(cfg["max_load_workbook"]).name
+            detail = "Verify workbook dates independently before combining."
+        elif job == "ntd":
+            scope, bounds = "monthly workbook", requested
+            days = "Reported service periods"
+            source = Path(cfg["ntd_workbook"]).name
+        elif job in {"coverage", "title_vi", "hours", "route_profile"}:
+            scope, bounds = "period", period
+            days = "All active dates"
+            if job == "hours":
+                detail = "Period totals in service_hours_by_period.csv."
+                if report.status == "SUCCESS" and (dest / "service_hours_by_period.csv").exists():
+                    totals = next(rows(dest, "service_hours_by_period.csv", "service_sets"))
+                    detail += " Service sets " + totals["service_sets"]
+                    with table(
+                        dest, "service_hours_by_day_type.csv", "day_type service_ids"
+                    ) as typical:
+                        for row in typical:
+                            data.append(
+                                dict(
+                                    job=job,
+                                    scope="full feed",
+                                    source=source,
+                                    start=feed[0],
+                                    end=feed[1],
+                                    day_type=row["day_type"],
+                                    service_ids=row["service_ids"],
+                                    detail="Typical service set in service_hours_by_day_type.csv.",
+                                )
+                            )
+            if job == "coverage":
+                services = cfg["coverage_service_ids"]
+                if services:
+                    detail = "Selected service IDs only. Check before comparing with all service."
+                if report.status == "SUCCESS" and (dest / "coverage_summary.csv").exists():
+                    row = next(rows(dest, "coverage_summary.csv", "service_ids"))
+                    services = row["service_ids"]
+            if job == "route_profile":
+                detail = "See Sources for the independent fiscal year and observational inputs."
+                if (
+                    period[0]
+                    and "period" not in inv.blocked
+                    and "profile_settings" not in inv.blocked
+                ):
+                    start = dt.date.fromisoformat(period[0])
+                    month = int(cfg.get("fiscal_year_start_month") or 1)
+                    first = dt.date(start.year - int(start.month < month), month, 1)
+                    last = first.replace(year=first.year + 1) - dt.timedelta(days=1)
+                    data.append(
+                        dict(
+                            job=job,
+                            scope="fiscal year",
+                            start=first,
+                            end=last,
+                            source=source,
+                            detail="Check Annual hours availability in Sources.",
+                        )
+                    )
+                path = dest / "typical_service.csv"
+                if report.status == "SUCCESS" and path.exists():
+                    seen = set()
+                    with table(dest, path.name) as typical:
+                        for row in typical:
+                            if row["Day type"] not in seen:
+                                day = row["Day type"].lower()
+                                planned = next(
+                                    (
+                                        item["representative_date"]
+                                        for item in inv.snapshots
+                                        if item["day_type"] == day
+                                    ),
+                                    "",
+                                )
+                                mismatch = planned and planned != row["Representative date"]
+                                data.append(
+                                    dict(
+                                        job=job,
+                                        scope="snapshot",
+                                        detail="Different representative date. Check holiday rules."
+                                        if mismatch
+                                        else "",
+                                        start=bounds[0],
+                                        end=bounds[1],
+                                        source=source,
+                                        day_type=row["Day type"].lower(),
+                                        representative_date=row["Representative date"],
+                                        service_ids=row["Service IDs"],
+                                    )
+                                )
+                                seen.add(row["Day type"])
+        elif job in {"tides_qaqc", "otp", "ridership", "clever"}:
+            scope, bounds = "observations", requested
+            dates = set()
+            if report.status == "SUCCESS" and job in {"otp", "ridership"}:
+                groups = set()
+                ids = set()
+                for row in rows(dest, "date_classification.csv", "service_date day_type excluded"):
+                    if row["excluded"].lower() == "false":
+                        dates.add(row["service_date"])
+                        groups.add(row["day_type"])
+                        ids.update(filter(None, row.get("gtfs_services", "").split(";")))
+                days, services = ", ".join(sorted(groups)), "; ".join(sorted(ids))
+                bounds = (min(dates), max(dates)) if dates else ("", "")
+                detail = f"{len(dates)} included dates. See {job}/date_classification.csv."
+            if job == "tides_qaqc" and report.status == "SUCCESS" and not requested[0]:
+                log = dest / "analysis_readiness_runlog.txt"
+                if log.is_file():
+                    settings = log.read_text(encoding="utf-8").partition("Effective settings")[2]
+                    limits = dict(
+                        re.findall(r"(?m)^(start_date|end_date) = '(\d{4}-\d{2}-\d{2})'$", settings)
+                    )
+                    bounds = (limits.get("start_date", ""), limits.get("end_date", ""))
+            if bounds != period:
+                detail += (
+                    " Observation window differs from schedule period. Check before comparing."
+                )
+            if cfg.get("tides_routes") and job != "clever":
+                detail += " Selected routes only. Check tides_routes in run_settings.txt."
+        elif job in {"census", "stop_survey", "stop_flags", "archive", "route_diff", "stop_diff"}:
+            scope, bounds = "independent inputs", ("", "")
+            detail = "See job inputs in the run log."
+        data.append(
+            dict(
+                job=job,
+                scope=scope,
+                start=bounds[0],
+                end=bounds[1],
+                source=source,
+                day_type=days,
+                service_ids=services,
+                detail=detail.strip(),
+            )
+        )
+    path = run / "run_scope.csv"
+    fields: str = (
+        "job status scope start end day_type representative_date service_ids candidate_dates "
+        "service_patterns trip_count source gtfs gtfs_start gtfs_end "
+        "requested_start requested_end detail"
+    )
+    statuses = {report.job: report.status for report in reports}
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer: csv.DictWriter[str] = csv.DictWriter(f, fieldnames=fields.split())
+        writer.writeheader()
+        for record in data:
+            writer.writerow(
+                dict(
+                    record,
+                    status=statuses[record["job"]],
+                    gtfs=Path(cfg["gtfs"]).name,
+                    gtfs_start=feed[0],
+                    gtfs_end=feed[1],
+                    requested_start=requested[0],
+                    requested_end=requested[1],
+                )
+            )
+    log = run / (Path(SUMMARY_FILENAME).stem + "_runlog.txt")
+    if log.exists() or REQUIRE_RUN_LOG:
+        path.with_name("run_scope_runlog.txt").write_bytes(log.read_bytes())
+    for report in reports:
+        report.scope_file = path.name
+
+
+def plan_snapshots(root: Path, cfg: dict[str, str], inv: Inventory) -> None:
+    """Resolve dates in the configured Python, including for headways alone."""
+    script = root / "scripts" / (JOBS["calendar"].script + ".py")
+    options = dict(
+        gtfs_path=cfg["gtfs"],
+        start=cfg["period_start"],
+        end=cfg["period_end"],
+        holidays=inv.holidays,
+        excluded=inv.excluded,
+    )
+    result = subprocess.run(
+        [cfg["python_exe"] or child_python(), "-c", ADAPTER, str(script), json.dumps(options)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        why = result.stderr.strip().splitlines()
+        raise ValueError(why[-1] if why else "Calendar inspection failed.")
+    snapshots = json.loads(result.stdout)
+    if {r["day_type"] for r in snapshots} != {"weekday", "saturday", "sunday"}:
+        raise ValueError("Incomplete calendar snapshot selection.")
+    inv.snapshots = snapshots
+
+
 def run_batch(
     root: Path,
     folder: Path,
@@ -2772,7 +3024,19 @@ def run_batch(
         audit["error"] = str(exc)
     else:
         feed = inv.feed
+        if {"calendar", "headways"} & set(selected) or (
+            "route_profile" in selected and cfg["period_start"]
+        ):
+            try:
+                if "period" not in inv.blocked and "exclusions" not in inv.blocked:
+                    plan_snapshots(root, cfg, inv)
+            except (*ERRORS, subprocess.SubprocessError) as exc:
+                if cfg["period_start"]:
+                    inv.blocked["snapshots"] = f"Calendar snapshot selection failed. {exc}"
+                else:
+                    LOG.warning("Could not preview feed-wide representative dates. %s", exc)
         audit.update(
+            representative_dates=inv.snapshots,
             routes=inv.routes,
             excluded=inv.excluded,
             holidays=inv.holidays,
@@ -2823,6 +3087,12 @@ def run_batch(
                 reports.append(Report(name, "SKIPPED", detail))
                 continue
             needs = JOBS[name].needs.split()
+            if name in ("calendar", "headways"):
+                needs += ["period", "snapshots"]
+                if cfg["period_start"]:
+                    needs.append("holidays")
+            if name == "route_profile" and cfg["period_start"]:
+                needs.append("snapshots")
             if name in ("headways", "hours", "interlining"):
                 needs.append("fixed")
             issues = [inv.blocked[n] for n in needs if n in inv.blocked]
@@ -2832,6 +3102,11 @@ def run_batch(
                 "stop_diff",
             ):
                 notes.append("Full feed. No route exclusions applied.")
+            if name in {"calendar", "headways"} and inv.snapshots:
+                for item in inv.snapshots:
+                    if name == "calendar" or item["day_type"] == "weekday":
+                        picked = item["representative_date"] or "no eligible date"
+                        notes.append(f"{item['day_type']} {picked}")
             if name == "archive":
                 notes.append(
                     "Full schedules across all dates, including non-revenue trips. "
@@ -2942,6 +3217,13 @@ def run_batch(
                 report.status = "BLOCKED"
                 report.detail = "Census preparation failed. See census/console.log."
                 save_summary(summary, reports)
+            if report.status == "READY" and report.job == "route_profile":
+                try:
+                    save_scope(run, reports, cfg, inv)
+                except (*ERRORS, KeyError) as exc:
+                    report.status = "BLOCKED"
+                    report.detail = f"Cannot verify input scopes in run_scope.csv. {exc}"
+                    save_summary(summary, reports)
             if report.status == "READY":
                 LOG.info("Running %s", report.job)
                 execute(report, commands[report.job], run / report.job, cfg)
@@ -2966,6 +3248,13 @@ def run_batch(
                 if report.job in {"max_load", "ntd"} and not _PASTED:
                     LOG.info("%s | %s", report.job, report.detail)
                 save_summary(summary, reports)
+    try:
+        save_scope(run, reports, cfg, inv)
+        LOG.info("Report scopes: %s", run / "run_scope.csv")
+    except (*ERRORS, KeyError) as exc:
+        LOG.error("Could not write run_scope.csv. %s", exc)
+        reports.append(Report("scope", "FAILED", f"Check run_scope.csv. {exc}"))
+    save_summary(summary, reports)
     for report in reports:
         problem = report.status in {"BLOCKED", "FAILED"}
         if problem or report.warnings:

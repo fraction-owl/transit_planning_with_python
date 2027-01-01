@@ -858,6 +858,54 @@ def build_day_type_summary(
     return pd.DataFrame(rows)
 
 
+def planning_snapshots(
+    gtfs_path: str, start: str, end: str, holidays: list[str], excluded: list[str]
+) -> list[dict[str, Any]]:
+    """Plan one shared set of actual dates for the runner's schedule snapshots.
+
+    Apply GTFS exceptions before clipping. In a reporting period use the agency's
+    holiday list and only service IDs with retained trips. With no period mirror
+    the standalone inspector's feed-wide selection and federal holiday reference.
+    """
+    feed = Path(gtfs_path)
+    trips = _load_optional(feed, "trips.txt")
+    if trips is None:
+        raise ValueError("Snapshot selection needs trips.txt.")
+    trips = trips[~trips["route_id"].isin(excluded)]
+    counts = {
+        str(k): int(v)
+        for k, v in trips["service_id"].astype(str).str.strip().value_counts().items()
+    }
+    first = dt.date.fromisoformat(start) if start else None
+    last = dt.date.fromisoformat(end) if end else None
+    active = expand_service_active_dates(
+        _load_optional(feed, "calendar.txt"),
+        _load_optional(feed, "calendar_dates.txt"),
+        today=first + (last - first) // 2 if first and last else None,
+    )
+    if first and last:
+        active = {
+            sid: {day for day in dates if first <= day <= last}
+            for sid, dates in active.items()
+            if sid in counts
+        }
+        skip = {dt.date.fromisoformat(day) for day in holidays}
+    else:
+        skip = _holidays_for(active)
+
+    summary = build_day_type_summary(active, counts, skip)
+    result = []
+    weekdays = {"weekday": range(5), "saturday": (5,), "sunday": (6,)}
+    days = {d for dates in active.values() for d in dates if d not in skip}
+    for row in summary.to_dict("records"):
+        candidates = [d for d in days if d.weekday() in weekdays[row["day_type"]]]
+        patterns = {frozenset(service_ids_active_on(active, d)) for d in candidates}
+        record = {str(k): v for k, v in row.items()}
+        record.update(candidate_dates=len(candidates), service_patterns=len(patterns))
+        result.append(record)
+    return result
+
+
 def write_run_log(output_dir: Path, summary_lines: List[str]) -> bool:
     """Write the verbatim config block plus a run summary into *output_dir*.
 
@@ -904,6 +952,7 @@ def write_run_log(output_dir: Path, summary_lines: List[str]) -> bool:
 def run(
     gtfs_path: Path | None = None,
     output_dir: Path | None = None,
+    snapshots: list[dict[str, Any]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Inspect the feed's calendar and write both summary CSVs.
 
@@ -945,7 +994,11 @@ def run(
         trip_counts = trips["service_id"].astype(str).str.strip().value_counts().to_dict()
 
     service_summary = build_service_summary(active, labels, trip_counts, holidays)
-    day_type_summary = build_day_type_summary(active, trip_counts, holidays)
+    day_type_summary = (
+        build_day_type_summary(active, trip_counts, holidays)
+        if snapshots is None
+        else pd.DataFrame(snapshots)
+    )
 
     for _, row in service_summary.iterrows():
         logging.info(
@@ -971,6 +1024,8 @@ def run(
         f"Service summary CSV:  {service_path}",
         f"Day-type summary CSV: {day_type_path}",
     ]
+    if snapshots is not None:
+        summary_lines.append(f"Planning snapshots: {snapshots}")
     if not write_run_log(output_dir, summary_lines) and REQUIRE_RUN_LOG:
         raise OSError(
             f"Run log could not be written to '{output_dir}' and REQUIRE_RUN_LOG is True."
