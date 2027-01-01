@@ -592,6 +592,47 @@ intervals across gaps in the supplied stop sequence. Stage 4 only recommends
 changes for matched GTFS patterns. Check `run.log`, `settings.json` and
 the daily CSVs in the run's `data` folder alongside the workbooks.
 
+## Check monthly NTD route productivity
+
+Set `ntd_workbook` in `input_paths.txt` to one .xlsx or .xlsm file. Set `period_start` and
+`period_end` in `run_settings.txt` to the first and last days of the same month. The
+automatic profile picks up the workbook independently of TIDES and APC.
+
+```sh
+python run_planning_tools.py --only ntd --validate-only
+python run_planning_tools.py --only ntd
+```
+
+Supply one values-only detail sheet with headers in row 1. Remove titles, totals and
+footers. Keep one row per ROUTE_NAME and SERVICE_PERIOD (Weekday, Saturday, Sunday or
+Holiday). For split service use distinct SCHEDULE_NAME values with nonoverlapping days.
+Keep route identifiers as text. Include MTH_YR, for example October 2026, or identify
+one month in the filename if the column is blank or absent. The runner checks the month
+and rejects duplicate keys and total service days exceeding the month by more than 0.05.
+Use numbers or US numeric text such as `1,234.56`. Malformed comma groups stay invalid.
+
+MTH_BOARD is a monthly count and DAYS may be fractional. These are required columns.
+The runner sums inputs within each route and day type before dividing. It leaves each
+ratio blank if any contributing row lacks a valid input for that ratio.
+
+| Measure | Divide the sum of MTH_BOARD by |
+| --- | --- |
+| Daily boardings | Sum of DAYS |
+| PPH | Sum of MTH_REV_HOURS |
+| PPT actual | Sum of daily ACTUAL_TRIPS multiplied by DAYS |
+| PPT scheduled | Sum of daily ASCH_TRIPS multiplied by DAYS |
+| PPM | Sum of daily REV_MILES multiplied by DAYS |
+
+Confirm the daily units before using productivity. Actual PPT gets no scheduled fallback.
+MTH_PASS_MILES is optional and affects none of these ratios. A reported zero boarding
+count with service gets a review flag. Missing observations never become zeros.
+
+Open `ntd/ntd_flags.csv` for workbook, worksheet, Excel row and cell, field, reason and
+affected measures. Validation also writes this file. A full run adds `ntd/ntd_detail.csv`
+and `ntd/ntd_by_day.csv`. Filter Match to Passenger for unique GTFS matches. Excluded,
+ambiguous, overlapping and unmatched rows remain visible for review. This monthly screen
+is independent of the historical NTD trend and outage reports.
+
 ## Check monthly trip loads
 
 Run the synthetic example from the repository root.
@@ -1196,7 +1237,7 @@ Review `*_dissolve_standard.csv` and, if generated, `*_dissolve_pairwise.csv`. E
 
 ## Which analyses will run?
 
-Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. Setting `max_load_workbook` adds [crowding](#check-monthly-trip-loads) independently of TIDES. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage. Setting `title_vi_census` adds monitoring. Add `route_profile` to `include` for the consolidated workbook.
+Choose comma-separated profiles in `run_settings.txt`. The default `auto` selects QA and scheduled reports. Either TIDES path adds operations and ridership. Setting `ntd_workbook` adds monthly NTD route productivity. Setting `max_load_workbook` adds [crowding](#check-monthly-trip-loads) independently of TIDES. A proposed feed adds changes. A demographics layer or either raw Census path adds coverage. Setting `title_vi_census` adds monitoring. Add `route_profile` to `include` for the consolidated workbook.
 
 The `auto` profile adds facilities when you set `stop_amenities` or `stop_ridership`, or when the GTFS folder or ZIP contains `stop_amenities.txt`. An explicit `stop_amenities` path takes precedence. Without `stop_ridership`, `auto` runs `stop_survey` and skips `stop_flags`.
 
@@ -1209,6 +1250,7 @@ Add `spacing` to `include` for regular spatial QA. Use `all` to assess every reg
 | scheduled | headways, route_stops, interlining, hours | Representative weekday headways and span, stop lists, shared blocks and scheduled service hours |
 | operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, and an agency target comparison |
 | ridership | ridership | TIDES ridership and load summaries where counts are available |
+| ntd | ntd | [Monthly route productivity](#check-monthly-ntd-route-productivity) from one NTD workbook |
 | crowding | max_load | Trip load flags from one prepared Statistics by Route and Trip workbook |
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
 | coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
@@ -1290,6 +1332,7 @@ The runner resolves each list to `route_id` values once, then passes each report
 | route_stops | `--routes` with the kept `route_id` values. The exporter matches each against short names and route IDs. |
 | tides_qaqc | `--routes` with the kept `route_id` values, or the `tides_routes` list when set |
 | otp, ridership | `--routes-exclude` with `route_id` values, and `--routes-include` with the `tides_routes` list when set |
+| ntd | Matches route ID or public short name. Excluded routes are labeled in the output. |
 | max_load | Exclusions and express classifications use GTFS short names matched to `ROUTE_NAME`. |
 | spacing | `FILTER_OUT_LIST` with `route_id` values |
 | coverage (GeoPandas) | `--routes-exclude` with short names. `--express-routes` takes `route_id` values. |

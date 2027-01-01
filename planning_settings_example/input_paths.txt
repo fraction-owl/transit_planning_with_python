@@ -26,6 +26,10 @@ trips_performed =
 clever_folder = ""
 clever_crosswalk = ""
 
+# --- Monthly NTD route productivity (optional, independent of TIDES) ---
+# One route detail workbook. Set the reporting dates to one full calendar month.
+ntd_workbook = ""
+
 # --- Crowding (optional, independent of TIDES) ---
 # One single-sheet Statistics by Route and Trip .xlsx for the reporting period.
 max_load_workbook = ""
