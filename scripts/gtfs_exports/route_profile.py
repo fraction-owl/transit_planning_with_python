@@ -398,6 +398,56 @@ def typical(
     return results
 
 
+def aggregate_ridership(run: Path, notes: dict[str, str], status: str) -> list[Record]:
+    """Keep aggregate scopes off the monthly TIDES and NTD columns."""
+    ref = "ridecheck/route_matches.csv"
+    if status not in {"SUCCESS", "PARTIAL"}:
+        notes["Ridecheck"] = f"{status}. See run_summary.csv."
+        return []
+    records = []
+    try:
+        with (run / ref).open(encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                if row["match"] != "matched":
+                    continue
+                records.append(
+                    {
+                        "Route": row["route"],
+                        "Route ID": row["route_id"],
+                        "Day type": row["day_type"],
+                        "Scope": row["period_type"],
+                        "Label": row["label"],
+                        "Start": row["start_date"] or "Unconfirmed",
+                        "End": row["end_date"] or "Unconfirmed",
+                        "Units": row["units"],
+                        "Source": row["source"],
+                        "Boardings": number(row, "boardings"),
+                        "Alightings": number(row, "alightings"),
+                        "Stop comparison": row["comparison"],
+                        "Trip report boardings": number(row, "trips_boardings"),
+                        "Reported trips": number(row, "reported_trips"),
+                        "Load rows": number(row, "load_rows"),
+                        "Measured loads": number(row, "measured_loads"),
+                        "Above limit": number(row, "above_limit"),
+                        "Highest mean peak": number(row, "highest_mean_peak"),
+                        "Highest observation": number(row, "highest_observation"),
+                    }
+                )
+    except (OSError, csv.Error, KeyError) as exc:
+        logging.warning("Omitting aggregate ridership from profile: %s", exc)
+        notes["Ridecheck"] = f"Unavailable. Check {ref}."
+        return []
+    notes["Ridecheck"] = (
+        f"{status}. {len(records)} matches. Review {ref} and ridecheck/inventory.csv. "
+        "Dates and units apply to these exports only. Compare sources without adding them."
+    )
+    notes["Ridecheck loads"] = (
+        "Above limit counts measured trip means exceeding the seat limit. "
+        "The highest single observation is separate. See ridecheck/load_checks.csv when available."
+    )
+    return records
+
+
 def build(cfg: Record) -> dict[str, list[Record]]:
     """Join all optional results onto GTFS routes without changing the roster."""
     folder = Path(cfg["output"])
@@ -522,6 +572,10 @@ def build(cfg: Record) -> dict[str, list[Record]]:
     )
     vi = optional(run, statuses, "title_vi/minority_routes.csv", notes, "Title VI", False)
     extra, ntd = monthly_tables(run, statuses, notes)
+    if "ridecheck" in statuses:
+        aggregates = aggregate_ridership(run, notes, statuses["ridecheck"])
+        if aggregates:
+            extra["Ridecheck"] = aggregates
     pop = optional(run, statuses, "coverage/route_coverage.csv", notes, "Route coverage", False)
     notes["Jobs served"] = (
         "Area-weighted workplace jobs within stop buffers. "
@@ -711,7 +765,14 @@ def export(tables: dict[str, list[Record]], folder: Path) -> None:
                 if isinstance(cell.value, str):
                     cell.data_type = "s"
                 elif cell.value is not None:
-                    cell.number_format = display_format(col)
+                    if name == "Ridecheck" and col in {
+                        "Boardings",
+                        "Alightings",
+                        "Highest mean peak",
+                    }:
+                        cell.number_format = "#,##0.0"
+                    else:
+                        cell.number_format = display_format(col)
         if name != "Sources":
             sheet.freeze_panes = "C2"
             sheet.auto_filter.ref = sheet.dimensions

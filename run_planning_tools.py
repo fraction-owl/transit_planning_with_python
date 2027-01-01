@@ -97,6 +97,7 @@ DEFAULTS = {
         "clever_crosswalk": "",
         "ntd_workbook": "",
         "max_load_workbook": "",
+        "ridecheck_folder": "",
         "demographics": "",
         "employment_csv": "",
         "census_csv": "",
@@ -202,7 +203,7 @@ GUIDE = {
 """,
     "run_settings": """# profiles = auto, all, or a comma-separated selection of
 # qa, scheduled, operations, ridership, ntd, crowding, spatial, coverage, title_vi,
-# changes, history, facilities, route_profile
+# changes, history, facilities, ridecheck, route_profile
 # clever_routes = comma-separated route IDs for conversion only. Blank uses all exports.
 # tides_routes = comma-separated GTFS route_ids for TIDES QA, OTP, runtime and ridership,
 # whatever the input. Blank uses every route that the route lists do not exclude.
@@ -257,6 +258,9 @@ INPUT_GROUPS = {
     "max_load_workbook": """
 # --- Crowding (optional, independent of TIDES) ---
 # One single-sheet Statistics by Route and Trip .xlsx for the reporting period.
+""",
+    "ridecheck_folder": """
+# Optional aggregate reports. Point at one signup or month. See RIDECHECK.md.
 """,
     "demographics": """
 # --- Coverage: prepared demographics OR raw Census ---
@@ -333,6 +337,9 @@ JOBS = {
     "ntd": Job(
         "ntd", "ridership_tools/ntd_route_productivity", "pandas openpyxl", "period exclusions"
     ),
+    "ridecheck": Job(
+        "ridecheck", "conversion_tools/prepare_ridecheck", "pandas openpyxl", "exclusions"
+    ),
     "max_load": Job(
         "crowding",
         "ridership_tools/load_factor_monitor",
@@ -400,6 +407,16 @@ TITLE_VI_THRESHOLDS = {
 }
 # Blank thresholds mean no agency rule. Keep suggested values in comments only.
 OPTIONAL_PROFILE_SETTINGS = {
+    "run_settings": {
+        "ridecheck_period_type": "signup",
+        "ridecheck_start_date": "",
+        "ridecheck_end_date": "",
+        "ridecheck_units": "unconfirmed",
+        "ridecheck_stop_source": "auto",
+        "ridecheck_route_field": "ROUTE_NAME",
+        "ridecheck_stop_field": "STOP_ID",
+        "ridecheck_stop_flags": "false",
+    },
     "agency_settings": {
         "fiscal_year_start_month": "",
         "layover_in_revenue_hours": "true",
@@ -423,6 +440,16 @@ OPTIONAL_PROFILE_SETTINGS = {
     },
 }
 OPTIONAL_PROFILE_GUIDE = {
+    "run_settings": """# Ridecheck settings. Leave dates blank until confirmed for all files.
+# ridecheck_period_type = signup
+# ridecheck_start_date =
+# ridecheck_end_date =
+# ridecheck_units = unconfirmed
+# ridecheck_stop_source = auto
+# ridecheck_route_field = ROUTE_NAME
+# ridecheck_stop_field = STOP_ID
+# ridecheck_stop_flags = false
+""",
     "agency_settings": """# Optional operating rules.
 # fiscal_year_start_month = 7
 # layover_in_revenue_hours = true
@@ -466,6 +493,7 @@ OPTIONAL_SETTINGS = {
     "local_load_factor_limit",
     "ntd_workbook",
     "max_load_workbook",
+    "ridecheck_folder",
     "census_csv",
     "census_shp",
     "title_vi_census",
@@ -512,7 +540,15 @@ def templates(folder: Path, sample: bool = False) -> None:
             + (
                 f'{k} = ""\n'
                 if k.startswith(
-                    ("clever_", "census_", "employment_csv", "ntd_", "max_load_", "title_vi_census")
+                    (
+                        "clever_",
+                        "census_",
+                        "employment_csv",
+                        "ntd_",
+                        "max_load_",
+                        "ridecheck_",
+                        "title_vi_census",
+                    )
                 )
                 and not v
                 else f"{k} = {v}\n"
@@ -876,6 +912,8 @@ def selection(cfg: dict[str, str], only: str = "") -> list[str]:
             profiles.update(("operations", "ridership"))
         if cfg.get("ntd_workbook"):
             profiles.add("ntd")
+        if cfg.get("ridecheck_folder"):
+            profiles.add("ridecheck")
         if cfg.get("max_load_workbook"):
             profiles.add("crowding")
         if cfg["demographics"] or raw_census(cfg):
@@ -1765,6 +1803,32 @@ def inspect_stop_inputs(
     if "stop_ridership" not in needed:
         return
     metric, key = values["ridership_metric"], cfg["stop_key"]
+    if cfg.get("_ridecheck_stops"):
+        if cfg.get("stop_ridership"):
+            inv.block("stop_ridership", "Choose stop_ridership or ridecheck_stop_flags, not both.")
+        elif (
+            not cfg.get("period_start")
+            or not cfg.get("period_end")
+            or any(
+                cfg["ridecheck_" + end + "_date"] != cfg["period_" + end]
+                for end in ("start", "end")
+            )
+        ):
+            inv.block(
+                "stop_ridership", "Confirm Ridecheck dates matching period_start and period_end."
+            )
+        elif cfg["ridecheck_units"] != "daily_average" or metric == "average_daily_boardings":
+            inv.block(
+                "stop_ridership", "Use daily_average and a weekday, Saturday or Sunday metric."
+            )
+        elif "period" in inv.blocked:
+            inv.block("stop_ridership", inv.blocked["period"])
+        elif inv.feed.key_error:
+            inv.block("stop_ridership", inv.feed.key_error)
+        else:
+            cfg["_ridecheck_metric"] = metric
+            inv.notes["stop_ridership"] = f"{metric} by {key} from this run's Ridecheck reports."
+        return
     ridership = Path(cfg.get("stop_ridership", "") or ".")
     try:
         if not cfg.get("stop_ridership"):
@@ -2084,7 +2148,7 @@ def arguments(
         metric = inv.standards["values"]["ridership_metric"]
         standards = folder / f"{STANDARDS_FILE}.txt"
         opts = dict(
-            RIDERSHIP_PATH=cfg["stop_ridership"],
+            RIDERSHIP_PATH=cfg.get("_ridecheck_stops") or cfg["stop_ridership"],
             RIDERSHIP_FIELD=metric,
             RIDERSHIP_METRIC=metric,
             STOP_ID_FIELD=cfg["stop_key"],
@@ -2298,6 +2362,42 @@ def command(
     script = root / "scripts" / (job.script.format(gis=gis) + ".py")
     if not script.is_file():
         raise ValueError(f"Missing {script}")
+    if name == "ridecheck":
+        adapter = root / "planning_ridecheck.py"
+        if not adapter.is_file():
+            raise ValueError(f"Missing {adapter}")
+        source = cfg.get("ridecheck_folder", "")
+        if not source or not Path(source).is_dir():
+            raise ValueError(
+                f"Set ridecheck_folder to one signup or month directory. Got {source!r}."
+            )
+        if cfg["ridecheck_stop_flags"] not in {"true", "false"}:
+            raise ValueError("Set ridecheck_stop_flags to true or false.")
+        flags = ["--input-folder", source]
+        for item in (
+            "period_type",
+            "start_date",
+            "end_date",
+            "units",
+            "stop_source",
+            "route_field",
+            "stop_field",
+        ):
+            flags.extend(["--" + item.replace("_", "-"), cfg["ridecheck_" + item]])
+        options = dict(
+            options=flags,
+            gtfs=cfg["gtfs"],
+            route_key=cfg["route_key"],
+            stop_key=cfg["stop_key"],
+            excluded=inv.excluded,
+            express=inv.routes.get("express_routes", []),
+            load_issue=inv.blocked.get("max_load") or inv.blocked.get("express"),
+            metric=cfg.get("_ridecheck_metric", ""),
+            bus_seats=cfg["bus_seats"],
+            express_load_factor_limit=cfg["express_load_factor_limit"],
+            local_load_factor_limit=cfg["local_load_factor_limit"],
+        )
+        return [python, str(adapter), json.dumps(options)]
     if name == "route_profile":
         options = dict(
             gtfs=cfg["gtfs"],
@@ -2639,6 +2739,19 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
                 "with --current, --feeds-dir and --output-dir or repeat --validate-only."
             )
             return
+        if report.job == "ridecheck" and result.returncode in {0, 2, 3}:
+            detail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            report.detail = (
+                detail[-1].split(" | ", 1)[-1] if detail else "Check ridecheck/console.log."
+            )
+            if result.returncode == 2:
+                report.status = "BLOCKED"
+                return
+            if not all((dest / f).is_file() for f in ("inventory.csv", "route_matches.csv")):
+                raise RuntimeError("Missing Ridecheck results. Check ridecheck/console.log.")
+            if result.returncode == 3:
+                report.status = "PARTIAL"
+                return
         if report.job == "ntd" and result.returncode in {0, 2}:
             detail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()
             report.detail = detail[-1].split(" | ", 1)[-1] if detail else "See ntd/console.log."
@@ -2843,7 +2956,7 @@ def prepare_clever(
         if validate:
             report.status = "READY"
     LOG.info("clever | %s | %s", report.status, report.detail)
-    LOG.info("CLEVER timepoint exports have no APC counts. Ridership requires separate TIDES.")
+    LOG.info("CLEVER timepoints lack APC. NTD and Ridecheck reports run independently.")
     return report
 
 
@@ -3111,6 +3224,8 @@ def run_batch(
     run.mkdir(parents=True)
     run_folder = run
     LOG.info("Run folder: %s", run)
+    if {"ridecheck", "stop_flags"} <= set(selected) and cfg.get("ridecheck_stop_flags") == "true":
+        cfg = dict(cfg, _ridecheck_stops=str(run / "ridecheck" / "stop_ridership.csv"))
     summary = run / SUMMARY_FILENAME
     sidecar = summary.with_name(summary.stem + "_runlog.txt")
     snapshot = run / "settings"
@@ -3212,6 +3327,7 @@ def run_batch(
             if (
                 name == "stop_flags"
                 and not cfg.get("stop_ridership")
+                and not cfg.get("_ridecheck_stops")
                 and not cfg.get("explicit_selection")
                 and "auto" in split(cfg["profiles"])
                 and "stop_flags" not in split(cfg["include"])
@@ -3278,7 +3394,7 @@ def run_batch(
                         commands[name] = cmd
                     else:
                         commands[name] = command(name, cfg, inv, root, snapshot, run / name)
-                    if name in {"archive", "max_load", "ntd"} and validate:
+                    if name in {"archive", "max_load", "ntd", "ridecheck"} and validate:
                         commands[name].append("--check-only")
                 except (*ERRORS, subprocess.SubprocessError) as exc:
                     issues.append(str(exc))
@@ -3320,9 +3436,33 @@ def run_batch(
         if REQUIRE_RUN_LOG:
             raise
         LOG.warning("Unable to write %s", sidecar)
+
+    def check_stop_source(report: Report) -> None:
+        """Never run the amenity check against a missing or stale intermediate."""
+        if (
+            report.job != "stop_flags"
+            or report.status != "READY"
+            or not cfg.get("_ridecheck_stops")
+        ):
+            return
+        job = next(r for r in reports if r.job == "ridecheck")
+        issue = run / "ridecheck" / "stop_issue.txt"
+        if issue.is_file():
+            report.status = "BLOCKED"
+            report.detail = issue.read_text(encoding="utf-8") + " See ridecheck/console.log."
+        elif job.status not in {"READY", "SUCCESS", "PARTIAL"} or (
+            not validate and not Path(cfg["_ridecheck_stops"]).is_file()
+        ):
+            report.status = "BLOCKED"
+            report.detail = "No verified stop input. See ridecheck in run_summary.csv."
+
     if validate:
         for report in reports:
-            if report.job in {"archive", "max_load", "ntd"} and report.status == "READY":
+            check_stop_source(report)
+            if (
+                report.job in {"archive", "max_load", "ntd", "ridecheck"}
+                and report.status == "READY"
+            ):
                 execute(report, commands[report.job], run / report.job, cfg)
                 if report.status == "SUCCESS":
                     report.status = "READY"
@@ -3341,6 +3481,9 @@ def run_batch(
                         report.detail = f"Schedule input preparation failed: {exc}"
                 save_summary(summary, reports)
         for report in reports:
+            check_stop_source(report)
+            if report.status == "BLOCKED" and report.job == "stop_flags":
+                save_summary(summary, reports)
             if report.status == "READY" and report.job == "hours" and inv.operating_trips:
                 try:
                     schedule_tables(Path(cfg["gtfs"]), inv.hours_view(), run / "hours_tables.zip")
@@ -3380,7 +3523,7 @@ def run_batch(
                     report.warnings,
                     report.seconds,
                 )
-                if report.job in {"max_load", "ntd"} and not _PASTED:
+                if report.job in {"max_load", "ntd", "ridecheck"} and not _PASTED:
                     LOG.info("%s | %s", report.job, report.detail)
                 save_summary(summary, reports)
     try:
@@ -3391,7 +3534,7 @@ def run_batch(
         reports.append(Report("scope", "FAILED", f"Check run_scope.csv. {exc}"))
     save_summary(summary, reports)
     for report in reports:
-        problem = report.status in {"BLOCKED", "FAILED"}
+        problem = report.status in {"BLOCKED", "FAILED", "PARTIAL"}
         if problem or report.warnings:
             log = run / report.folder / "console.log"
             # Preflight can block a job before there is a job folder or console log.
@@ -3400,7 +3543,7 @@ def run_batch(
             LOG.info("%s | %s | %s", report.job, detail, target)
     LOG.info("Summary: %s", summary)
     states = {r.status for r in reports}
-    return 1 if "FAILED" in states else 2 if "BLOCKED" in states else 0
+    return 1 if "FAILED" in states else 2 if {"BLOCKED", "PARTIAL"} & states else 0
 
 
 def notebook_safe_argv(argv: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -3603,9 +3746,9 @@ def show_notebook_results(folder: Path) -> Any:
     with summary.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     for row in rows:
-        if row["status"] in ("FAILED", "BLOCKED"):
+        if row["status"] in ("FAILED", "BLOCKED", "PARTIAL"):
             sys.stdout.write(f"{row['job']} {row['status']}. {row['detail']}\n")
-        if row["job"] in {"max_load", "ntd"} and row["status"] in {"SUCCESS", "READY"}:
+        if row["job"] in {"max_load", "ntd", "ridecheck"} and row["status"] in {"SUCCESS", "READY"}:
             sys.stdout.write(f"{row['job']} | {row['detail']}\n")
             continue
         if row["job"] in {"coverage", "census"} and row["folder"]:

@@ -701,6 +701,70 @@ and `ntd/ntd_by_day.csv`. Filter Match to Passenger for unique GTFS matches. Exc
 ambiguous, overlapping and unmatched rows remain visible for review. This monthly screen
 is independent of the historical NTD trend and outage reports.
 
+## Aggregate ridership without TIDES passenger counts
+
+Add one line to `input_paths.txt`. Point at one signup or month. The
+[aggregate ridership guide](RIDECHECK.md) lists supported folder names,
+day types, required fields and source selection rules.
+
+```ini
+ridecheck_folder = ../data/signup_01
+```
+
+Set the following in `run_settings.txt`. Keep the usual reporting dates for
+other jobs. No date is inferred from the folder name or the monthly GTFS.
+
+```ini
+profiles = auto
+include = route_profile
+ridecheck_period_type = signup
+ridecheck_units = unconfirmed
+ridecheck_start_date =
+ridecheck_end_date =
+```
+
+With unconfirmed units, the converter keeps individual rows but withholds
+boarding and alighting sums. Set `ridecheck_units = daily_average` or
+`period_total` only after confirming the common basis of the detailed rows.
+Use `ridecheck_period_type = month` for a monthly batch. Enter both dates
+as YYYY-MM-DD when known. Defaults are `ridecheck_route_field = ROUTE_NAME`,
+`ridecheck_stop_field = STOP_ID` and `ridecheck_stop_source = auto`.
+Choose ROUTE_NUMBER or STOP_KEY if needed. To choose an authoritative
+stop report explicitly use route_stop or stop_usage.
+
+For a focused check with the GTFS feed and exports alone, run these commands
+from the repository root.
+
+```shell
+python run_planning_tools.py --only ridecheck,route_profile --validate-only
+python run_planning_tools.py --only ridecheck,route_profile
+```
+
+- Validation reads the files, retaining an inventory and route matches without
+  passenger figures. A missing combination is optional. If some exports fail,
+  the job reports PARTIAL and the batch returns 2. Valid combinations remain
+  available. Check `ridecheck/inventory.csv` for files, sheets and row errors.
+- The Ridecheck tab in `route_profile/route_profile.xlsx` uses only unique
+  matches under the agency's route_key. Review unmatched names, multiple
+  labels and exclusions in `ridecheck/route_matches.csv`. The tab shows
+  its own scope, dates and units. These figures never replace NTD or TIDES
+  boardings and never weight OTP. The runner can still evaluate TIDES
+  operations when its automatic ridership job skips missing passenger counts.
+- `ridecheck/trips_by_hour.csv` groups reported trips by start hour and
+  direction. No scheduled trip match is assumed. `ridecheck/load_checks.csv`
+  uses the existing seat and express/local limits. Compare Above limit with
+  Measured loads. Blank loads stay unknown. The single-workbook max_load
+  job remains independent.
+- To supply `stop_flags` in the same batch, also select it, supply the
+  amenity inventory and leave `stop_ridership` blank. Set
+  `ridecheck_stop_flags = true` only for a complete stop export covering
+  the reporting dates. Enter matching dates and use daily_average. Select
+  the weekday, Saturday or Sunday threshold metric. The configured stop
+  field must match GTFS stop_key. Unresolved identifiers block the handoff.
+  Stops with incomplete boardings are omitted from `ridecheck/stop_ridership.csv`
+  and remain unobserved. Verify coverage before using the findings. A
+  missing route or day in the source cannot be reconstructed.
+
 ## Check monthly trip loads
 
 Run the synthetic example from the repository root.
@@ -1428,6 +1492,7 @@ Add `spacing` to `include` for regular spatial QA. Use `all` to assess every reg
 | operations | tides_qaqc, otp | Route readiness and coverage checks, OTP, trip and segment runtime tables, and an agency target comparison |
 | ridership | ridership | TIDES ridership and load summaries where counts are available |
 | ntd | ntd | [Monthly route productivity](#check-monthly-ntd-route-productivity) from one NTD workbook |
+| ridecheck | ridecheck | [Aggregate ridership](#aggregate-ridership-without-tides-passenger-counts) from one signup or month |
 | crowding | max_load | Trip load flags from one prepared Statistics by Route and Trip workbook |
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
 | coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
