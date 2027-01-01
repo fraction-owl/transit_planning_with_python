@@ -653,6 +653,7 @@ class RunSettings(NamedTuple):
     rdt: Sequence[Tuple[str, str, int]] = RDT_FILTER
     top_variations: Optional[int] = TOP_VARIATIONS_PER_ROUTE_DIR
     timepoint_charts: bool = TIMEPOINT_CHARTS
+    include_unobserved_routes: bool = False
 
 
 class RunResult(NamedTuple):
@@ -5521,9 +5522,10 @@ def schedule_for_run(
 
     The window runs from ``START_DATE`` (else the first audited date) to
     ``END_DATE`` (else the last), so dates with no TIDES records at all are
-    included. Only routes with a ``trips_performed`` row in the window (and kept
+    included. By default only routes with a ``trips_performed`` row in the window (and kept
     by the route filters) are checked; GTFS routes the export lacks entirely are
-    named in a warning instead of flagging every date.
+    named in a warning. The planning runner includes every in-scope scheduled
+    route so its target report can distinguish absence from measured performance.
 
     Args:
         audit_dates: Dates already audited from the TIDES data.
@@ -5552,6 +5554,8 @@ def schedule_for_run(
     if settings.routes_to_include:
         wanted &= {str(r).strip() for r in settings.routes_to_include}
     wanted -= {str(r).strip() for r in settings.routes_to_exclude}
+    if settings.include_unobserved_routes:
+        return schedule.loc[schedule["route_id"].isin(wanted)].reset_index(drop=True)
     absent = sorted(wanted - tides_routes)
     if absent:
         logging.warning(
@@ -5890,7 +5894,13 @@ def run(settings: RunSettings) -> RunResult:
     trip_coverage = pd.DataFrame()
     if feeds:
         trip_coverage = build_trip_coverage(
-            schedule, classification, periods, order, settings.max_trip_unrecorded_share
+            schedule,
+            classification.loc[~classification["excluded"]]
+            if settings.include_unobserved_routes
+            else classification,
+            periods,
+            order,
+            settings.max_trip_unrecorded_share,
         )
         _write_csv(trip_coverage, out_dir / TRIP_COVERAGE_FILENAME, files)
         flagged_trips = int(trip_coverage["flagged"].sum()) if not trip_coverage.empty else 0
@@ -6212,6 +6222,7 @@ def run(settings: RunSettings) -> RunResult:
         f"{settings.max_unrecorded_share:.0%} of scheduled trips without a record; "
         f"exclude flagged dates: {settings.exclude_flagged_dates}",
         f"Date range:         {settings.start_date or '(start)'} to {settings.end_date or '(end)'}",
+        f"Include unobserved routes: {settings.include_unobserved_routes}",
         f"Routes included:    {', '.join(settings.routes_to_include) or '(all)'}",
         f"Routes excluded:    {', '.join(settings.routes_to_exclude) or '(none)'}",
         f"On-time window:     {settings.early_min:g} to {settings.late_min:g} min; "
@@ -6460,6 +6471,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Leave flagged dates out of every table.",
     )
     p.add_argument(
+        "--include-unobserved-routes",
+        action="store_true",
+        help="Keep scheduled routes without TIDES records in coverage after route filters.",
+    )
+    p.add_argument(
         "--routes-include",
         nargs="*",
         default=list(ROUTES_TO_INCLUDE),
@@ -6614,6 +6630,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             start_date=start,
             end_date=end,
             exclude_flagged_dates=args.exclude_flagged_dates,
+            include_unobserved_routes=args.include_unobserved_routes,
             routes_to_include=tuple(args.routes_include),
             routes_to_exclude=tuple(args.routes_exclude),
             early_min=args.early_min,

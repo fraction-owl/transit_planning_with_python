@@ -265,6 +265,37 @@ Archive mode checks each table after writing. It preserves ordered text fields i
 
 Review `tides_qaqc/analysis_readiness.csv` for each route before reading OTP. Supply a full date range to expose days with no observations. To analyze a subset of routes, set `tides_routes` in `run_settings.txt` to their GTFS `route_id` values. It limits QA, OTP, runtime and ridership the same way for prepared TIDES and raw CLEVER exports. Leave it blank to check every route the route lists keep. QA reports a listed route with no TIDES records as missing rather than dropping it. Missing records alone cannot establish canceled service. QA can run alone with just trips. Pass `--no-events` and the intentionally omitted route IDs to standalone `scripts/operations_tools/tides_qaqc.py` for partial event exports. The automatic profile skips ridership for a matched pair without APC counts. Explicit ridership requests report the missing counts.
 
+### Read the OTP target report
+
+Use `otp/otp_target.csv` to compare observed performance and decide whether the
+available observations support an assessment. Each row covers one OTP day type
+for one route or the system. Check `window_start`, `window_end` and
+`otp/date_classification.csv` for the included service dates. With no explicit
+period the audit runs between the first and last dates in the selected export.
+
+- **Observed result.** `on_time / evaluated` counts scored visits. The runner
+  compares the unrounded percentage with the target in `result`. A route with
+  no scored visits gets NO DATA and a blank percentage.
+- **Schedule coverage.** `recorded_trips / scheduled_trips` counts dated GTFS
+  departures with a record. Explicit cancellations count as records and also
+  appear in `canceled_trips`. `trips_with_scores` counts observed trips with
+  an evaluated visit. Missing records alone cannot establish a missed trip.
+- **Call coverage.** `linked_timepoints / expected_timepoints` comes from
+  `tides_qaqc/avl_coverage.csv` for the same routes and classified dates.
+  Expected calls use explicit GTFS timepoints and omit explicit cancellations.
+  The scorer can evaluate visits that QA cannot link to scheduled calls. A
+  difference warrants review. Missing evidence stays blank.
+- **Readiness.** The `qa_all_days_*` columns give broader route context from
+  `tides_qaqc/analysis_readiness.csv`. The system row lists the contributing
+  route statuses. An assessment requires passing route QA, matching day-type
+  evidence, agreement between linked and scored counts, and no timepoint flags.
+  Otherwise `assessment` is WITHHELD. See `reason` for the relevant check.
+  Running OTP alone leaves measured results UNCHECKED.
+
+The runner enables `--include-unobserved-routes` in OTP so scheduled routes
+without records still count in coverage. Route filters and exclusions still
+apply. Standalone OTP retains its original route scope by default.
+
 ### Use monthly files
 
 Standalone `clever_to_tides.py` defaults to one Parquet file per table and service
