@@ -44,7 +44,13 @@ def test_single_service_selection(tmp_path: Path) -> None:
         "a,001,0,1\na,002,1,1\nb,001,0,0\nb,003,1,0\nc,004,0,0\nd,005,0,0\n"
     )
     cfg = dict(excluded=["2"], period=["20261205", "20261206"])
-    assert coverage.passenger_calls(tmp_path, cfg) == ({"A", "B"}, {"a", "b"}, {"001", "003"})
+    routes: dict[str, set[str]] = {}
+    assert coverage.passenger_calls(tmp_path, cfg, routes) == (
+        {"A", "B"},
+        {"a", "b"},
+        {"001", "003"},
+    )
+    assert set().union(*routes.values()) == {"001", "003"}
     assert coverage.passenger_calls(tmp_path, dict(cfg, services=["A"])) == ({"A"}, {"a"}, {"001"})
     with pytest.raises(ValueError, match="No passenger stops"):
         coverage.passenger_calls(tmp_path, dict(cfg, services=["C"]))
@@ -61,7 +67,7 @@ def test_one_summary_row(tmp_path: Path, share: float, status: str) -> None:
     with (tmp_path / "coverage_summary.csv").open(encoding="utf-8-sig") as handle:
         (row,) = csv.DictReader(handle)
     assert row["status"] == status
-    assert row["jobs"] == ("0" if share else "")
+    assert row["jobs"] == ("0" if share == 1 else "")
     assert row["residents"] == ("17" if share else "")
     assert row["households"] == ""
     assert row["service_ids"] == "4"

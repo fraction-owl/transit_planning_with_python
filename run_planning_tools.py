@@ -28,6 +28,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from collections import Counter, deque
@@ -97,6 +98,7 @@ DEFAULTS = {
         "ntd_workbook": "",
         "max_load_workbook": "",
         "demographics": "",
+        "employment_csv": "",
         "census_csv": "",
         "census_shp": "",
         "title_vi_census": "",
@@ -260,6 +262,9 @@ INPUT_GROUPS = {
 # --- Coverage: prepared demographics OR raw Census ---
 # Set demographics to a joined shapefile, a single-layer GeoPackage or a folder
 # of five-year ACS B03002 and matching TIGER block groups (title_vi_acs_end_year).
+""",
+    "employment_csv": """# Optional workplace counts by Census GEOID. Include zero-job areas.
+# Finer rows are summed to the population geography before coverage analysis.
 """,
     "census_csv": """\
 # Raw: set census_csv and census_shp and edit county_fips.txt.
@@ -454,6 +459,7 @@ min_daily_trips =
 
 # Settings files written before a key existed fall back to its default.
 OPTIONAL_SETTINGS = {
+    "employment_csv",
     "route_stop_inventory",
     "bus_seats",
     "express_load_factor_limit",
@@ -505,7 +511,10 @@ def templates(folder: Path, sample: bool = False) -> None:
             notes.get(k, "")
             + (
                 f'{k} = ""\n'
-                if k.startswith(("clever_", "census_", "ntd_", "max_load_", "title_vi_census")) and not v
+                if k.startswith(
+                    ("clever_", "census_", "employment_csv", "ntd_", "max_load_", "title_vi_census")
+                )
+                and not v
                 else f"{k} = {v}\n"
             )
             for k, v in settings.items()
@@ -1405,10 +1414,17 @@ def verified_counties(path: Path, python: str, cfg: dict[str, str], inv: Invento
     return ", ".join(sorted(actual))
 
 
+def sqlite_read_uri(uri: str) -> str:
+    """Keep the UNC server in SQLite's path and leave the URI authority empty."""
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file:////" + uri[7:]
+    return uri + "?mode=ro"
+
+
 def geopackage_layer(path: Path) -> str:
     """Require an unambiguous polygon layer without loading GIS libraries."""
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(sqlite3.connect(sqlite_read_uri(path.resolve().as_uri()), uri=True)) as db:
             layers = db.execute(
                 "SELECT table_name, geometry_type_name FROM gpkg_geometry_columns"
             ).fetchall()
@@ -1683,6 +1699,12 @@ def inventory(cfg: dict[str, str], folder: Path, jobs: list[str]) -> Inventory:
     if "demographics" in needed:
         try:
             check_demographics(cfg, folder, inv)
+            if cfg.get("employment_csv"):
+                path = Path(cfg["employment_csv"])
+                if not path.is_file() or path.suffix.lower() != ".csv":
+                    raise ValueError(f"Expected a workplace counts CSV at {path}")
+                note = inv.notes.get("demographics", "")
+                inv.notes["demographics"] = f"{note} Employment counts at {path}.".strip()
         except ERRORS as exc:
             inv.blocked["demographics"] = str(exc)
         missing = set(split(cfg["coverage_service_ids"])) - feed.services
@@ -2283,8 +2305,9 @@ def command(
         return [python, str(script), json.dumps(options)]
     if name in {"coverage", "title_vi"}:
         worker = root / "planning_coverage.py"
-        if not worker.is_file():
-            raise ValueError(f"Missing {worker}")
+        for module in (worker, root / "planning_access.py", root / "planning_area.py"):
+            if not module.is_file():
+                raise ValueError(f"Missing {module}")
         settings: dict[str, Any] = dict(
             job=name, gtfs=cfg["gtfs"], period=inv.period, excluded=inv.excluded, output=str(dest)
         )
@@ -2338,6 +2361,7 @@ def command(
         settings.update(
             backend=gis,
             by_route=cfg.get("_route_profile") == "true",
+            employment_csv=cfg.get("employment_csv", ""),
             services=split(cfg["coverage_service_ids"]),
             radius=float(cfg["coverage_miles"]),
             cutoff=int(cfg.get("low_income_cutoff") or 0),
@@ -2403,6 +2427,45 @@ class Report:
     folder: str = ""
 
 
+def gis_message(log: Path) -> str:
+    """Read the latest complete worker message without loading a long console log."""
+    try:
+        with log.open("rb") as handle:
+            handle.seek(max(0, handle.seek(0, os.SEEK_END) - 8192))
+            lines = handle.read().decode("utf-8", errors="replace").split("\n")
+    except OSError:
+        return ""
+    for line in reversed(lines[:-1]):
+        if line.startswith(("INFO | ", "WARNING | ", "ERROR | ")):
+            return line.partition(" | ")[2].strip()[:240]
+    return ""
+
+
+@contextmanager
+def gis_progress(job: str, log: Path) -> Generator[None, None, None]:
+    """Surface the last GIS log message every minute with job-specific elapsed time."""
+    if job not in {"coverage", "title_vi"}:
+        yield
+        return
+    started = time.monotonic()
+    done = threading.Event()
+
+    def heartbeat() -> None:
+        while not done.wait(60):
+            message = gis_message(log) or f"See {job}/console.log"
+            logging.info(
+                "%s | %.0fs elapsed | Last log entry: %s", job, time.monotonic() - started, message
+            )
+
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join(timeout=1)
+
+
 def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> None:
     """Run with closed stdin, capture diagnostics and verify a fresh output exists."""
     start = time.monotonic()
@@ -2411,7 +2474,7 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
     try:
         dest.mkdir()
         log = dest / "console.log"
-        with log.open("wb") as handle:
+        with log.open("wb") as handle, gis_progress(report.job, log):
             result = subprocess.run(
                 cmd,
                 cwd=dest,
@@ -2491,6 +2554,20 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
             if result["unavailable"]:
                 report.detail += f" Unavailable: {result['unavailable']}."
             report.detail += " See coverage/coverage_summary.csv."
+            if result.get("jobs_geography"):
+                year = result.get("jobs_year") or "unspecified"
+                report.detail += f" Jobs geography {result['jobs_geography']}, vintage {year}."
+            if (dest / "route_coverage.csv").is_file():
+                report.detail += " See coverage/route_coverage.csv for route estimates and gaps."
+            audit = dest / "route_area_audit.csv"
+            if audit.exists():
+                with audit.open(encoding="utf-8-sig", newline="") as f:
+                    review = [r["route_id"] for r in csv.DictReader(f) if r["issue"]]
+                if review:
+                    report.detail += (
+                        f" REVIEW | {len(review)} routes withheld. "
+                        "See coverage/route_area_audit.csv."
+                    )
         if report.job == "otp":
             scorecard(dest, float(cfg["otp_target_pct"]))
         extra = {
@@ -2501,7 +2578,21 @@ def execute(report: Report, cmd: list[str], dest: Path, cfg: dict[str, str]) -> 
         if report.job in extra:
             source = dest.parent / (Path(SUMMARY_FILENAME).stem + "_runlog.txt")
             if source.exists() or REQUIRE_RUN_LOG:
-                (dest / (extra[report.job] + "_runlog.txt")).write_bytes(source.read_bytes())
+                stems = [extra[report.job]]
+                if report.job == "coverage":
+                    stems.extend(
+                        key
+                        for key in (
+                            "route_residents",
+                            "route_coverage",
+                            "coverage_stops",
+                            "network_area_audit",
+                            "route_area_audit",
+                        )
+                        if (dest / (key + ".csv")).is_file()
+                    )
+                for stem in stems:
+                    (dest / (stem + "_runlog.txt")).write_bytes(source.read_bytes())
         report.status = "SUCCESS"
     except ERRORS as exc:
         report.detail = f"{exc} | {report.detail}".rstrip(" |")

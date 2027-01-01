@@ -17,6 +17,8 @@ from typing import Any, Optional
 
 import pandas as pd
 
+import planning_access as access
+import planning_area as native_area
 import run_planning_tools as runner
 from scripts.stop_analysis.gtfs_route_diff import expand_service_active_dates
 
@@ -48,7 +50,9 @@ def active_services(feed: Path, period: list[str]) -> dict[str, set[date]]:
     return {sid: {d for d in dates if start <= d <= end} for sid, dates in active.items()}
 
 
-def passenger_calls(feed: Path, config: dict) -> tuple[set[str], set[str], set[str]]:
+def passenger_calls(
+    feed: Path, config: dict, routes: Optional[dict[str, set[str]]] = None
+) -> tuple[set[str], set[str], set[str]]:
     """Return active service IDs, passenger trip IDs and served stop IDs."""
     active = active_services(feed, config["period"])
     selected = set(config.get("services", []))
@@ -56,7 +60,7 @@ def passenger_calls(feed: Path, config: dict) -> tuple[set[str], set[str], set[s
         active = {sid: dates for sid, dates in active.items() if sid in selected}
     excluded = set(config["excluded"])
     trips = {
-        r["trip_id"]: r["service_id"]
+        r["trip_id"]: (r["service_id"], r["route_id"])
         for r in runner.rows(feed, "trips.txt", "route_id trip_id service_id")
         if r["route_id"] not in excluded and active.get(r["service_id"])
     }
@@ -71,12 +75,14 @@ def passenger_calls(feed: Path, config: dict) -> tuple[set[str], set[str], set[s
         if row.get("pickup_type") == row.get("drop_off_type") == "1":
             continue
         stops.add(row["stop_id"])
+        if routes is not None:
+            routes.setdefault(trips[trip][1], set()).add(row["stop_id"])
         passenger.add(trip)
     if missing:
         raise ValueError(f"{len(missing)} active trips lack stop times.")
     if not stops:
         raise ValueError("No passenger stops. Check the service selection and reporting dates.")
-    return {trips[t] for t in passenger}, passenger, stops
+    return {trips[t][0] for t in passenger}, passenger, stops
 
 
 def served_stops(feed: Path, calls: set[str]) -> pd.DataFrame:
@@ -95,7 +101,12 @@ def served_stops(feed: Path, calls: set[str]) -> pd.DataFrame:
     return stops
 
 
-def summarize(config: dict, stops: pd.DataFrame, totals: dict[str, int], share: float) -> None:
+def summarize(
+    config: dict,
+    stops: pd.DataFrame,
+    totals: dict[str, int],
+    share: float,
+) -> None:
     """Publish a single result. Distinguish missing data from measured zeroes."""
     if not 0 <= share <= 1.0001:
         raise ValueError("Check overlapping or invalid demographic polygons.")
@@ -107,8 +118,24 @@ def summarize(config: dict, stops: pd.DataFrame, totals: dict[str, int], share: 
         )
         if not share:
             totals = {}
+    jobs = (
+        access.employment(totals.get("jobs"), share, config.get("jobs_year", ""))
+        if "jobs" in totals
+        else access.employment()
+    )
+    if jobs["jobs_status"] == "Partial":
+        logging.warning("Jobs withheld. Check layer_coverage_pct in coverage_summary.csv.")
+        totals = {k: v for k, v in totals.items() if k != "jobs"}
     row = {
         "status": status,
+        "jobs_status": jobs["jobs_status"],
+        "jobs_year": jobs["jobs_year"],
+        "jobs_geography": config.get("jobs_geography", ""),
+        "jobs_source": Path(config["employment_csv"]).name
+        if config.get("employment_csv")
+        else "demographics"
+        if config.get("jobs_geography")
+        else "",
         "stop_count": len(stops),
         **{k: totals.get(k) for k in METRICS},
         "layer_coverage_pct": min(100.0, round(share * 100, 5)),
@@ -167,56 +194,9 @@ def prepare_income(layer: Any, config: dict) -> None:
     config["income"] = f"under {cutoff} USD"
 
 
-def route_residents(config: dict, points: Any, layer: Any) -> None:
-    """Allocate a separate dissolved passenger footprint per route using the planning layer."""
-    from collections import defaultdict
-
-    from scripts.service_coverage import gtfs_service_demographics_gpd as gis
-
-    if "total_pop" not in layer:
-        logging.warning("No total_pop for route profiles.")
-        return
-    feed = Path(config["gtfs"])
-    trips = {
-        r["trip_id"]: r["route_id"]
-        for r in runner.rows(feed, "trips.txt", "route_id trip_id service_id")
-        if r["service_id"] in config["active_services"] and r["route_id"] not in config["excluded"]
-    }
-    stops: dict[str, set[str]] = defaultdict(set)
-    for row in runner.rows(feed, "stop_times.txt", "trip_id stop_id"):
-        if (
-            row["trip_id"] in trips
-            and not row.get("pickup_type") == row.get("drop_off_type") == "1"
-        ):
-            stops[trips[row["trip_id"]]].add(row["stop_id"])
-    results = []
-    for index, (route, ids) in enumerate(sorted(stops.items()), 1):
-        subset = points.loc[points.stop_id.isin(ids)]
-        result = gis.analyze_network(
-            subset,
-            layer,
-            ["total_pop"],
-            method="stop_buffer",
-            allow_partial=True,
-            buffer_distance_mi=config["radius"],
-            large_buffer_distance_mi=config["radius"],
-            stop_ids_large_buffer=[],
-        )
-        if result is None:
-            raise ValueError(f"Cannot build service area for {route}")
-        share = result.clipped.geometry.area.sum() / result.service_area.geometry.area.sum()
-        pop = result.totals.get("synthetic_total_pop")
-        count = round(pop) if share and pop is not None and not result.field_errors else None
-        status = "Unavailable" if count is None else "Partial" if share < 0.9999 else "Covered"
-        results.append(
-            dict(route_id=route, residents=count, layer_pct=round(100 * share, 4), status=status)
-        )
-        if index % 20 == 0:
-            logging.info("Allocated residents for %d of %d routes.", index, len(stops))
-    pd.DataFrame(results).to_csv(Path(config["output"]) / "route_residents.csv", index=False)
-
-
-def geopandas_coverage(config: dict, stops: pd.DataFrame, argv: list[str]) -> None:
+def geopandas_coverage(
+    config: dict, stops: pd.DataFrame, argv: list[str], routes: dict[str, set[str]]
+) -> None:
     """Reuse the network allocator and retain the detailed spreadsheet and GIS export."""
     import geopandas as gpd
 
@@ -226,6 +206,8 @@ def geopandas_coverage(config: dict, stops: pd.DataFrame, argv: list[str]) -> No
     dest = Path(config["output"])
     crs = gis.validate_projected_crs(args.crs_epsg)
     layer = gis.apply_fips_filter(gpd.read_file(args.demographics_shp), args.fips).to_crs(crs)
+    layer = access.canonical_fields(layer)
+    access.join_jobs(layer, config)
     prepare_income(layer, config)
     layer = gis.prepare_source_areas(layer)
     columns = gis.available_synthetic_fields(layer, gis.SYNTHETIC_FIELDS)
@@ -261,12 +243,14 @@ def geopandas_coverage(config: dict, stops: pd.DataFrame, argv: list[str]) -> No
         values.pop("households", None)
         logging.warning("Housing units may include vacancies. Supply occupied households.")
         totals.pop("synthetic_total_hh", None)
+    share = area / result.service_area.geometry.area.sum()
+    if share < access.FULL:
+        totals.pop("synthetic_tot_empl", None)
     if area:
         clipped.to_file(dest / "all_routes_service_buffer_data.shp", index=False)
         gis.export_summary_to_excel(totals, str(dest / "all_routes_service_buffer_data.xlsx"))
-    summarize(config, stops, values, area / result.service_area.geometry.area.sum())
-    if config.get("by_route"):
-        route_residents(config, points, layer)
+    access.gpd_routes(config, gis, points, layer, routes)
+    summarize(config, stops, values, share)
     if args.express_routes and args.express_origin_advisory:
         try:
             feed = Path(config["gtfs"])
@@ -287,11 +271,11 @@ def geopandas_coverage(config: dict, stops: pd.DataFrame, argv: list[str]) -> No
                     and r["stop_id"] in stop_ids
                     and not r.get("pickup_type") == r.get("drop_off_type") == "1"
                 )
-                routes = pd.DataFrame(runner.rows(feed, "routes.txt", "route_id"))
+                route_table = pd.DataFrame(runner.rows(feed, "routes.txt", "route_id"))
                 gis.suggest_express_origin_stops(
                     trips,
                     calls,
-                    routes,
+                    route_table,
                     stops,
                     layer,
                     express_route_ids=set(args.express_routes),
@@ -315,75 +299,59 @@ def geopandas_coverage(config: dict, stops: pd.DataFrame, argv: list[str]) -> No
         raise RuntimeError("Could not write coverage log.")
 
 
-def arcpy_coverage(config: dict, stops: pd.DataFrame, options: dict) -> None:
+def arcpy_coverage(
+    config: dict, stops: pd.DataFrame, options: dict, routes: dict[str, set[str]]
+) -> None:
     """Allocate the same passenger stops using the ArcGIS working layer."""
     from scripts.service_coverage import gtfs_service_demographics_arcpy as gis
+    from scripts.service_coverage.title_vi_minority_classifier_arcpy import polygon_layer
 
     arc = gis.arcpy
-    source = options["DEMOGRAPHICS_FC"]
-    if source.lower().endswith(".gpkg"):
-        with arc.EnvManager(workspace=source):
-            layers = arc.ListFeatureClasses()
-        if not layers or len(layers) != 1:
-            raise ValueError("Expected one demographics feature class in " + source)
-        source = options["DEMOGRAPHICS_FC"] = str(Path(source) / layers[0])
+    source = polygon_layer(arc, options["DEMOGRAPHICS_FC"])
     for key, value in options.items():
         setattr(gis, key, value)
-    available = gis.resolved_clipped_fields(source)
-    if not available:
-        raise ValueError("No ArcPy coverage fields found. Check POP_TOT and MINOR_CNT.")
-    fields = {key: pair[1] for key, pair in METRICS.items() if pair[1] in available}
-    cutoff = config["cutoff"]
-    if cutoff and "low_income_households" in fields:
-        column = gis._resolve_field(source, "cutoff_usd")
-        verified = False
-        if column:
-            with arc.da.SearchCursor(source, [column]) as cursor:
-                verified = all(value == cutoff for (value,) in cursor)
-        if verified:
-            config["income"] = f"under {cutoff} USD"
-        else:
-            fields.pop("low_income_households")
-            logging.warning("Cannot verify HH_LOWINC. Supply matching cutoff_usd metadata.")
     gis.SERVICE_IDS_TO_INCLUDE = config["active_services"]
-    with gis._coverage_workspace() as workspace:
-        working = gis.prepare_working_demographics(source)
-
+    logging.info("ArcPy | Checking projection before the full dissolve. Buffer audits enabled.")
+    with gis._coverage_workspace() as workspace, arc.EnvManager(maintainCurveSegments=True):
+        target, working = native_area.prepare(gis, source)
         try:
+            access.prepare_arc_fields(arc, working, config)
+            gis.DEMOGRAPHICS_FC = working
+            available = gis.resolved_clipped_fields(working)
+            if not available:
+                raise ValueError("No ArcPy coverage fields found. Check POP_TOT and MINOR_CNT.")
+            fields = {key: pair[1] for key, pair in METRICS.items() if pair[1] in available}
+            cutoff = config["cutoff"]
+            if cutoff and "low_income_households" in fields:
+                column = gis._resolve_field(source, "cutoff_usd")
+                verified = False
+                if column:
+                    with arc.da.SearchCursor(source, [column]) as cursor:
+                        verified = all(value == cutoff for (value,) in cursor)
+                if verified:
+                    config["income"] = f"under {cutoff} USD"
+                else:
+                    fields.pop("low_income_households")
+                    logging.warning("Cannot verify HH_LOWINC. Supply matching cutoff_usd metadata.")
             layer = gis._points_layer_from_stops_df(stops)
-            dissolved = str(Path(workspace) / "network_area")
-            clipped = str(Path(workspace) / "network_clip")
-            totals, _ = gis._process_service_area_from_stops_layer(
-                layer,
-                gis.RUN_TAG,
-                export_final=False,
-                final_export_target=gis.FINAL_EXPORT_TARGET,
-                demographics_fc=working,
-                buffered_path=str(Path(workspace) / "network_buffer"),
-                dissolved_path=dissolved,
-                clipped_path=clipped,
+            totals, clipped, share = native_area.native_network(
+                gis, layer, working, Path(workspace), Path(config["output"]), target
             )
-            footprint = gis._geom_area_m2(dissolved)
-            area = gis._geom_area_m2(clipped)
-            if not footprint or area is None:
-                raise ValueError("Cannot measure ArcGIS layer coverage.")
-            if area:
-                union = str(Path(workspace) / "network_union")
-                arc.management.Dissolve(clipped, union)
-                unique = gis._geom_area_m2(union)
-                if not unique or area > unique * 1.0001:
-                    raise ValueError("Check overlapping demographic polygons.")
+            if share:
                 if "loinc_hh" in available and "low_income_households" not in fields:
                     arc.management.DeleteField(clipped, ["loinc_hh"])
                 gis.export_final_copy(clipped, gis.FINAL_EXPORT_TARGET, gis.RUN_TAG)
-            summarize(
-                config, stops, {k: totals[col] for k, col in fields.items()}, area / footprint
-            )
+            values = {k: totals[col] for k, col in fields.items()}
+            summarize(config, stops, values, share)
+            logging.info("Network written to coverage_summary.csv.")
+            with arc.EnvManager(outputCoordinateSystem=target):
+                native_area.arc_routes(config, gis, Path(workspace), working, routes, fields)
+            if not gis.write_run_record(None, []) and gis.REQUIRE_RUN_LOG:
+                raise RuntimeError("Could not write ArcPy coverage log.")
         finally:
+            gis.DEMOGRAPHICS_FC = source
             gis._PREPARED_WORKING_FCS.discard(working)
             gis._delete_temporary(working)
-    if not gis.write_run_record(None, []) and gis.REQUIRE_RUN_LOG:
-        raise RuntimeError("Could not write ArcPy coverage log.")
 
 
 def monitoring(feed: Path, config: dict) -> None:
@@ -446,13 +414,14 @@ def main() -> int:
     if config["job"] == "title_vi":
         monitoring(feed, config)
         return 0
-    active, _, calls = passenger_calls(feed, config)
+    routes: dict[str, set[str]] = {}
+    active, _, calls = passenger_calls(feed, config, routes if config.get("by_route") else None)
     config["active_services"] = sorted(active)
     stops = served_stops(feed, calls)
     if config["backend"] == "gpd":
-        geopandas_coverage(config, stops, sys.argv[2:])
+        geopandas_coverage(config, stops, sys.argv[2:], routes)
     else:
-        arcpy_coverage(config, stops, json.loads(sys.argv[2]))
+        arcpy_coverage(config, stops, json.loads(sys.argv[2]), routes)
     return 0
 
 

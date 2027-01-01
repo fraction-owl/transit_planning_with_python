@@ -1020,6 +1020,7 @@ and openpyxl. For a focused run, choose one command.
 
 ```shell
 python run_planning_tools.py --only route_profile
+python run_planning_tools.py --only coverage,ntd,route_profile
 python run_planning_tools.py --only coverage,title_vi,route_profile
 python run_planning_tools.py --only coverage,title_vi,tides_qaqc,otp,ridership,route_profile
 ```
@@ -1064,14 +1065,27 @@ routes. A numeric zero is a reported value.
   weekday performance columns use their own samples. Missing records do not
   prove that trips were cancelled. Review the QA columns in Routes before
   using an observed result. Unchecked means there was no matching QA report.
-- **Sources** identifies the reporting window, selected dates, calculation
-  rules and available inputs. For route residents use `gis_backend = gpd`
-  with `coverage`. The job dissolves stop buffers within each route and writes
-  `coverage/route_residents.csv`. Routes overlap, so use the single network
-  estimate for system totals. ArcPy coverage provides network totals only.
-  The independent `title_vi` job supplies the minority-route flag for
-  monitoring. A blank means no classification.
+- **Network** shows the single dissolved passenger footprint when coverage
+  succeeds. A stop shared by several routes contributes to each route but only
+  once to the network. Never sum the route estimates. GeoPandas and ArcPy use
+  the same active passenger calls and the same population geography for jobs.
+  Review individual mapped shares and missing measures in
+  `coverage/route_coverage.csv`. The original four columns are still available
+  in `coverage/route_residents.csv`.
+- **NTD by day** preserves the validated service-period results from the
+  optional `ntd` job, including flags and source rows. Routes uses only
+  unambiguous passenger weekday matches. The NTD columns give daily boardings,
+  passengers per revenue hour, passengers per actual trip and passengers per
+  revenue mile. TIDES weekday boardings remain separate. Each metric retains
+  its own missing values and denominator checks.
+- **Sources** lists the reporting window, selected dates, calculation rules
+  and inputs. The independent `title_vi` job supplies the minority-route flag.
+  A blank means no classification.
 
+Excel shows one decimal for hours, minutes, average boardings, PPH, PPT,
+OTP and record coverage. PPM and the stop radius retain two. Trips and
+estimated people and jobs use whole numbers. These formats leave stored
+values, CSV precision and QA thresholds unchanged.
 
 ## Monthly network coverage and Title VI monitoring
 
@@ -1110,6 +1124,97 @@ that boundary when available. For a prepared count, provide matching
 `cutoff_usd` metadata on every polygon. ArcPy requires that metadata for an
 explicit cutoff. Without a cutoff the summary uses the source definition.
 Review `income_definition`, `unavailable` and the job log before comparing runs.
+
+### Jobs served on the population geography
+
+If a prepared population layer already contains `tot_empl`, `EMP_TOT` or
+`C000`, leave `employment_csv` blank. This also applies to raw Census joins
+that include employment. Without either source, jobs stay blank. Existing
+settings folders can omit this key.
+
+For a separate workplace table add the following paths in `input_paths.txt`.
+Use paths relative to the settings directory or absolute paths.
+
+```ini
+demographics = ../data/population.gpkg
+employment_csv = ../data/workplace_counts.csv
+```
+
+Provide full polygons with unique Census GEOIDs, stored as text with leading
+zeros. Supply a complete CSV with one nonnegative whole count per area.
+For LODES workplace area characteristics use a single year, all jobs (JT00),
+all workers (S000) and the C000 count. Join the workplace rows to the full
+list of corresponding Census blocks first. Fill verified zero-job blocks
+only after checking the file coverage and vintage for each state. A sample
+of the prepared table follows.
+
+```csv
+GEOID20,C000,jobs_year
+010010001001001,23,2024
+010010001001002,0,2024
+010010001002001,14,2024
+```
+
+The runner accepts `GEOID20`, `GEOID`, `GEOID10`, `w_geocode`, `GEO_ID` or
+a full-length `FIPS`. The optional `jobs_year` must identify one year.
+The population IDs determine the geography independently of Title VI settings.
+
+| Population layer | GEOID length | Workplace allocation |
+| --- | --- | --- |
+| Census blocks | 15 | Match each block directly |
+| Block groups | 12 | Sum by the first 12 digits |
+| Tracts | 11 | Sum by the first 11 digits |
+
+Counts at the same level are accepted directly. Duplicate IDs, mixed levels,
+a coarser employment source, missing population keys or two jobs sources stop
+coverage with a diagnostic in `coverage/console.log`. Extra areas outside the
+population layer are ignored and counted in the log. Matching the parent
+GEOIDs alone cannot establish that every child block was supplied.
+
+For each route and the network, multiply people and jobs by the same share
+of each full polygon inside the dissolved buffers. Round once after summing.
+A partial footprint leaves the jobs estimate blank and flags the mapped
+population. Jobs served measures workplace proximity. Uniform allocation can
+overstate or understate nearby jobs in areas with concentrated employment.
+Record the source year and geography when comparing schedules. The runner
+does not download data or modify input layers.
+
+### Review ArcGIS coverage and repeat a run
+
+Set `projected_epsg` in the agency settings to a projected coordinate system
+appropriate for the service area. ArcPy projects a private copy of the Census
+polygons before calculating the original areas. A source with a defined
+projection can have a zero factory code. The worker checks the projection
+and linear units of the saved outputs and tests one stop before the network
+dissolve. A first stop outside the supplied Census area is allowed.
+
+For long coverage and monitoring jobs the runner shows elapsed time for
+the current job and the latest log message every minute. Several messages
+can repeat during a single ArcGIS operation. See `coverage/console.log` or
+`title_vi/console.log` for the complete sequence.
+
+- `coverage/network_area_audit.csv` compares the saved network footprint
+  with the sum of clipped areas and the area of their union. An inconsistent
+  network stops coverage. The worker writes a valid network summary before
+  calculating route estimates.
+- `coverage/route_area_audit.csv` repeats the check within each route when
+  `route_profile` is selected. A discrepancy above the 0.01% tolerance
+  between the sum and union, or excess area above the footprint tolerance,
+  puts that route in **Review**. Check its `issue` column. Its counts stay
+  blank while other routes can still have results. Different routes can
+  legitimately serve the same people and jobs.
+- Both checks use planar square metres from the stored geometries.
+  The geodesic columns and `old_method_would_fail` are diagnostic only.
+  A flag in that column alone does not withhold an estimate.
+
+ArcPy stores the checked network polygon in `coverage/footprint.gdb` with
+`coverage/verified_footprint.json`. A later run under the same output root
+can reuse the dissolve after verifying stop IDs and buffer geometry, radius,
+projection, ArcGIS version, worker code and saved polygon geometry.
+`coverage/footprint_source.txt` identifies the earlier run on reuse.
+The runner recalculates the demographic overlay, route coverage and any
+requested monitoring results. Choose a new output root for a fresh dissolve.
+Keep all local run folders private.
 
 ### Optional monitoring
 
@@ -1259,7 +1364,7 @@ Add `spacing` to `include` for regular spatial QA. Use `all` to assess every reg
 | spatial | spacing | Pattern-based spacing using GTFS shapes and the configured projected CRS |
 | coverage | coverage | Network coverage using quarter-mile stop buffers and prepared or raw Census inputs |
 | title_vi | title_vi | Optional monitoring classifications by route and stop |
-| route_profile | route_profile | [One route profile workbook](#monthly-route-profile) and six CSV tables |
+| route_profile | route_profile | [One route profile workbook](#monthly-route-profile) and matching CSVs |
 | changes | route_diff, stop_diff | Two GTFS feeds. The default assumes a complete proposed network |
 | facilities | stop_survey, stop_flags | Amenity status of every served stop, and stops whose daily average boardings meet a standard but lack the amenity |
 

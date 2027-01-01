@@ -124,6 +124,79 @@ def number(row: dict[Any, Any], key: str) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def monthly_tables(run: Path, statuses: dict[str, str], notes: dict[str, str]) -> tuple[dict, dict]:
+    """Include only the current run's network result and validated NTD day rows."""
+    tables: dict[str, list[Record]] = {}
+    weekday: dict[str, Record] = {}
+    if statuses.get("coverage") == "SUCCESS":
+        source = run / "coverage" / "coverage_summary.csv"
+        try:
+            with source.open(encoding="utf-8-sig", newline="") as f:
+                (row,) = csv.DictReader(f)
+            tables["Network"] = [
+                {
+                    "Start": row["period_start"],
+                    "End": row["period_end"],
+                    "Passenger stops": number(row, "stop_count"),
+                    "Radius mi": number(row, "buffer_miles"),
+                    "Residents served": number(row, "residents"),
+                    "Population coverage": row["status"].replace("_", " ").capitalize(),
+                    "Jobs served": number(row, "jobs"),
+                    "Jobs coverage": row.get("jobs_status"),
+                    "Jobs geography": row.get("jobs_geography"),
+                    "Jobs year": row.get("jobs_year"),
+                    "Jobs source": row.get("jobs_source"),
+                    "Minority residents": number(row, "minority_residents"),
+                    "Households": number(row, "households"),
+                    "Low-income households": number(row, "low_income_households"),
+                    "Income definition": row.get("income_definition"),
+                    "Service IDs": row.get("service_ids"),
+                }
+            ]
+        except (OSError, KeyError, ValueError, csv.Error) as exc:
+            logging.warning("Omitting %s. %s", source, exc)
+            notes["Network"] = "Check coverage/coverage_summary.csv."
+    if statuses.get("ntd") != "SUCCESS":
+        notes["NTD"] = statuses.get("ntd", "Not selected")
+        return tables, weekday
+    source = run / "ntd" / "ntd_by_day.csv"
+    try:
+        detail = []
+        numeric = {
+            "Days",
+            "Boardings",
+            "Revenue h",
+            "Actual trips",
+            "Scheduled trips",
+            "Revenue mi",
+            "Daily boardings",
+            "PPH",
+            "PPT actual",
+            "PPT scheduled",
+            "PPM",
+        }
+        with source.open(encoding="utf-8-sig", newline="") as f:
+            for item in csv.DictReader(f):
+                typed = {k: number(item, k) if k in numeric else v for k, v in item.items()}
+                detail.append(typed)
+                if item["Match"] == "Passenger" and item["Day"] == "Weekday":
+                    key = item["Route ID"]
+                    if not key or key in weekday:
+                        raise ValueError(f"Missing or duplicate weekday route ID {key!r}")
+                    weekday[key] = typed
+        if detail:
+            tables["NTD by day"] = detail
+        notes["NTD"] = (
+            "Matched passenger weekdays from ntd/ntd_by_day.csv. PPT uses actual "
+            "trips. Review other days, unmatched rows and flags on NTD by day."
+        )
+    except (OSError, KeyError, ValueError, csv.Error) as exc:
+        logging.warning("Omitting %s. %s", source, exc)
+        notes["NTD"] = "Check ntd/ntd_by_day.csv."
+        return tables, {}
+    return tables, weekday
+
+
 def annual(
     schedule: hours.Schedule, cfg: Record, bounds: tuple[dt.date, dt.date], notes: dict[str, str]
 ) -> dict[str, Record]:
@@ -419,12 +492,17 @@ def build(cfg: Record) -> dict[str, list[Record]]:
         "REVIEW indicates limited or suspect data."
     )
     vi = optional(run, statuses, "title_vi/minority_routes.csv", notes, "Title VI", False)
-    pop = optional(
-        run, statuses, "coverage/route_residents.csv", notes, "Service population", False
+    extra, ntd = monthly_tables(run, statuses, notes)
+    pop = optional(run, statuses, "coverage/route_coverage.csv", notes, "Route coverage", False)
+    notes["Jobs served"] = (
+        "Area-weighted workplace jobs within stop buffers. "
+        "See Network for year and source. Partial job counts are withheld. "
+        "Check coverage/route_coverage.csv for mapped shares."
     )
+    notes["Weekday boardings"] = "TIDES observations only. NTD averages are shown separately."
     notes["Population basis"] = (
         f"{cfg['radius']} mi from stops. Service IDs {cfg['services'] or 'active in period'}. "
-        "Routes overlap. Do not sum route populations."
+        "Routes overlap. Use Network for unduplicated totals."
     )
     notes["Minority route"] = (
         "Y or N from the monitoring classification. Blank if excluded or unclassified."
@@ -432,6 +510,11 @@ def build(cfg: Record) -> dict[str, list[Record]]:
     notes["Internal routes"] = (
         "Excluded GTFS hours cover listed trips only. Operation is unverified."
     )
+    if pop and (run / "coverage/route_area_audit.csv").is_file():
+        notes["ArcGIS area check"] = (
+            "Saved planar areas. Review means the route counts were withheld. "
+            "See coverage/route_area_audit.csv for the affected route IDs."
+        )
     if pop:
         notes["Planning geography"] = cfg.get("planning_source", "Prepared Census layer")
     if vi:
@@ -469,6 +552,7 @@ def build(cfg: Record) -> dict[str, list[Record]]:
         score, obs, board, census, title = (
             {} if excluded else src.get(key, {}) for src in (otp, runtime, riders, pop, vi)
         )
+        productivity = {} if excluded else ntd.get(key, {})
         qa = {} if excluded else readiness.get(key, {})
         coverage_pct = number(qa, "coverage_pct")
         fallback = None if excluded or not (score or obs or board or qa) else "Unchecked"
@@ -503,6 +587,7 @@ def build(cfg: Record) -> dict[str, list[Record]]:
             "Scheduled median min": w.get("Scheduled median min"),
             "Residents served": number(census, "residents"),
             "Population coverage": census.get("status"),
+            "Jobs served": number(census, "jobs"),
             "Minority route": classification,
             "Record coverage": checks["Record coverage"],
             "Weekday boardings": number(board, "avg_daily_boardings"),
@@ -526,6 +611,10 @@ def build(cfg: Record) -> dict[str, list[Record]]:
             "Boarding days": number(board, "days_observed"),
             "OTP visits": count,
             "Runtime trips": number(obs, "n_obs"),
+            "NTD avg weekday boardings": number(productivity, "Daily boardings"),
+            "NTD weekday PPH": number(productivity, "PPH"),
+            "NTD weekday PPT actual": number(productivity, "PPT actual"),
+            "NTD weekday PPM": number(productivity, "PPM"),
         }
         roster.append(record)
         for label, by_route in typical_days.items():
@@ -557,6 +646,7 @@ def build(cfg: Record) -> dict[str, list[Record]]:
         "By period": [{"Route": lookup[r["Route ID"]], **r} for r in breakdown],
         "Annual hours": annual_rows,
         "Data quality": quality,
+        **extra,
         "Sources": [{"Measure": k, "Source or definition": v} for k, v in notes.items()],
     }
 
@@ -607,12 +697,15 @@ def display_format(col: str) -> str:
     """Keep identifiers textual and time values sortable across midnight."""
     if col in ("First departure", "Last departure"):
         return "[h]:mm"
-    if col == "Record coverage":
-        return "0.00%"
-    if col == "OTP":
+    if col in ("Record coverage", "OTP"):
         return "0.0%"
-    if col.endswith((" h", " min")) or col == "Weekday boardings":
+    if col.endswith("PPM") or col == "Radius mi":
         return "#,##0.00"
+    if (
+        col.endswith((" h", " min", " mi", "PPH", "PPT actual", "PPT scheduled", "boardings"))
+        or col == "Days"
+    ):
+        return "#,##0.0"
     return "#,##0"
 
 
