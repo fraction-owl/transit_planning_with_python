@@ -38,9 +38,14 @@ max_load_workbook = ""
 # Set demographics to a joined shapefile, a single-layer GeoPackage or a folder
 # of five-year ACS B03002 and matching TIGER block groups (title_vi_acs_end_year).
 demographics = 
+# Optional workplace counts by Census GEOID. Include zero-job areas.
+# Finer rows are summed to the population geography before coverage analysis.
+employment_csv = ""
 # Raw: set census_csv and census_shp and edit county_fips.txt.
 census_csv = ""
 census_shp = ""
+# Optional monitoring source. Also set title_vi_service_area.
+title_vi_census = ""
 
 # --- Facilities ---
 # stop_amenities is optional (blank reads stop_amenities.txt from the GTFS feed, if any).

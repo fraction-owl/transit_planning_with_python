@@ -1430,11 +1430,13 @@ def stop_buffer_miles(
     return route_miles, stop_miles
 
 
-def classify_areas(blocks: gpd.GeoDataFrame, service_area_share: float) -> pd.DataFrame:
+def classify_areas(
+    blocks: gpd.GeoDataFrame, service_area_share: float, *, inclusive: bool = False
+) -> pd.DataFrame:
     """Sum the blocks into areas and classify each against the service-area share.
 
     An area is predominantly minority when its minority share *exceeds*
-    *service_area_share*; an area with no residents is not.
+    *service_area_share*, or equals an explicit inclusive cutoff. Empty areas never qualify.
 
     Returns:
         One row per ``area_id`` with ``pop``, ``minority``, ``share_minority``,
@@ -1443,7 +1445,9 @@ def classify_areas(blocks: gpd.GeoDataFrame, service_area_share: float) -> pd.Da
     areas = blocks.groupby("area_id", sort=True)[["pop", "minority"]].sum()
     populated = areas["pop"] > 0
     share = areas["minority"].div(areas["pop"].where(populated))
-    is_minority = populated & (share > service_area_share)
+    is_minority = populated & (
+        (share >= service_area_share) if inclusive else (share > service_area_share)
+    )
     areas["share_minority"] = share
     areas["classification"] = np.select(
         [~populated, is_minority], [CLASS_NO_RESIDENTS, CLASS_MINORITY], CLASS_NON_MINORITY
@@ -1794,6 +1798,30 @@ def _round(table: pd.DataFrame, digits: Mapping[str, int]) -> pd.DataFrame:
 # =============================================================================
 
 
+def apply_stop_votes(
+    routes: pd.DataFrame,
+    calls: pd.DataFrame,
+    stops: pd.DataFrame,
+    stop_routes: Sequence[str],
+) -> None:
+    """Apply the optional distinct-stop rule before writing tables and GIS layers."""
+    flags = stops.set_index("stop_id")["is_minority_area_stop"]
+    for index in routes.index[routes["route_id"].isin(stop_routes)]:
+        route = routes.loc[index, "route_id"]
+        ids = calls.loc[calls["route_id"] == route, "stop_id"].unique()
+        votes = flags.reindex(ids)
+        count = int(votes.sum())
+        complete = len(votes) > 0 and votes.notna().all()
+        qualifies = 2 * count >= len(votes)
+        label = CLASS_MINORITY if qualifies else CLASS_NON_MINORITY
+        routes.loc[index, "classification"] = label if complete else CLASS_UNCLASSIFIED
+        routes.loc[index, "is_minority_route"] = qualifies if complete else pd.NA
+        routes.loc[index, "route_method"] = "stop_count"
+        routes.loc[index, "route_minority_mile_share"] = np.nan
+        note = f"{count}/{len(votes)} minority stops, {votes.isna().sum()} unknown. Ties qualify."
+        routes.loc[index, "note"] = f"{routes.loc[index, 'note']} {note}".strip()
+
+
 def run(
     gtfs_path: Path | None = None,
     census_blocks_path: Path | None = None,
@@ -1817,6 +1845,8 @@ def run(
     projected_crs: Optional[str] = None,
     acs_end_year: int | None = None,
     acs_data: AcsBlockGroups | None = None,
+    area_threshold: float | None = None,
+    stop_routes: Sequence[str] = (),
 ) -> dict[str, pd.DataFrame]:
     """Classify the feed's routes and stops and write the outputs.
 
@@ -2006,7 +2036,12 @@ def run(
     )
 
     # ---- Areas -------------------------------------------------------------------
-    areas = classify_areas(blocks, sa_share)
+    if area_threshold is not None and not 0 < area_threshold <= 1:
+        raise ConfigurationError("area_threshold must be in (0, 1].")
+    cutoff = sa_share if area_threshold is None else area_threshold
+    if area_threshold is not None:
+        basis["area_threshold_inclusive"] = cutoff
+    areas = classify_areas(blocks, cutoff, inclusive=area_threshold is not None)
     blocks["category"] = blocks["area_id"].map(areas.set_index("area_id")["category"])
     areas["pop_in_service_area"] = (
         pd.Series(blocks["pop"].to_numpy() * block_share_in_sa)
@@ -2017,11 +2052,12 @@ def run(
     )
     n_min_areas = int((areas["classification"] == CLASS_MINORITY).sum())
     logging.info(
-        "%d of %d %s area(s) are predominantly minority (minority share above %.2f%%).",
+        "%d of %d %s area(s) are predominantly minority (minority share %s %.2f%%).",
         n_min_areas,
         len(areas),
         geography_level.replace("_", " "),
-        100 * sa_share,
+        "above" if area_threshold is None else "at least",
+        100 * cutoff,
     )
 
     # ---- Routes ------------------------------------------------------------------
@@ -2051,7 +2087,8 @@ def run(
     if route_method == "revenue_miles":
         route_table["classification"] = np.select(
             [
-                route_table["share_minority_miles"].isna(),
+                route_table["share_minority_miles"].isna()
+                | (route_table["share_miles_outside_census"] >= 1 - 1e-9),
                 route_table["share_minority_miles"] >= mile_share - 1e-9,
             ],
             [CLASS_UNCLASSIFIED, CLASS_MINORITY],
@@ -2132,6 +2169,8 @@ def run(
     stop_table["stop_method"] = stop_method
     stop_table["boundary_tolerance_ft"] = tolerance_ft
     stop_table = stop_table.assign(**basis)
+    if stop_routes:
+        apply_stop_votes(route_table, route_stops, stop_table, stop_routes)
 
     # ---- Write -------------------------------------------------------------------
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -2236,6 +2275,8 @@ def run(
         + f"; {sa_pop:,.0f} residents, {sa_minority:,.0f} minority ({100 * sa_share:.2f}%)",
         f"Geography level:        {geography_level}; {n_min_areas} of {len(areas)} areas "
         "predominantly minority",
+        f"Area rule:              {'>' if area_threshold is None else '>='} {cutoff:.8g}",
+        f"Stop count route IDs:   {', '.join(stop_routes) or 'none'}",
         f"Boundary tolerance:     {tolerance_ft:g} ft",
         f"Route method:           {route_method}"
         + (

@@ -16,12 +16,10 @@ Workflow:
      dissolved area covering every buffer.
   4) Clip the working copy (SR alignment, PairwiseClip with fallbacks); clipped
      pieces keep their whole polygon's `area_ac_og`.
-  5) Add areas (`area_ac_cl`, `area_perc`) and synthetic counts: area-weighted
-     block counts (`HH_LOWINC`, `MINOR_CNT`, ...) that uscensus_tiger_join_arcpy
-     split from tract totals by block population/households (marked by its
-     `CNT_ALLOC` field). A layer without that marker predates the split — its
-     `*_CNT` fields repeat whole-tract totals — so it falls back, with a warning,
-     to `PCT_* × *_TOT` (tract rate × block total).
+  5) Add areas (`area_ac_cl`, `area_perc`) and area-weighted counts. Prefer
+     counts on layers marked `CNT_ALLOC` by uscensus_tiger_join_arcpy. On
+     unmarked layers prefer a rate times its total when both are available,
+     otherwise use the supplied counts.
   6) Summarize totals and export.
 
 The run stops (exit code 1) rather than produce a silent zero or an inflated total
@@ -70,11 +68,12 @@ import shutil
 import tempfile
 import time
 import zipfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
@@ -197,7 +196,7 @@ class _Pref(NamedTuple):
 
 # What we want to produce in the clipped layer → how to source it: the block count
 # when the layer's counts were split to blocks (COUNT_ALLOCATION_FIELD present),
-# otherwise percent * total.
+# otherwise prefer percent * total when available.
 _PREFS: dict[str, _Pref] = {
     # Households
     "loinc_hh": _Pref(count="HH_LOWINC", pct="PCT_LOWINC", total="HH_TOT"),
@@ -218,7 +217,7 @@ _PREFS: dict[str, _Pref] = {
 # Marker field written by uscensus_tiger_join_arcpy (value 1) when its *_CNT fields
 # hold counts split from tract totals to blocks, rather than whole-tract figures.
 COUNT_ALLOCATION_FIELD: str = "CNT_ALLOC"
-_LEGACY_LAYERS_WARNED: set[str] = set()  # warn once per layer, not once per route
+_UNMARKED_LAYERS_LOGGED: set[str] = set()  # log once per layer across routes
 
 
 @dataclass(frozen=True)
@@ -833,24 +832,15 @@ def detect_demog_schema(demographics_fc: str) -> DemogSchema:
       1) Use the direct count field if present (e.g., MINOR_CNT).
       2) Otherwise derive from percent + total (e.g., PCT_MINOR × POP_TOT).
 
-    Older layers lack the marker; their ``*_CNT`` fields repeat each tract's whole
-    total on every block, so the order flips (derive first, count as a last resort)
-    and a warning asks for the join to be re-run. Metrics with neither are skipped.
+    Older block joins may repeat tract counts. Without the marker, prefer a
+    rate and total where possible. Independent sources can supply direct counts
+    without a marker or rates. Metrics with neither source are skipped.
     """
     strategies: dict[str, tuple[str, str | tuple[str, str]]] = {}
     outputs: list[str] = []
     resolved_inputs: Dict[str, str] = {}
     counts_allocated = _resolve_field(demographics_fc, COUNT_ALLOCATION_FIELD) is not None
-    if not counts_allocated and demographics_fc not in _LEGACY_LAYERS_WARNED:
-        _LEGACY_LAYERS_WARNED.add(demographics_fc)
-        logging.warning(
-            "Demographics layer '%s' has no %s field: it predates the block count split in "
-            "uscensus_tiger_join_arcpy, so its *_CNT fields are whole-tract totals. Using "
-            "PCT_* x block totals instead (tract rate x 2020 block population/households). "
-            "Re-run uscensus_tiger_join_arcpy to use block-allocated counts.",
-            demographics_fc,
-            COUNT_ALLOCATION_FIELD,
-        )
+    rate_choices = []
 
     # Pre-resolve all canonical names that might be referenced
     all_needed: set[str] = set()
@@ -868,17 +858,39 @@ def detect_demog_schema(demographics_fc: str) -> DemogSchema:
         derived_ok = (
             bool(rpct and rtot) and _has(demographics_fc, rpct) and _has(demographics_fc, rtot)
         )
-        # Allocated layers: count first. Legacy layers: derived first, count last.
+        # Allocated layers: count first. Unmarked layers: derived first, count last.
         if count_ok and (counts_allocated or not derived_ok):
             strategies[out_name] = ("count", str(rcount))
             resolved_inputs[str(pref.count)] = str(rcount)
         elif derived_ok:
+            if count_ok:
+                rate_choices.append(f"{rpct} x {rtot} in place of {rcount}")
             strategies[out_name] = ("derived", (str(rpct), str(rtot)))
             resolved_inputs[str(pref.pct)] = str(rpct)
             resolved_inputs[str(pref.total)] = str(rtot)
         else:
             continue
         outputs.append(out_name)
+
+    if not counts_allocated and outputs and demographics_fc not in _UNMARKED_LAYERS_LOGGED:
+        _UNMARKED_LAYERS_LOGGED.add(demographics_fc)
+        if rate_choices:
+            logging.warning(
+                "Demographics layer '%s' has no %s field. Older block joins can repeat "
+                "tract counts. Using %s. Re-run uscensus_tiger_join_arcpy if you need "
+                "block-allocated counts.",
+                demographics_fc,
+                COUNT_ALLOCATION_FIELD,
+                ", ".join(rate_choices),
+            )
+        direct = [str(source) for kind, source in strategies.values() if kind == "count"]
+        if direct:
+            logging.info(
+                "Demographics layer '%s' uses direct counts from %s. Check that each "
+                "count represents its own polygon.",
+                demographics_fc,
+                ", ".join(direct),
+            )
 
     return DemogSchema(
         outputs=tuple(outputs),
@@ -1000,10 +1012,10 @@ def add_synthetic_fields(
 ) -> Tuple[Tuple[str, ...], Dict[str, str]]:
     """Create area-weighted counts on the clipped layer using auto-detected schema.
 
-    If a direct count field exists, we scale it by area_perc.
-    If only a percent exists (with its appropriate total), we scale (pct * total) by area_perc.
+    Scale the count or the rate times its total selected by detect_demog_schema
+    by the fraction of the polygon within the service area.
 
-    Safety (legacy layers only, see ``detect_demog_schema``):
+    Safety (unmarked layers only, see ``detect_demog_schema``):
       - When a metric on a layer without block-allocated counts resolves to a direct
         count but the pct+total pair is also present on the clipped data, use the
         derived value if the raw count would exceed the implied total for that row.
@@ -1311,6 +1323,47 @@ def _remaining_area(
     return area, missing, limit
 
 
+_AUDIT_BATCH = 50
+
+
+def _local_footprint(footprint: Any) -> Callable[[Any], Any]:
+    """Reuse padded clips of one projected footprint for nearby buffer checks.
+
+    The original buffer is never clipped. A local piece must add no area to the
+    original footprint. Only accept a zero remainder from this shortcut.
+    The cache belongs to one dissolve attempt and uses native units.
+    """
+
+    @lru_cache(maxsize=32)
+    def window(x: int, y: int, size: float) -> Any:
+        """Clip once per cell with a full buffer width of padding on each side."""
+        pad = size / 8
+        extent = arcpy.Extent(x - pad, y - pad, x + size + pad, y + size + pad)
+        local = footprint.clip(extent)
+        if local is None or not local.pointCount:
+            return None
+        if footprint.hasCurves and not local.hasCurves:
+            return None
+        extra = local.difference(footprint)
+        if extra is None or extra.pointCount:
+            return None
+        return local
+
+    def lookup(buffer: Any) -> Any:
+        """Choose a cell by the buffer centre, rounding its width up for reuse."""
+        bounds = buffer.extent
+        diameter = max(bounds.XMax - bounds.XMin, bounds.YMax - bounds.YMin)
+        if not math.isfinite(diameter) or diameter <= 0:
+            return None
+        # Equal-radius buffers can have slightly different floating-point extents.
+        size = 8 * math.ceil(diameter)
+        x = math.floor((bounds.XMin + bounds.XMax) / (2 * size)) * size
+        y = math.floor((bounds.YMin + bounds.YMax) / (2 * size)) * size
+        return window(x, y, size)
+
+    return lookup
+
+
 def _audit_remainders(
     layer: str, buffer_fc: str, dissolved_fc: str, candidates: int, what: str, attempt: str
 ) -> None:
@@ -1338,7 +1391,14 @@ def _audit_remainders(
         len(pieces),
         audit,
     )
-    checked = failed = 0
+    # Small audits and already tiled dissolves use the original subtraction.
+    local = (
+        _local_footprint(pieces[0])
+        if projected and len(pieces) == 1 and candidates >= _AUDIT_BATCH
+        else None
+    )
+    started = last_report = time.monotonic()
+    checked = failed = localized = 0
     largest = 0.0
     with audit.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
@@ -1353,9 +1413,26 @@ def _audit_remainders(
                 "status",
             ]
         )
+        handle.flush()
         with arcpy.da.SearchCursor(layer, columns) as rows:
             for oid, shape, *ids in rows:
-                area, missing, limit = _remaining_area(shape, pieces, method, tolerance)
+                result = None
+                if local is not None:
+                    try:
+                        part = local(shape)
+                        if part is not None:
+                            result = _remaining_area(shape, [part], method, tolerance)
+                    except Exception as exc:
+                        # ArcPy geometry operations can fail on an individual clip.
+                        # Retry with the original and let any error there propagate.
+                        logging.info("%s: using the full footprint after clip error: %s", what, exc)
+                        local = None
+                # Even a sub-tolerance sliver gets its original area in the CSV.
+                if result is None or result[1] > 0:
+                    area, missing, limit = _remaining_area(shape, pieces, method, tolerance)
+                else:
+                    area, missing, limit = result
+                    localized += 1
                 status = (
                     "COVERED"
                     if missing == 0
@@ -1368,6 +1445,24 @@ def _audit_remainders(
                 largest = max(largest, missing)
                 if missing > limit:
                     failed += 1
+                # Stop paying for clips when none of the first batch helped.
+                if checked == _AUDIT_BATCH and not localized:
+                    local = None
+                now = time.monotonic()
+                if checked % _AUDIT_BATCH == 0 or checked == candidates or now - last_report >= 60:
+                    last_report = now
+                    handle.flush()
+                    logging.info(
+                        "%s (%s): checked %d/%d flagged buffers, %d local, "
+                        "%d exceed tolerance, %.1fs elapsed.",
+                        what,
+                        attempt,
+                        checked,
+                        candidates,
+                        localized,
+                        failed,
+                        now - started,
+                    )
     if checked != candidates:
         raise ServiceAreaGeometryError(
             f"{what}: measured {checked} of {candidates} flagged buffers."
