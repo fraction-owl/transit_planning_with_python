@@ -3,6 +3,11 @@
 Use run_planning_tools.py with a prepared population layer and reference polygon.
 The parent resolves service dates, passenger trips and route list entries. Only
 the selected worker imports ArcPy. All geometry operations are read-only.
+
+Typical usage
+-------------
+Run python run_planning_tools.py --only title_vi with a configured agency
+profile to write the route, stop and Census area classifications.
 """
 
 from __future__ import annotations
@@ -15,9 +20,13 @@ from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
+# CONFIGURATION
+# === BEGIN CONFIG ===
 TOLERANCE_FT = 100.0
 PIECE_FT = 500.0
 MILE_SHARE = 1 / 3
+# === END CONFIG ===
+
 DIGITS = {"block": 15, "block_group": 12, "tract": 11}
 Reader = Callable[[Path, str, str], Iterator[dict[str, str]]]
 
@@ -86,6 +95,8 @@ def area_totals(arc: Any, config: dict, crs: Any) -> tuple[list, dict, float]:
             if key in seen:
                 raise ValueError(f"Duplicate GEOID {key} in {path}.")
             seen.add(key)
+            if len(seen) % 500 == 0:
+                logging.info("Reading Census polygon %d for the reference area.", len(seen))
             if total is None or count is None or not 0 <= float(count) <= float(total) < math.inf:
                 raise ValueError(f"Check population and minority counts for {key} in {path}.")
             if not geom or not geom.area:
@@ -411,6 +422,8 @@ def run(config: dict, active: set[str], trips: set[str], read: Reader) -> None:
             sorted(serving[key], key=labels.__getitem__),
             labels,
         )
+        if len(stop_rows) % 250 == 0:
+            logging.info("Classified %d of %d stops.", len(stop_rows), len(stops))
     logging.info("Classified %d stops. Measuring %d routes.", len(stop_rows), len(routes))
     cache: dict[tuple, Counter] = {}
     route_rows = []
@@ -436,6 +449,7 @@ def run(config: dict, active: set[str], trips: set[str], read: Reader) -> None:
     write_table(dest, "minority_routes.csv", route_rows, basis)
     write_table(dest, "minority_area_stops.csv", list(stop_rows.values()), basis)
     write_table(dest, "minority_areas.csv", list(areas.values()), basis)
+    logging.info("Title VI screen complete. Results in %s", dest)
 
 
 def main() -> int:
