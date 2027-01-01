@@ -14,6 +14,7 @@ Run from ArcGIS Pro's Python environment, at the repository root:
 
 from __future__ import annotations
 
+import csv
 import importlib
 import logging
 import math
@@ -251,3 +252,44 @@ def test_buffer_covered_by_two_tiles(mod: types.ModuleType, gdb: str, tmp_path: 
     gap = layer("gap", [(SX, SY, SX + 99, SY + 100), (SX + 100, SY, SX + 200, SY + 100)])
     with pytest.raises(mod.DissolveCoverageLoss, match="lost coverage"):
         mod.check_dissolve_preserves_coverage(buffer_fc, gap, what="gap")
+
+
+def test_cached_audit_matches_original_on_curved_buffers(
+    mod: types.ModuleType,
+    gdb: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Compare every candidate with a full subtraction across multiple windows."""
+    mod.FINAL_EXPORT_TARGET = str(tmp_path)
+    points = [(SX + i * 3_500, SY) for i in range(51)]
+    stops = _make_stops(gdb, "audit_stops", points)
+    buffers = os.path.join(gdb, "audit_buffers")
+    arcpy.analysis.Buffer(stops, buffers, "0.25 Miles")
+    # Omit one isolated circle so a real gap must survive both paths.
+    kept = arcpy.management.MakeFeatureLayer(buffers, "keep_buffers", "OBJECTID <> 26")
+    dissolved = os.path.join(gdb, "audit_dissolved")
+    arcpy.management.Dissolve(kept, dissolved)
+    assert mod._count(dissolved) == 1
+
+    def audit(tag: str) -> dict[str, dict[str, str]]:
+        # Force measurement of every buffer independent of WITHIN's selection.
+        with pytest.raises(mod.DissolveCoverageLoss, match="1 of 51"):
+            mod._audit_remainders(buffers, buffers, dissolved, 51, tag, "standard")
+        with (tmp_path / f"{tag}_dissolve_standard.csv").open(encoding="utf-8-sig") as handle:
+            return {row["buffer_oid"]: row for row in csv.DictReader(handle)}
+
+    with caplog.at_level(logging.INFO):
+        actual = audit("cached")
+    assert "checked 51/51 flagged buffers" in caplog.text
+    assert "checked 51/51 flagged buffers, 0 local" not in caplog.text
+    monkeypatch.setattr(mod, "_local_footprint", lambda footprint: None)
+    original = audit("full")
+    assert len(original) == 51
+    assert actual.keys() == original.keys()
+    for oid, row in original.items():
+        assert actual[oid]["status"] == row["status"]
+        assert float(actual[oid]["uncovered_m2"]) == pytest.approx(
+            float(row["uncovered_m2"]), abs=1e-6
+        )
