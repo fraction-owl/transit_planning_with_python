@@ -1070,9 +1070,13 @@ A retry uses the current GTFS and coverage settings and writes a fresh run folde
 
 ArcPy uses a private temporary file geodatabase for the working copy and projections. Before calculating areas, it verifies the copy's location, record count and fields. If the copy remains unreadable or incomplete after brief retries, it attempts a separate export. If both attempts fail, check the coverage log for both errors. The original layer remains unchanged. Temporary files are removed at the end of the run when ArcGIS releases its locks.
 
+For a prepared ArcPy layer, check the count fields named in `coverage/console.log`. The Census join marks allocated block counts with `CNT_ALLOC`. Other sources can provide direct counts without that field. Confirm that each count describes its own polygon. To guard against older block joins that repeat whole tract totals, the script prefers a rate times its total on unmarked layers when both fields exist. It warns when that choice replaces an available count.
+
 ### Check whether Dissolve lost any coverage
 
-ArcPy screens buffers with WITHIN. A buffer can span two pieces of a dissolved area or lie along a slightly shifted boundary. The screen alone does not measure missing area. The tool subtracts all dissolved features from each flagged buffer and saves a CSV in the report folder for each attempt with flagged buffers.
+ArcPy screens buffers with WITHIN. A buffer can span two pieces of a dissolved area or lie along a slightly shifted boundary. The screen alone does not measure missing area. The tool measures each flagged buffer against the combined footprint and saves a CSV for each attempt. During a long check, `coverage/console.log` shows the attempt, checked and total buffers, how many used a local clip, how many exceed tolerance and elapsed time. The tool logs progress and flushes the CSV every 50 buffers, after a buffer finishes if at least a minute has passed since the last update, and at the end. The first message gives the CSV path.
+
+For at least 50 flagged buffers and one projected dissolved feature, nearby checks can reuse a local clip of the footprint. Each window extends past the whole buffer. The tool verifies that the clip adds no area. It accepts only a zero remainder from this shortcut and measures any positive remainder again against the original footprint, including tiny slivers. If the first 50 checks all require the full calculation, the tool stops making clips for that attempt. Unusable clips, geographic coordinates and multi-feature dissolves use the full calculation. These clips are only for verification. The original dissolved geometry still determines the area used to estimate demographics.
 
 - `COVERED` means no measurable area remains.
 - `WITHIN_TOLERANCE` means the uncovered area fits both bounds. It cannot exceed the buffer perimeter times the dataset XY tolerance or 0.001 percent of the original buffer area. This is a numerical allowance for this check.
