@@ -131,6 +131,28 @@ def test_external_dates_and_filtered_service(tmp_path: Path) -> None:
     assert scope["interlining"]["end"] == "2026-12-31"
 
 
+def test_signup_has_its_own_window(tmp_path: Path) -> None:
+    inv = runner.Inventory(runner.Feed(span=("20260101", "20261231")))
+    (tmp_path / "run_summary_runlog.txt").touch()
+    cfg = dict(
+        gtfs="feed.zip",
+        period_start="2026-10-01",
+        period_end="2026-10-31",
+        ridecheck_folder="data/2026_JUN",
+    )
+    job = runner.Report("ridecheck", "SUCCESS", "")
+    runner.save_scope(tmp_path, [job], cfg, inv)
+    (row,) = records(tmp_path / "run_scope.csv")
+    assert row["start"] == row["end"] == ""
+    assert row["scope"] == "signup" and row["source"] == "2026_JUN"
+    assert "unconfirmed" in row["detail"]
+    cfg.update(ridecheck_start_date="2026-06-29", ridecheck_end_date="2026-11-01")
+    runner.save_scope(tmp_path, [job], cfg, inv)
+    (row,) = records(tmp_path / "run_scope.csv")
+    assert (row["start"], row["end"]) == ("2026-06-29", "2026-11-01")
+    assert row["requested_start"] == "2026-10-01"
+
+
 def test_calendar_headways_and_profile_share_january(tmp_path: Path) -> None:
     runner.templates(tmp_path, sample=True)
     cfg = runner.settings_from(tmp_path)

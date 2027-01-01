@@ -2768,6 +2768,19 @@ def save_scope(run: Path, reports: list[Report], cfg: dict[str, str], inv: Inven
                 detail = "Service summary spans the feed."
             else:
                 scope, bounds, detail = "snapshot", ("", ""), "Date unavailable. Check console.log."
+        elif job == "ridecheck" or (job == "stop_flags" and cfg.get("_ridecheck_metric")):
+            # Aggregate reports can cover an undated signup spanning several months.
+            scope = cfg.get("ridecheck_period_type", "signup")
+            source = Path(cfg.get("ridecheck_folder", "")).name
+            bounds = ("", "")
+            start = cfg.get("ridecheck_start_date", "")
+            end = cfg.get("ridecheck_end_date", "")
+            if start and end and report.status in {"SUCCESS", "PARTIAL", "READY"}:
+                bounds = (start, end)
+            days = cfg.get("_ridecheck_metric", "") if job == "stop_flags" else "Reported day types"
+            detail = "See ridecheck/inventory.csv for available reports and units."
+            if not bounds[0]:
+                detail = "Dates unconfirmed. " + detail
         elif job == "max_load":
             scope, bounds = "external workbook", ("", "")
             source = Path(cfg["max_load_workbook"]).name
