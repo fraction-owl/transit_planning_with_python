@@ -44,30 +44,39 @@ Inputs:
 
 Outputs:
     - Shapefiles (.shp) and Excel summaries (.xlsx) for each analysis unit.
+      In stop mode, use ``--stop-output csv`` for one totals CSV instead, then
+      ``--stop-output resume-csv`` with the same inputs and settings after interruption.
     - Optional matplotlib plots for visual inspection.
     - Optional ``express_origin_candidates.csv`` advisory when express routes are
       set: stops ranked by nearby jobs, flagging the job-poor ones as likely
       express origins for review (it never changes any buffer).
-    - ``gtfs_service_demographics_runlog.txt``: run-log sidecar with the verbatim
-      CONFIGURATION block, the resolved settings (including the fields allocated
+    - A ``_runlog.txt`` sidecar with the verbatim CONFIGURATION block,
+      the resolved settings (including the fields allocated
       or unavailable), and SHA-256 fingerprints of the inputs.
 
 Typical usage:
-    Update the paths in the CONFIGURATION section (or pass the matching CLI
-    flags) and run from a shell or a Jupyter notebook.
+    Set paths in CONFIGURATION or pass matching CLI flags. Use one output folder per run.
 """
 
 import argparse
+import csv
 import hashlib
 import heapq
+import json
 import logging
 import os
+import re
 import sys
+import time
 import zipfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 from pathlib import Path
-from typing import Any, Final, List, NamedTuple, Optional, Tuple
+from tempfile import NamedTemporaryFile
+from typing import IO, Any, BinaryIO, Final, List, NamedTuple, Optional, Tuple
 
 import geopandas as gpd
 import matplotlib.pyplot as plt
@@ -94,6 +103,13 @@ except NameError:
 
 # Select analysis mode: "network", "route", or "stop"
 ANALYSIS_MODE = "network"  # Options: "network", "route", "stop"
+
+# Stop mode only. "individual" keeps the usual GIS, Excel and plot outputs.
+# "csv" starts fresh, recording each stop in a .progress file. "resume-csv"
+# verifies that file and rebuilds the CSV, skipping completed calculations.
+# Use one writer per output folder. Keep the .progress file for a restart.
+STOP_OUTPUT = "individual"
+STOP_CSV_FILENAME = "stop_demographics.csv"  # A .csv basename inside OUTPUT_DIRECTORY
 
 # Select how the service-area polygon is built around the transit it serves:
 #   "stop_buffer"  → fixed-radius buffer around each stop (uses BUFFER_DISTANCE,
@@ -1663,6 +1679,34 @@ def _analysis_crs(demographics_gdf: gpd.GeoDataFrame) -> Any:
     return f"EPSG:{CRS_EPSG_CODE}"
 
 
+def _selected_stop_rows(
+    stop_times: pd.DataFrame,
+    trips_merged: pd.DataFrame,
+    stops_df: pd.DataFrame,
+    include: list[str],
+    exclude: list[str],
+) -> pd.DataFrame:
+    """Keep one row per served stop, in first-visit order, before building any geometry."""
+    served = stop_times.loc[stop_times["trip_id"].isin(trips_merged["trip_id"]), ["stop_id"]]
+    if served["stop_id"].isna().any():
+        raise StopExportError("Missing stop_id in stop_times.txt. Check the selected trips.")
+    selected = get_included_stops(served.drop_duplicates(), include, exclude)
+    ids = selected["stop_id"]
+    missing = set(ids) - set(stops_df["stop_id"])
+    duplicates = stops_df.loc[stops_df["stop_id"].duplicated(), "stop_id"]
+    repeated = set(ids).intersection(duplicates)
+    if missing or repeated:
+        raise StopExportError(
+            "Each selected stop needs exactly one row in stops.txt. "
+            f"Missing: {_row_list(sorted(missing)) or 'none'}. "
+            f"Duplicate: {_row_list(sorted(repeated)) or 'none'}."
+        )
+    not_served = set(include) - set(exclude) - set(ids)
+    if not_served:
+        logging.warning("Requested stops outside the selected service: %s", sorted(not_served))
+    return selected.merge(stops_df, on="stop_id", sort=False)
+
+
 def _stops_to_points_gdf(
     trips: pd.DataFrame,
     stop_times: pd.DataFrame,
@@ -1671,6 +1715,8 @@ def _stops_to_points_gdf(
     stop_ids_to_include: list[str],
     stop_ids_to_exclude: list[str],
     crs: Any = None,
+    *,
+    one_per_stop: bool = False,
 ) -> Optional[gpd.GeoDataFrame]:
     """Merge GTFS tables and return filtered stop *points* in the projected CRS.
 
@@ -1686,16 +1732,22 @@ def _stops_to_points_gdf(
             Pass the analysis CRS — the demographics layer's — so stops, buffers,
             and demographics share one coordinate system. ``None`` falls back to
             ``CRS_EPSG_CODE``.
+        one_per_stop: In CSV mode, validate the selected IDs and project only one
+            point per stop. Route names are omitted because a stop can serve many routes.
 
     Returns:
-        A GeoDataFrame of stop points with ``route_short_name`` and ``stop_id``
-        columns, or ``None`` if no stops survive the filters.
+        A GeoDataFrame of stop points with ``stop_id`` and, for per-visit results,
+        ``route_short_name``, or ``None`` if no stops survive the filters.
     """
     trips_merged = trips.merge(final_routes_df[["route_id", "route_short_name"]], on="route_id")
-    merged_data = stop_times.merge(trips_merged, on="trip_id")
-    merged_data = merged_data.merge(stops_df, on="stop_id")
-
-    final_stops_df = get_included_stops(merged_data, stop_ids_to_include, stop_ids_to_exclude)
+    if one_per_stop:
+        final_stops_df = _selected_stop_rows(
+            stop_times, trips_merged, stops_df, stop_ids_to_include, stop_ids_to_exclude
+        )
+    else:
+        merged_data = stop_times.merge(trips_merged, on="trip_id")
+        merged_data = merged_data.merge(stops_df, on="stop_id")
+        final_stops_df = get_included_stops(merged_data, stop_ids_to_include, stop_ids_to_exclude)
     if final_stops_df.empty:
         return None
 
@@ -2436,6 +2488,171 @@ def do_route_by_route_analysis(
         logging.info("No per-route demographics produced; combined CSV not written.")
 
 
+class StopExportError(ValueError):
+    """A stop selection or checkpoint cannot be used for a complete CSV."""
+
+
+def _lock_stop_progress(path: Path, resume: bool) -> BinaryIO:
+    """Hold the journal lock through CSV publication. Process exit releases it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise StopExportError(f"Choose an output folder without a linked journal: {path}.")
+    if resume and not path.is_file():
+        raise StopExportError(f"Missing {path}. Start with --stop-output csv.")
+    # Don't truncate an existing journal until the exclusive lock is ours.
+    try:
+        progress = path.open("r+b" if path.exists() else "x+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(progress.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(progress, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            progress.close()
+            raise
+    except OSError as exc:
+        raise StopExportError(
+            f"Cannot lock {path}. Check for another writer or choose another output folder."
+        ) from exc
+    return progress
+
+
+class _StopCSV(NamedTuple):
+    """Keep progress independent of both the last complete CSV and the next one."""
+
+    path: Path
+    resume: bool
+    key: bytes
+    progress: BinaryIO
+
+    @property
+    def pending(self) -> Path:
+        """Return the file to publish after checking inputs and writing the run log."""
+        return self.path.with_suffix(".csv.partial")
+
+    @property
+    def log(self) -> Path:
+        """Return the matching run-log path."""
+        return self.path.with_name(f"{self.path.stem}_runlog.txt")
+
+    def publish(self, log_ready: bool) -> None:
+        """Keep an older CSV out of view while replacing its sidecar.
+
+        If interrupted, resume-csv rebuilds both files from the journal. The
+        previous report is kept in a .previous file until publication succeeds.
+        """
+        previous = None
+        if self.path.exists():
+            with NamedTemporaryFile(
+                dir=self.path.parent, prefix=f"{self.path.name}.", suffix=".previous", delete=False
+            ) as backup:
+                previous = Path(backup.name)
+            self.path.replace(previous)
+        if log_ready:
+            self.log.with_suffix(".txt.partial").replace(self.log)
+        else:
+            self.log.unlink(missing_ok=True)
+        self.pending.replace(self.path)
+        if previous:
+            previous.unlink()
+
+
+def _saved_stop(
+    progress: BinaryIO, key: bytes, stop_id: str, stop_code: str, width: int
+) -> list[Any] | None:
+    """Read the next committed row. Only a trailing, unterminated write can be retried."""
+    offset = progress.tell()
+    line = progress.readline()
+    if not line:
+        return None
+    if not line.endswith(b"\n"):
+        logging.warning("Discarding an unfinished progress record for stop %s.", stop_id)
+        progress.seek(offset)
+        progress.truncate()
+        return None
+    digest, _, payload = line.rstrip(b"\n").partition(b" ")
+    if digest != hashlib.sha256(key + payload).hexdigest().encode():
+        raise StopExportError(
+            f"Corrupt progress record for stop {stop_id}. Start fresh with --stop-output csv."
+        )
+    row = json.loads(payload)
+    if len(row) != width or row[:2] != [stop_id, stop_code]:
+        raise StopExportError(
+            f"Unexpected stop or columns in progress at {stop_id}. Restart with --stop-output csv."
+        )
+    return row
+
+
+_StopResult = tuple[gpd.GeoDataFrame, gpd.GeoDataFrame, dict[str, int]]
+
+
+def _write_stop_csv(
+    export: _StopCSV,
+    points: gpd.GeoDataFrame,
+    fields: list[str],
+    analyze: Callable[[str, gpd.GeoDataFrame], _StopResult | None],
+) -> None:
+    """Stream one verified row per selected stop, redoing only unfinished work.
+
+    Each progress line records the row and a checksum tied to this run's settings
+    and input files. The CSV itself is never trusted as evidence of completion.
+    """
+    progress = export.progress
+    columns = ["stop_id", "stop_code", "status", *(f"synthetic_{field}" for field in fields)]
+    outcomes: Counter[str] = Counter()
+    started = time.monotonic()
+    reused = 0
+    if export.resume:
+        if progress.readline() != export.key:
+            raise StopExportError(
+                "Progress does not match the inputs or settings. Use the original inputs "
+                "and settings or start fresh with --stop-output csv."
+            )
+    else:
+        progress.truncate(0)
+        progress.write(export.key)
+        progress.flush()
+
+    with export.pending.open("w", encoding="utf-8", newline="") as pending:
+        writer = csv.writer(pending)
+        writer.writerow(columns)
+        for i, sid in enumerate(points["stop_id"]):
+            code = points["stop_code"].iloc[i] if "stop_code" in points else ""
+            code = "" if pd.isna(code) else str(code)
+            row = _saved_stop(progress, export.key, sid, code, len(columns))
+            if row is None:
+                result = analyze(sid, points.iloc[[i]])
+                if result is None:
+                    row = [sid, code, "no_service_area", *([None] * len(fields))]
+                else:
+                    _, clipped, totals = result
+                    status = "no_intersection" if clipped.empty else "ok"
+                    row = [sid, code, status, *(totals[name] for name in columns[3:])]
+                payload = json.dumps(row).encode()
+                digest = hashlib.sha256(export.key + payload).hexdigest().encode()
+                progress.write(digest + b" " + payload + b"\n")
+                progress.flush()
+            else:
+                reused += 1
+            writer.writerow(row)
+            outcomes[str(row[2])] += 1
+            if (i + 1) % 100 == 0 or i + 1 == len(points):
+                logging.info(
+                    "Stops %d/%d in %.1f s (%d reused): %s",
+                    i + 1,
+                    len(points),
+                    time.monotonic() - started,
+                    reused,
+                    dict(outcomes),
+                )
+        if progress.read(1):
+            raise StopExportError("Extra progress records. Restart with --stop-output csv.")
+
+
 def do_stop_by_stop_analysis(
     trips: pd.DataFrame,
     stop_times: pd.DataFrame,
@@ -2460,6 +2677,7 @@ def do_stop_by_stop_analysis(
     isochrone_edge_buffer_ft: Optional[float] = None,
     isochrone_max_snap_ft: Optional[float] = None,
     express_route_ids: Optional[set[str]] = None,
+    stop_csv: _StopCSV | None = None,
 ) -> None:
     """Compute a service area and demographic catchment for each stop.
 
@@ -2469,7 +2687,11 @@ def do_stop_by_stop_analysis(
     pairs. The ``"route_buffer"`` method is not meaningful for a single stop, so
     it is treated as ``"stop_buffer"`` here.
 
-    Exports, for each stop_id S:
+    With stop_csv, write one row per selected stop. A catchment without
+    intersecting demographics has zero totals (no_intersection). A stop where
+    no catchment could be built has blank totals (no_service_area).
+
+    Otherwise export, for each stop_id S:
       - A shapefile named stop_S_service_buffer_data.shp
       - A summary Excel named stop_S_service_buffer_data.xlsx
     """
@@ -2485,6 +2707,8 @@ def do_stop_by_stop_analysis(
 
     final_routes_df = get_included_routes(routes_df, routes_to_include, routes_to_exclude)
     if final_routes_df.empty:
+        if stop_csv:
+            raise StopExportError("No routes remain. Check the route filters before exporting.")
         logging.info("No routes remain after route filters. Aborting stop-by-stop analysis.")
         return
 
@@ -2497,18 +2721,17 @@ def do_stop_by_stop_analysis(
         stop_ids_to_include,
         stop_ids_to_exclude,
         crs=crs,
+        one_per_stop=stop_csv is not None,
     )
     if stops_gdf is None:
+        if stop_csv:
+            raise StopExportError("No stops remain. Check the service, route and stop filters.")
         logging.info("No stops remain after stop filters. Aborting stop-by-stop analysis.")
         return
 
     os.makedirs(output_dir, exist_ok=True)
-    for sid in stops_gdf["stop_id"].unique():
-        single_stop_gdf = stops_gdf[stops_gdf["stop_id"] == sid].drop_duplicates(subset="stop_id")
-        if single_stop_gdf.empty:
-            continue
 
-        stop_id_str = str(sid)
+    def analyze(stop_id_str: str, single_stop_gdf: gpd.GeoDataFrame) -> _StopResult | None:
         service_area_gdf = build_service_area_polygon(
             single_stop_gdf,
             method=effective_method,
@@ -2524,16 +2747,28 @@ def do_stop_by_stop_analysis(
         )
         if service_area_gdf is None or service_area_gdf.empty:
             logging.info("Could not build a service area for stop %s - skipping.", stop_id_str)
-            continue
+            return None
 
         clipped_result = clip_and_calculate_synthetic_fields(
             demographics_gdf, service_area_gdf, synthetic_fields, label=f"Stop {stop_id_str}"
         )
         synthetic_cols = _present_synthetic_cols(clipped_result, synthetic_fields)
         totals = clipped_result[synthetic_cols].sum().round(0)
+        return service_area_gdf, clipped_result, {str(k): int(v) for k, v in totals.items()}
 
+    if stop_csv:
+        _write_stop_csv(stop_csv, stops_gdf, synthetic_fields, analyze)
+        return
+
+    unique_stops = stops_gdf.drop_duplicates(subset="stop_id")
+    for i, stop_id_str in enumerate(unique_stops["stop_id"]):
+        single_stop_gdf = unique_stops.iloc[[i]]
+        result = analyze(stop_id_str, single_stop_gdf)
+        if result is None:
+            continue
+        service_area_gdf, clipped_result, final_dict = result
         logging.info("\nStop %s totals:", stop_id_str)
-        for col, val in totals.items():
+        for col, val in final_dict.items():
             display_col = str(col).replace("synthetic_", "").replace("_", " ").title()
             logging.info("  Total Synthetic %s: %d", display_col, int(val))
 
@@ -2542,15 +2777,17 @@ def do_stop_by_stop_analysis(
         logging.info("Exported shapefile for stop %s: %s", stop_id_str, shp_path)
 
         xlsx_path = os.path.join(output_dir, f"stop_{stop_id_str}_service_buffer_data.xlsx")
-        final_dict = {col: int(val) for col, val in totals.items()}
         export_summary_to_excel(final_dict, xlsx_path)
 
         fig, ax = plt.subplots(figsize=(8, 8))
-        service_area_gdf.plot(ax=ax, alpha=0.5, label=f"Stop {stop_id_str} Service Area")
-        single_stop_gdf.plot(ax=ax, color="black", markersize=8, label="Stop")
-        plt.title(f"Stop {stop_id_str} Service Area ({effective_method})")
-        plt.legend()
-        plt.show()
+        try:
+            service_area_gdf.plot(ax=ax, alpha=0.5, label=f"Stop {stop_id_str} Service Area")
+            single_stop_gdf.plot(ax=ax, color="black", markersize=8, label="Stop")
+            plt.title(f"Stop {stop_id_str} Service Area ({effective_method})")
+            plt.legend()
+            plt.show()
+        finally:
+            plt.close(fig)
 
 
 def apply_fips_filter(
@@ -2599,6 +2836,63 @@ def apply_fips_filter(
 # -----------------------------------------------------------------------------
 # REUSABLE FUNCTIONS
 # -----------------------------------------------------------------------------
+
+
+# Canonical copy from utils/gtfs_helpers.py for reading literal GTFS identifiers.
+@contextmanager
+def open_gtfs_file(
+    gtfs_path: str | os.PathLike[str], file_name: str
+) -> Generator[IO[bytes], None, None]:
+    """Open one GTFS text file from a feed folder or a ``.zip`` of the feed.
+
+    The counterpart of :func:`load_gtfs_data` for scripts that read a file with
+    their own options (``pandas.read_csv`` with ``usecols`` or
+    ``keep_default_na=False``, or the :mod:`csv` module), so they accept a
+    zipped feed without extracting it. Zip members are found the way
+    :func:`load_gtfs_data` finds them: at the archive root or inside a single
+    wrapper folder.
+
+    Args:
+        gtfs_path: Folder containing the GTFS feed, or a ``.zip`` archive of it.
+        file_name: GTFS file to open, e.g. ``"stops.txt"``.
+
+    Yields:
+        A binary file handle. ``pandas.read_csv`` reads it directly; wrap it in
+        :class:`io.TextIOWrapper` for the :mod:`csv` module.
+
+    Raises:
+        FileNotFoundError: *gtfs_path* does not exist, or the feed has no
+            *file_name*.
+        ValueError: *gtfs_path* is neither a directory nor a valid ``.zip``
+            file, or *file_name* is found in more than one place in the zip.
+    """
+    path = os.fspath(gtfs_path)
+    if os.path.isdir(path):
+        file_path = os.path.join(path, file_name)
+        if not os.path.isfile(file_path):
+            raise FileNotFoundError(f"Missing GTFS file in '{path}': {file_name}")
+        with open(file_path, "rb") as handle:
+            yield handle
+        return
+
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"The path '{path}' does not exist.")
+    if not (os.path.isfile(path) and path.lower().endswith(".zip")):
+        raise ValueError(f"'{path}' is neither a directory nor a .zip file.")
+    try:
+        archive = zipfile.ZipFile(path)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"'{path}' is not a valid zip archive.") from exc
+    with archive:
+        matches = [name for name in archive.namelist() if os.path.basename(name) == file_name]
+        if not matches:
+            raise FileNotFoundError(f"Missing GTFS file in '{path}': {file_name}")
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous GTFS file in '{path}' (found in multiple locations): {file_name}"
+            )
+        with archive.open(matches[0]) as handle:
+            yield handle
 
 
 def load_gtfs_data(
@@ -2885,17 +3179,19 @@ def _live_config_snapshot() -> str:
 def _layer_files(label: str, path: str) -> list[tuple[str, str]]:
     """Return the ``(label, path)`` files that fingerprint a vector layer.
 
-    A shapefile is fingerprinted by its .shp (geometry), .dbf (attributes), and
-    .prj (coordinate system, which the original areas are measured in); any other
-    path, such as a zipped shapefile, by the file itself.
+    A shapefile is fingerprinted by its .shp (geometry), .dbf (attributes),
+    .prj (coordinate system), .shx (index), and .cpg (text encoding); any
+    other path, such as a zipped shapefile, by the file itself.
     """
     root, ext = os.path.splitext(path)
     if ext.lower() != ".shp":
         return [(label, path)]
     files = [(f"{label} .shp", path)]
-    for sidecar in (".dbf", ".prj"):
-        if os.path.isfile(root + sidecar):
-            files.append((f"{label} {sidecar}", root + sidecar))
+    for sidecar in (".dbf", ".prj", ".shx", ".cpg"):
+        for candidate in (root + sidecar, root + sidecar.upper()):
+            if os.path.isfile(candidate):
+                files.append((f"{label} {sidecar}", candidate))
+                break
     return files
 
 
@@ -2904,11 +3200,13 @@ def input_fingerprints(
     demographics_path: str,
     pedestrian_network_path: Optional[str] = None,
     id_files: Sequence[tuple[str, str | Path | None]] = (),
+    *,
+    include_shapes: bool = True,
 ) -> List[str]:
     """Return SHA-256 fingerprint lines for the inputs a run read, for provenance.
 
     A folder GTFS input fingerprints each GTFS file the analysis reads
-    (``shapes.txt`` only when present); a zipped feed fingerprints the archive.
+    (``shapes.txt`` only when read); a zipped feed fingerprints the archive.
     Layers are fingerprinted as :func:`_layer_files` describes.
 
     Args:
@@ -2918,6 +3216,7 @@ def input_fingerprints(
             method read one; otherwise None.
         id_files: ``(label, path)`` pairs for the route and stop ID text files;
             pairs whose path is empty or None are skipped.
+        include_shapes: Fingerprint optional route geometry for modes that load it.
 
     Returns:
         Formatted "label: path" / "sha256: digest" line pairs for the run log.
@@ -2927,7 +3226,7 @@ def input_fingerprints(
         for name in REQUIRED_GTFS_FILES:
             targets.append((f"GTFS {name}", os.path.join(gtfs_input, name)))
         shapes_path = os.path.join(gtfs_input, ROUTE_GEOMETRY_GTFS_FILE)
-        if os.path.isfile(shapes_path):
+        if include_shapes and os.path.isfile(shapes_path):
             targets.append((f"GTFS {ROUTE_GEOMETRY_GTFS_FILE}", shapes_path))
     else:
         targets.append(("GTFS input", gtfs_input))
@@ -2960,6 +3259,8 @@ def write_run_log(
     output_dir: str | Path,
     effective_settings: Sequence[str],
     fingerprints: Sequence[str],
+    *,
+    filename: str = RUN_LOG_FILENAME,
 ) -> bool:
     """Write a run log of the configuration into *output_dir*.
 
@@ -2976,11 +3277,12 @@ def write_run_log(
             settings for this run.
         fingerprints: Pre-formatted input fingerprint lines (from
             :func:`input_fingerprints`).
+        filename: Sidecar name for the requested output.
 
     Returns:
         ``True`` if the log was written successfully, ``False`` otherwise.
     """
-    log_path = Path(output_dir) / RUN_LOG_FILENAME
+    log_path = Path(output_dir) / filename
 
     source_path = _resolve_source_path()
     if source_path is not None:
@@ -3030,7 +3332,8 @@ def write_run_log(
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        logging.info("Run log saved to '%s'.", log_path)
+        if log_path.suffix != ".partial":
+            logging.info("Run log saved to '%s'.", log_path)
         return True
     except OSError as exc:
         logging.error("Error writing run log: %s", exc)
@@ -3146,6 +3449,7 @@ def run(
     express_zero_origin_employment: bool | None = None,
     express_zero_destination_population: bool | None = None,
     express_employment_fields: Sequence[str] | None = None,
+    stop_output: str | None = None,
 ) -> None:
     """Run the catchment-area analysis.
 
@@ -3155,6 +3459,7 @@ def run(
     ``ROUTE_GEOMETRY_GTFS_FILE`` are always read from the config block.
     """
     analysis_mode = ANALYSIS_MODE if analysis_mode is None else analysis_mode
+    stop_output = STOP_OUTPUT if stop_output is None else stop_output
     service_area_method = (
         SERVICE_AREA_METHOD if service_area_method is None else service_area_method
     )
@@ -3291,6 +3596,7 @@ def run(
         else express_employment_fields
     )
 
+    stop_csv = None
     try:
         # --------------------------------------------------------------
         # 0) VALIDATE SERVICE-AREA METHOD AND CRS
@@ -3303,15 +3609,99 @@ def run(
                 f"Choose one of {sorted(valid_methods)}."
             )
         analysis_crs = validate_projected_crs(crs_epsg_code)
+        mode = analysis_mode.lower()
+        if stop_output not in ("individual", "csv", "resume-csv"):
+            raise StopExportError(f"Invalid STOP_OUTPUT: {stop_output!r}.")
+        if stop_output != "individual" and mode != "stop":
+            raise StopExportError("CSV totals require --analysis-mode stop.")
+
+        requested_method = service_area_method
+        if stop_output != "individual":
+            if (
+                not re.fullmatch(r"[\w-][\w.-]*\.csv", STOP_CSV_FILENAME, re.IGNORECASE)
+                or STOP_CSV_FILENAME.casefold() == "express_origin_candidates.csv"
+            ):
+                raise StopExportError(
+                    "Set STOP_CSV_FILENAME to a plain .csv filename. "
+                    "The name express_origin_candidates.csv is reserved for the advisory."
+                )
+            if requested_method == "route_buffer":
+                logging.warning("Using stop_buffer because route_buffer needs a whole route.")
+                service_area_method = "stop_buffer"
+
+        def fingerprints() -> list[str]:
+            return input_fingerprints(
+                str(gtfs_data_path),
+                str(demographics_shp_path),
+                str(pedestrian_network_path) if service_area_method == "isochrone" else None,
+                id_files=[
+                    ("Express routes file", express_routes_file),
+                    ("Unidirectional express routes file", express_unidirectional_routes_file),
+                    ("Bidirectional express routes file", express_bidirectional_routes_file),
+                    ("Express origin stops file", express_origin_stops_file),
+                ],
+                include_shapes=stop_output == "individual",
+            )
+
+        # Check both ends of a long export so a change during the run cannot
+        # bless rows computed from an earlier input with the new file's hash.
+        inputs: list[str] = []
+        if stop_output != "individual":
+            inputs = fingerprints()
+            if "  sha256: unreadable" in inputs:
+                source = inputs[inputs.index("  sha256: unreadable") - 1]
+                raise StopExportError(f"Cannot verify {source}. Check the path and permissions.")
+            identity = (
+                "stop-csv-v2",
+                inputs,
+                requested_method,
+                service_area_method,
+                crs_epsg_code,
+                service_ids_to_include,
+                routes_to_include,
+                routes_to_exclude,
+                stop_ids_to_include,
+                stop_ids_to_exclude,
+                fips_filter,
+                SYNTHETIC_FIELDS,
+                buffer_distance,
+                express_origin_buffer_distance,
+                sorted(express_origin_stop_id_set),
+                isochrone_walk_time_min,
+                walk_speed_mph,
+                isochrone_edge_buffer_ft,
+                isochrone_max_snap_ft,
+            )
+            key = hashlib.sha256(json.dumps(identity).encode()).hexdigest().encode() + b"\n"
+            path = Path(output_directory) / STOP_CSV_FILENAME
+            resume = stop_output == "resume-csv"
+            journal = _lock_stop_progress(path.with_suffix(".progress"), resume)
+            stop_csv = _StopCSV(path, resume, key, journal)
+            staged_log = stop_csv.log.with_suffix(".txt.partial")
+            if stop_csv.pending.is_symlink() or staged_log.is_symlink():
+                raise StopExportError("Choose an output folder without linked temporary files.")
 
         # --------------------------------------------------------------
         # 1) LOAD GTFS
         # --------------------------------------------------------------
-        gtfs_raw = load_gtfs_data(
-            str(gtfs_data_path),
-            files=REQUIRED_GTFS_FILES,
-            dtype=str,  # keep everything as strings
-        )
+        if stop_csv:
+            # GTFS identifiers can literally be NA, NULL or NaN. Only empty cells are missing.
+            gtfs_raw: dict[str, pd.DataFrame] = {}
+            for name in REQUIRED_GTFS_FILES:
+                with open_gtfs_file(gtfs_data_path, name) as source_file:
+                    gtfs_raw[Path(name).stem] = pd.read_csv(
+                        source_file,
+                        dtype=str,
+                        keep_default_na=False,
+                        na_values=[""],
+                        low_memory=False,
+                    )
+        else:
+            gtfs_raw = load_gtfs_data(
+                str(gtfs_data_path),
+                files=REQUIRED_GTFS_FILES,
+                dtype=str,  # keep everything as strings
+            )
         trips = gtfs_raw["trips"]
         stop_times = gtfs_raw["stop_times"]
         routes_df = gtfs_raw["routes"]
@@ -3328,19 +3718,20 @@ def run(
         # method, optional otherwise. Loaded opportunistically, through
         # load_gtfs_data so a zipped feed is read the same way as a folder.
         shapes_df: Optional[pd.DataFrame] = None
-        try:
-            shapes_df = load_gtfs_data(
-                str(gtfs_data_path), files=[ROUTE_GEOMETRY_GTFS_FILE], dtype=str
-            )[ROUTE_GEOMETRY_GTFS_FILE.replace(".txt", "")]
-        except OSError as exc:
-            if service_area_method == "route_buffer":
-                logging.warning(
-                    "SERVICE_AREA_METHOD is 'route_buffer' but %s was not found in %s (%s); "
-                    "the analysis will fall back to stop buffers.",
-                    ROUTE_GEOMETRY_GTFS_FILE,
-                    gtfs_data_path,
-                    exc,
-                )
+        if not stop_csv:
+            try:
+                shapes_df = load_gtfs_data(
+                    str(gtfs_data_path), files=[ROUTE_GEOMETRY_GTFS_FILE], dtype=str
+                )[ROUTE_GEOMETRY_GTFS_FILE.replace(".txt", "")]
+            except OSError as exc:
+                if service_area_method == "route_buffer":
+                    logging.warning(
+                        "SERVICE_AREA_METHOD is 'route_buffer' but %s was not found in %s (%s); "
+                        "the analysis will fall back to stop buffers.",
+                        ROUTE_GEOMETRY_GTFS_FILE,
+                        gtfs_data_path,
+                        exc,
+                    )
 
         # --------------------------------------------------------------
         # 1b) PEDESTRIAN NETWORK (only for the "isochrone" method)
@@ -3418,7 +3809,6 @@ def run(
         # --------------------------------------------------------------
         # 4) ANALYSIS DISPATCH
         # --------------------------------------------------------------
-        mode = analysis_mode.lower()
         # Shared positional arguments for all three analysis modes. Kwargs are
         # passed literally (not via a dict) so the static type checker keeps each
         # parameter's type. Directional accounting is a route-mode concept, so
@@ -3456,7 +3846,11 @@ def run(
                 zero_destination_population=express_zero_destination_population,
             )
         elif mode in ("network", "stop"):
-            analyzer = do_network_analysis if mode == "network" else do_stop_by_stop_analysis
+            analyzer = (
+                do_network_analysis
+                if mode == "network"
+                else partial(do_stop_by_stop_analysis, stop_csv=stop_csv)
+            )
             analyzer(
                 *common_args,
                 service_area_method=service_area_method,
@@ -3534,20 +3928,32 @@ def run(
                     "of the route's job-richest stop)",
                 ),
             ]
+        input_log = fingerprints()
+        log_name = RUN_LOG_FILENAME
+        if stop_csv:
+            if inputs != input_log:
+                # Invalidate the header even if the original files are restored later.
+                stop_csv.progress.seek(0)
+                stop_csv.progress.write(b"!")
+                raise StopExportError(
+                    "An input changed during the export. Check the files, then restart "
+                    "with --stop-output csv."
+                )
+            if requested_method != service_area_method:
+                settings.append(("Requested service-area method", requested_method))
+            log_name = stop_csv.log.with_suffix(".txt.partial").name
+            settings += [
+                ("Stop output", stop_output),
+                ("Consolidated CSV", stop_csv.path),
+                ("CSV SHA-256", sha256_of_file(str(stop_csv.pending))),
+            ]
+            if not express_route_id_set:
+                settings.append(("Origin buffer (mi)", express_origin_buffer_distance))
         log_ok = write_run_log(
             output_directory,
             effective_settings=format_settings(settings),
-            fingerprints=input_fingerprints(
-                str(gtfs_data_path),
-                str(demographics_shp_path),
-                str(pedestrian_network_path) if service_area_method == "isochrone" else None,
-                id_files=[
-                    ("Express routes file", express_routes_file),
-                    ("Unidirectional express routes file", express_unidirectional_routes_file),
-                    ("Bidirectional express routes file", express_bidirectional_routes_file),
-                    ("Express origin stops file", express_origin_stops_file),
-                ],
-            ),
+            fingerprints=input_log,
+            filename=log_name,
         )
         if not log_ok and REQUIRE_RUN_LOG:
             raise RuntimeError(
@@ -3556,13 +3962,18 @@ def run(
                 "this error when a sidecar file is genuinely impossible."
             )
 
+        if stop_csv:
+            stop_csv.publish(log_ok)
+            if log_ok:
+                logging.info("Run log saved to '%s'.", stop_csv.log)
+            logging.info("Exported stop totals: %s", stop_csv.path)
         logging.info("\nAnalysis completed successfully.")
 
     except ServiceSelectionError as exc:
         # A configuration problem, not a crash: report the fix without a traceback.
         logging.error("%s", exc)
         raise
-    except (AllocationInputError, ServiceAreaGeometryError) as exc:
+    except (AllocationInputError, ServiceAreaGeometryError, StopExportError) as exc:
         # Bad input data or geometry: the message names what to fix, so no traceback.
         logging.error("Analysis stopped: %s", exc)
         raise
@@ -3572,6 +3983,9 @@ def run(
         # pipeline, which is what once hid a missing-demographics-input chain.
         logging.error("Analysis terminated due to an error", exc_info=True)
         raise
+    finally:
+        if stop_csv:
+            stop_csv.progress.close()
 
 
 def notebook_safe_argv(argv: Optional[Sequence[str]]) -> Optional[List[str]]:
@@ -3620,6 +4034,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=ANALYSIS_MODE,
         choices=("network", "route", "stop"),
         help="How results are grouped.",
+    )
+    parser.add_argument(
+        "--stop-output",
+        default=STOP_OUTPUT,
+        choices=("individual", "csv", "resume-csv"),
+        help="Stop mode: individual files and plots, one fresh CSV, or a CSV rebuilt from "
+        "verified progress in the same output directory.",
     )
     parser.add_argument(
         "--service-area-method",
@@ -3834,6 +4255,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         format="%(asctime)s | %(levelname)s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    if args.stop_output != "individual" and args.analysis_mode != "stop":
+        logging.error("CSV totals require --analysis-mode stop.")
+        return 2
     if (
         str(args.gtfs_path) == GTFS_PATH
         or str(args.demographics_shp) == DEMOGRAPHICS_SHP_PATH
@@ -3848,6 +4272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         run(
             analysis_mode=args.analysis_mode,
+            stop_output=args.stop_output,
             service_area_method=args.service_area_method,
             gtfs_data_path=args.gtfs_path,
             demographics_shp_path=args.demographics_shp,
